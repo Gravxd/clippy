@@ -1,0 +1,26 @@
+name: Feature Suggestion
+description: Suggest a new feature or improvement for Clippy
+title: "[Suggestion]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Got an idea to make Clippy better? Share it below! If you see someone else already suggested it, drop a 👍 on their issue instead.
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like to see?
+      description: Describe your idea in plain words.
+      placeholder: e.g. Option to crop clips to 21:9, or auto-mute a specific app...
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Extra details or examples (optional)
+      description: Any screenshots, links, or notes on how you'd use it.
+    validations:
+      required: false

@@ -87,6 +87,13 @@ Most game clippers eat gigabytes of memory, clutter your PC with background serv
 
 ---
 
+## Feedback & Suggestions
+
+- **Have an idea?** [Submit a Feature Suggestion](https://github.com/Gravxd/clippy/issues/new?template=suggestion.yml) or drop a **👍** on [existing suggestions](https://github.com/Gravxd/clippy/issues?q=is%3Aissue+is%3Aopen+label%3Aenhancement+sort%3Areactions-%2B1-desc) to upvote them.
+- **Found a bug?** [Report a Bug](https://github.com/Gravxd/clippy/issues/new?template=bug_report.yml).
+
+---
+
 ## License
 
 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** — Published by **Grav**.
