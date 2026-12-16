@@ -220,9 +220,32 @@ export function App() {
     );
   };
 
+  const handleSaveClipNow = async () => {
+    try {
+      await api.sendDaemonCommand("save_clip");
+      setTimeout(refreshClips, 900);
+    } catch {
+      notify("Clippy Background isn't running yet.");
+    }
+  };
+
+  const handleTogglePause = () =>
+    api.sendDaemonCommand("toggle_pause").catch(() => {});
+
+  const handleStartDaemon = async () => {
+    const started = await api.startDaemon().catch(() => false);
+    if (!started) notify("Could not start Clippy Background");
+  };
+
   return (
     <div className="h-screen w-screen bg-surface-0 flex flex-col overflow-hidden relative">
-      <TitleBar daemon={daemon} config={config} />
+      <TitleBar
+        daemon={daemon}
+        config={config}
+        onSaveClipNow={handleSaveClipNow}
+        onTogglePause={handleTogglePause}
+        onStartDaemon={handleStartDaemon}
+      />
       <div className="flex-1 flex overflow-hidden">
       <Sidebar
         activeTab={activeTab}
@@ -230,24 +253,7 @@ export function App() {
           setSelectedClip(null);
           setActiveTab(tab);
         }}
-        daemon={daemon}
         updateState={updateState}
-        saveHotkey={config.hotkeys.save_clip}
-        onSaveClipNow={async () => {
-          try {
-            await api.sendDaemonCommand("save_clip");
-            setTimeout(refreshClips, 900);
-          } catch {
-            notify("Clippy Background isn't running yet.");
-          }
-        }}
-        onTogglePause={() =>
-          api.sendDaemonCommand("toggle_pause").catch(() => {})
-        }
-        onStartDaemon={async () => {
-          const started = await api.startDaemon().catch(() => false);
-          if (!started) notify("Could not start Clippy Background");
-        }}
         onInstallUpdate={async () => {
           try {
             await api.installUpdate();

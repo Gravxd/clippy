@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Copy, Minus, Square, X } from "lucide-react";
+import { Copy, Minus, Pause, Play, Power, Scissors, Square, X } from "lucide-react";
 import { ClippyLogo } from "./ClippyLogo";
 import type { AppConfig, DaemonStatus } from "../types";
 import { formatDuration } from "../api";
@@ -8,6 +8,9 @@ import { formatDuration } from "../api";
 interface TitleBarProps {
   daemon?: DaemonStatus;
   config?: AppConfig | null;
+  onSaveClipNow?: () => void;
+  onTogglePause?: () => void;
+  onStartDaemon?: () => void;
 }
 
 function shortLen(secs: number): string {
@@ -15,7 +18,13 @@ function shortLen(secs: number): string {
   return `${secs}s`;
 }
 
-export function TitleBar({ daemon, config }: TitleBarProps) {
+export function TitleBar({
+  daemon,
+  config,
+  onSaveClipNow,
+  onTogglePause,
+  onStartDaemon,
+}: TitleBarProps) {
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
@@ -48,62 +57,123 @@ export function TitleBar({ daemon, config }: TitleBarProps) {
     <div
       data-tauri-drag-region
       onDoubleClick={() => appWin.toggleMaximize().catch(() => {})}
-      className="h-10 shrink-0 bg-[#0b0b0e] border-b border-zinc-900/90 flex items-center justify-between pl-3.5 select-none"
+      className="h-11 shrink-0 bg-[#0b0b0e] border-b border-zinc-900/90 flex items-center justify-between pl-3.5 select-none"
     >
       <div
         data-tauri-drag-region
-        className="flex items-center gap-4 min-w-0 pointer-events-none"
+        className="flex items-center gap-3.5 min-w-0"
       >
-        <div className="flex items-center gap-2 shrink-0">
-          <ClippyLogo size={20} />
-          <span className="font-brand-black text-xs tracking-wide text-zinc-200">
+        <div
+          data-tauri-drag-region
+          className="flex items-center gap-2 shrink-0 pointer-events-none"
+        >
+          <ClippyLogo size={22} />
+          <span className="font-brand-black text-sm tracking-wide text-white">
             CLIPPY
           </span>
         </div>
 
-        {/* Live status & active keybind strip (Medal-style top HUD) */}
-        {daemon?.running && config?.wizard_completed && (
-          <div className="hidden md:flex items-center gap-3 text-xs pl-2 border-l border-zinc-800/90">
-            {daemon.long_recording ? (
-              <span className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/35 text-rose-300 font-semibold">
-                <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
-                Recording · {formatDuration(daemon.long_recording_secs)}
-              </span>
+        {/* Single unified live status & quick capture bar */}
+        {config?.wizard_completed && (
+          <div className="hidden md:flex items-center gap-2.5 text-xs pl-3 border-l border-zinc-800/90">
+            {daemon?.running ? (
+              <>
+                {daemon.long_recording ? (
+                  <span
+                    data-tauri-drag-region
+                    className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/35 text-rose-300 font-semibold pointer-events-none"
+                  >
+                    <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
+                    Recording · {formatDuration(daemon.long_recording_secs)}
+                  </span>
+                ) : (
+                  <span
+                    data-tauri-drag-region
+                    className="flex items-center gap-2 text-zinc-300 pointer-events-none"
+                  >
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        daemon.paused
+                          ? "bg-amber-400"
+                          : "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]"
+                      }`}
+                    />
+                    <span className="text-zinc-500">
+                      {daemon.paused ? "Paused:" : "Now Clipping:"}
+                    </span>
+                    <span className="font-semibold text-zinc-100 truncate max-w-[180px]">
+                      {daemon.active_game ?? "Desktop"}
+                    </span>
+                  </span>
+                )}
+
+                {onTogglePause && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onTogglePause();
+                    }}
+                    title={daemon.paused ? "Resume clipping" : "Pause clipping"}
+                    className="p-1.5 rounded-lg bg-surface-2/80 hover:bg-surface-3 border border-zinc-800 text-zinc-300 hover:text-white transition-colors"
+                  >
+                    {daemon.paused ? (
+                      <Play className="w-3 h-3 text-emerald-400 fill-emerald-400" />
+                    ) : (
+                      <Pause className="w-3 h-3" />
+                    )}
+                  </button>
+                )}
+
+                {onSaveClipNow && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSaveClipNow();
+                    }}
+                    title="Save clip now"
+                    className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-accent/15 hover:bg-accent/25 border border-accent/35 text-zinc-100 hover:text-white font-medium transition-colors"
+                  >
+                    <Scissors className="w-3 h-3 text-accent" />
+                    <span>Clip {shortLen(config.capture.replay_duration_secs)}</span>
+                    {config.hotkeys.save_clip && (
+                      <kbd className="px-1.5 py-0.2 rounded bg-surface-0/90 border border-zinc-700/80 text-[10px] font-semibold text-zinc-300">
+                        {config.hotkeys.save_clip}
+                      </kbd>
+                    )}
+                  </button>
+                )}
+
+                {config.hotkeys.long_recording && (
+                  <span
+                    data-tauri-drag-region
+                    className="hidden xl:flex items-center gap-1.5 text-zinc-400 pointer-events-none pl-1"
+                  >
+                    <kbd className="px-1.5 py-0.5 rounded bg-surface-2 border border-zinc-800 text-[10px] font-semibold text-zinc-200">
+                      {config.hotkeys.long_recording_mode === "hold"
+                        ? "Hold "
+                        : ""}
+                      {config.hotkeys.long_recording}
+                    </kbd>
+                    <span>Long Recording</span>
+                  </span>
+                )}
+              </>
             ) : (
-              <span className="flex items-center gap-2 text-zinc-300">
-                <span
-                  className={`w-2 h-2 rounded-full ${
-                    daemon.paused
-                      ? "bg-amber-400"
-                      : "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]"
-                  }`}
-                />
-                <span className="text-zinc-500">
-                  {daemon.paused ? "Paused:" : "Now Clipping:"}
-                </span>
-                <span className="font-semibold text-zinc-100 truncate max-w-[180px]">
-                  {daemon.active_game ?? "Desktop"}
-                </span>
-              </span>
-            )}
-
-            {config.hotkeys.save_clip && (
-              <span className="flex items-center gap-1.5 text-zinc-400">
-                <kbd className="px-1.5 py-0.5 rounded bg-surface-2 border border-zinc-800 text-[10px] font-semibold text-zinc-200">
-                  {config.hotkeys.save_clip}
-                </kbd>
-                <span>Clip {shortLen(config.capture.replay_duration_secs)}</span>
-              </span>
-            )}
-
-            {config.hotkeys.long_recording && (
-              <span className="flex items-center gap-1.5 text-zinc-400">
-                <kbd className="px-1.5 py-0.5 rounded bg-surface-2 border border-zinc-800 text-[10px] font-semibold text-zinc-200">
-                  {config.hotkeys.long_recording_mode === "hold" ? "Hold " : ""}
-                  {config.hotkeys.long_recording}
-                </kbd>
-                <span>Long Recording</span>
-              </span>
+              onStartDaemon && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onStartDaemon();
+                  }}
+                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-accent hover:bg-accent-hover text-white font-semibold transition-colors"
+                >
+                  <Power className="w-3 h-3" />
+                  Start Clippy
+                </button>
+              )
             )}
           </div>
         )}
