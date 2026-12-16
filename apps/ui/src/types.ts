@@ -2,6 +2,7 @@ export type Resolution = "p720" | "p1080" | "p1440" | "p2160" | "native";
 export type Codec = "h264" | "hevc" | "av1";
 export type CaptureMode = "active_game" | "primary_monitor";
 export type QualityPreset = "compact" | "balanced" | "high" | "custom";
+export type ToastPosition = "top_right" | "bottom_right" | "top_left" | "bottom_left";
 
 export interface CaptureSettings {
   preset: QualityPreset;
@@ -14,7 +15,10 @@ export interface CaptureSettings {
   auto_record_games: boolean;
   capture_mode: CaptureMode;
   save_sound: boolean;
+  save_sound_volume?: number;
   show_clip_notification: boolean;
+  toast_position?: ToastPosition;
+  show_recording_indicator?: boolean;
   display_id: string | null;
   hdr_tone_mapping?: boolean;
 }
@@ -35,6 +39,9 @@ export interface AudioSettings {
   comms_gain: number;
   mic_gain: number;
   mic_muted: boolean;
+  mic_noise_gate?: boolean;
+  mic_noise_gate_db?: number;
+  mic_push_to_talk_key?: string;
 }
 
 export type HotkeyTriggerMode = "tap" | "hold";
@@ -158,11 +165,17 @@ export interface AudioTrackMeta {
   process_name: string | null;
 }
 
+export interface CutRange {
+  start: number;
+  end: number;
+}
+
 export interface ClipEdits {
   trim_start: number;
   trim_end: number | null;
   track_volumes: Record<string, number>;
   track_mutes: Record<string, boolean>;
+  cut_ranges?: CutRange[];
 }
 
 export interface ClipRecord {
@@ -247,6 +260,8 @@ export interface ExportOptions {
   target_size: ExportTargetSize;
   aspect_ratio: AspectRatio;
   speed?: number;
+  fade_in_secs?: number;
+  fade_out_secs?: number;
   subtitles?: SubtitleExportPayload | null;
   copy_to_clipboard: boolean;
   output_path: string | null;

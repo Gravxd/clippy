@@ -4,6 +4,7 @@ use crate::subtitles::{write_capcut_ass_file, SubtitleExportPayload};
 use anyhow::{bail, Context, Result};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
@@ -45,6 +46,10 @@ pub struct ExportOptions {
     pub aspect_ratio: AspectRatio,
     #[serde(default = "default_speed")]
     pub speed: f32,
+    #[serde(default)]
+    pub fade_in_secs: f32,
+    #[serde(default)]
+    pub fade_out_secs: f32,
     #[serde(default)]
     pub subtitles: Option<SubtitleExportPayload>,
     pub copy_to_clipboard: bool,
@@ -277,6 +282,121 @@ pub fn generate_waveform_peaks(clip_id: &str, video_path: &Path, bars: usize) ->
     Ok(peaks)
 }
 
+/// Computes and caches normalized amplitude peaks per isolated audio track for Editor Mode.
+pub fn generate_track_waveforms(
+    clip: &ClipRecord,
+    bars: usize,
+) -> Result<HashMap<String, Vec<f32>>> {
+    let bars = bars.clamp(32, 320);
+    let cache_dir = AppConfig::cache_dir().join("waveforms");
+    fs::create_dir_all(&cache_dir)?;
+    let cache_path = cache_dir.join(format!("{}_tracks_{bars}.json", clip.id));
+    if cache_path.exists() {
+        if let Ok(raw) = fs::read_to_string(&cache_path) {
+            if let Ok(map) = serde_json::from_str::<HashMap<String, Vec<f32>>>(&raw) {
+                if !map.is_empty() {
+                    return Ok(map);
+                }
+            }
+        }
+    }
+
+    let isolated: Vec<_> = clip
+        .tracks
+        .iter()
+        .filter(|t| t.kind != AudioTrackKind::Mix)
+        .collect();
+    let targets = if isolated.is_empty() {
+        clip.tracks.iter().collect::<Vec<_>>()
+    } else {
+        isolated
+    };
+
+    let ffmpeg = find_ffmpeg();
+    let mut result = HashMap::with_capacity(targets.len());
+
+    for track in targets {
+        let output = new_hidden_cmd(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-i",
+                &clip.file_path,
+                "-map",
+                &format!("0:a:{}", track.stream_index),
+                "-ac",
+                "1",
+                "-ar",
+                "8000",
+                "-f",
+                "f32le",
+                "pipe:1",
+            ])
+            .output();
+
+        let Ok(out) = output else {
+            result.insert(track.id.clone(), vec![0.0; bars]);
+            continue;
+        };
+        if !out.status.success() || out.stdout.len() < 4 {
+            result.insert(track.id.clone(), vec![0.0; bars]);
+            continue;
+        }
+
+        let sample_count = out.stdout.len() / 4;
+        let mut samples = Vec::with_capacity(sample_count);
+        for chunk in out.stdout.chunks_exact(4) {
+            let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            samples.push(if s.is_finite() { s.abs() } else { 0.0 });
+        }
+
+        let mut raw_bars = Vec::with_capacity(bars);
+        let mut max_val = 0.0f32;
+        for i in 0..bars {
+            let s = (i * samples.len()) / bars;
+            let e = (((i + 1) * samples.len()) / bars)
+                .max(s + 1)
+                .min(samples.len());
+            let slice = &samples[s..e];
+            let mut sum_sq = 0.0f32;
+            let mut peak = 0.0f32;
+            for &v in slice {
+                sum_sq += v * v;
+                if v > peak {
+                    peak = v;
+                }
+            }
+            let rms = (sum_sq / slice.len().max(1) as f32).sqrt();
+            let lvl = rms * 0.65 + peak * 0.35;
+            if lvl > max_val {
+                max_val = lvl;
+            }
+            raw_bars.push(lvl);
+        }
+
+        // Preserve silence honestly: if a virtual channel is essentially silent (< -50 dB), keep it flat!
+        let peaks: Vec<f32> = if max_val < 0.003 {
+            vec![0.0; bars]
+        } else {
+            let norm_denom = max_val.max(0.05);
+            raw_bars
+                .into_iter()
+                .map(|v| {
+                    let norm = (v / norm_denom).clamp(0.0, 1.0);
+                    let shaped = norm.powf(0.75);
+                    (shaped * 1000.0).round() / 1000.0
+                })
+                .collect()
+        };
+        result.insert(track.id.clone(), peaks);
+    }
+
+    if let Ok(json) = serde_json::to_string(&result) {
+        let _ = fs::write(&cache_path, json);
+    }
+    Ok(result)
+}
+
 /// Demuxes each isolated audio track (Game, Discord, Mic, etc.) into cached `.m4a`
 /// files using `-c:a copy` (zero re-encoding, ~30ms) so the UI's Web Audio mixer
 /// can independently mute and adjust every track in real time.
@@ -348,7 +468,53 @@ pub fn export_edited_clip(
         .max(start + 0.1);
     let speed = options.speed.clamp(0.25, 2.0);
     let speed_changed = (speed - 1.0).abs() > 0.01;
-    let out_duration = ((end - start) / speed as f64).max(0.1);
+
+    // Build kept intervals by subtracting any middle cut_ranges from [start, end]
+    let mut cuts: Vec<(f64, f64)> = edits
+        .cut_ranges
+        .iter()
+        .filter_map(|c| {
+            let s = c.start.max(start).min(end);
+            let e = c.end.max(start).min(end);
+            if e - s > 0.05 {
+                Some((s, e))
+            } else {
+                None
+            }
+        })
+        .collect();
+    cuts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut merged_cuts: Vec<(f64, f64)> = Vec::new();
+    for (cs, ce) in cuts {
+        if let Some(last) = merged_cuts.last_mut() {
+            if cs <= last.1 + 0.02 {
+                last.1 = last.1.max(ce);
+                continue;
+            }
+        }
+        merged_cuts.push((cs, ce));
+    }
+
+    let mut kept_segments: Vec<(f64, f64)> = Vec::new();
+    let mut cur = start;
+    for (cs, ce) in merged_cuts {
+        if cs - cur > 0.05 {
+            kept_segments.push((cur, cs));
+        }
+        cur = cur.max(ce);
+    }
+    if end - cur > 0.05 {
+        kept_segments.push((cur, end));
+    }
+    if kept_segments.is_empty() {
+        kept_segments.push((start, end));
+    }
+
+    let total_kept_secs: f64 = kept_segments.iter().map(|(s, e)| e - s).sum();
+    let out_duration = (total_kept_secs / speed as f64).max(0.1);
+    let has_cuts = kept_segments.len() > 1
+        || (kept_segments[0].0 - start).abs() > 0.05
+        || (kept_segments[0].1 - end).abs() > 0.05;
 
     let out_path = match &options.output_path {
         Some(p) => {
@@ -428,15 +594,6 @@ pub fn export_edited_clip(
 
     let ffmpeg = find_ffmpeg();
     let mut cmd = new_hidden_cmd(&ffmpeg);
-    cmd.args([
-        "-y",
-        "-ss",
-        &format!("{start:.3}"),
-        "-to",
-        &format!("{end:.3}"),
-        "-i",
-        &clip.file_path,
-    ]);
 
     let atempo_chain = if !speed_changed {
         String::new()
@@ -446,43 +603,19 @@ pub fn export_edited_clip(
         format!(",atempo={speed:.4}")
     };
 
-    let has_audio = !active_tracks.is_empty();
-    if has_audio {
-        if active_tracks.len() == 1 {
-            let (idx, vol) = active_tracks[0];
-            cmd.args([
-                "-filter_complex",
-                &format!("[0:a:{idx}]volume={vol:.3}{atempo_chain}[aout]"),
-                "-map",
-                "0:v:0",
-                "-map",
-                "[aout]",
-            ]);
-        } else {
-            let mut filter = String::new();
-            let mut inputs = String::new();
-            for (i, (idx, vol)) in active_tracks.iter().enumerate() {
-                filter.push_str(&format!("[0:a:{idx}]volume={vol:.3}[a{i}];"));
-                inputs.push_str(&format!("[a{i}]"));
-            }
-            filter.push_str(&format!(
-                "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0{atempo_chain}[aout]",
-                active_tracks.len()
-            ));
-            cmd.args([
-                "-filter_complex",
-                &filter,
-                "-map",
-                "0:v:0",
-                "-map",
-                "[aout]",
-            ]);
-        }
-    } else {
-        cmd.args(["-map", "0:v:0", "-an"]);
+    let fade_in = options.fade_in_secs.clamp(0.0, (out_duration as f32 * 0.45).min(5.0));
+    let fade_out = options.fade_out_secs.clamp(0.0, (out_duration as f32 * 0.45).min(5.0));
+    let mut afade_chain = String::new();
+    if fade_in > 0.05 {
+        afade_chain.push_str(&format!(",afade=t=in:st=0:d={fade_in:.2}"));
+    }
+    if fade_out > 0.05 {
+        let st = (out_duration - fade_out as f64).max(0.0);
+        afade_chain.push_str(&format!(",afade=t=out:st={st:.2}:d={fade_out:.2}"));
     }
 
-    let is_trimmed = start > 0.05 || (clip.duration_secs - end) > 0.05;
+    let has_audio = !active_tracks.is_empty();
+    let is_trimmed = has_cuts || start > 0.05 || (clip.duration_secs - end) > 0.05;
     let mut vf_parts: Vec<String> = Vec::new();
     let (play_res_x, play_res_y) = match options.aspect_ratio {
         AspectRatio::Original => (clip.width.max(1280), clip.height.max(720)),
@@ -524,8 +657,136 @@ pub fn export_edited_clip(
     let has_vf = !vf_parts.is_empty();
     let audio_kbps = if has_audio { 128u32 } else { 0u32 };
 
-    if has_vf {
-        cmd.args(["-vf", &vf_parts.join(",")]);
+    if has_cuts {
+        // Multi-segment cut & concat inside a single filter_complex graph
+        cmd.args(["-y", "-i", &clip.file_path]);
+        let mut filter = String::new();
+        let mut concat_inputs = String::new();
+
+        // Mix active audio tracks first into [amix_all] so each cut segment trims the clean mix
+        if has_audio {
+            if active_tracks.len() == 1 {
+                let (idx, vol) = active_tracks[0];
+                filter.push_str(&format!("[0:a:{idx}]volume={vol:.3}[amix_all];"));
+            } else {
+                let mut inputs = String::new();
+                for (i, (idx, vol)) in active_tracks.iter().enumerate() {
+                    filter.push_str(&format!("[0:a:{idx}]volume={vol:.3}[at{i}];"));
+                    inputs.push_str(&format!("[at{i}]"));
+                }
+                filter.push_str(&format!(
+                    "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0[amix_all];",
+                    active_tracks.len()
+                ));
+            }
+            if kept_segments.len() > 1 {
+                let mut split_labels = String::new();
+                for i in 0..kept_segments.len() {
+                    split_labels.push_str(&format!("[asrc{i}]"));
+                }
+                filter.push_str(&format!(
+                    "[amix_all]asplit={}{split_labels};",
+                    kept_segments.len()
+                ));
+            }
+        }
+
+        for (i, (seg_s, seg_e)) in kept_segments.iter().enumerate() {
+            filter.push_str(&format!(
+                "[0:v:0]trim=start={seg_s:.3}:end={seg_e:.3},setpts=PTS-STARTPTS[vs{i}];"
+            ));
+            concat_inputs.push_str(&format!("[vs{i}]"));
+            if has_audio {
+                let src = if kept_segments.len() > 1 {
+                    format!("[asrc{i}]")
+                } else {
+                    "[amix_all]".to_string()
+                };
+                filter.push_str(&format!(
+                    "{src}atrim=start={seg_s:.3}:end={seg_e:.3},asetpts=PTS-STARTPTS[as{i}];"
+                ));
+                concat_inputs.push_str(&format!("[as{i}]"));
+            }
+        }
+
+        if has_audio {
+            filter.push_str(&format!(
+                "{concat_inputs}concat=n={}:v=1:a=1[vcat][acat];",
+                kept_segments.len()
+            ));
+            if has_vf {
+                filter.push_str(&format!("[vcat]{}[vout];", vf_parts.join(",")));
+            } else {
+                filter.push_str("[vcat]null[vout];");
+            }
+            let a_post = format!("{atempo_chain}{afade_chain}");
+            if a_post.is_empty() {
+                filter.push_str("[acat]anull[aout]");
+            } else {
+                filter.push_str(&format!("[acat]{}[aout]", a_post.trim_start_matches(',')));
+            }
+            cmd.args(["-filter_complex", &filter, "-map", "[vout]", "-map", "[aout]"]);
+        } else {
+            filter.push_str(&format!(
+                "{concat_inputs}concat=n={}:v=1:a=0[vcat];",
+                kept_segments.len()
+            ));
+            if has_vf {
+                filter.push_str(&format!("[vcat]{}[vout]", vf_parts.join(",")));
+            } else {
+                filter.push_str("[vcat]null[vout]");
+            }
+            cmd.args(["-filter_complex", &filter, "-map", "[vout]", "-an"]);
+        }
+    } else {
+        cmd.args([
+            "-y",
+            "-ss",
+            &format!("{start:.3}"),
+            "-to",
+            &format!("{end:.3}"),
+            "-i",
+            &clip.file_path,
+        ]);
+
+        if has_audio {
+            if active_tracks.len() == 1 {
+                let (idx, vol) = active_tracks[0];
+                cmd.args([
+                    "-filter_complex",
+                    &format!("[0:a:{idx}]volume={vol:.3}{atempo_chain}{afade_chain}[aout]"),
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "[aout]",
+                ]);
+            } else {
+                let mut filter = String::new();
+                let mut inputs = String::new();
+                for (i, (idx, vol)) in active_tracks.iter().enumerate() {
+                    filter.push_str(&format!("[0:a:{idx}]volume={vol:.3}[a{i}];"));
+                    inputs.push_str(&format!("[a{i}]"));
+                }
+                filter.push_str(&format!(
+                    "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0{atempo_chain}{afade_chain}[aout]",
+                    active_tracks.len()
+                ));
+                cmd.args([
+                    "-filter_complex",
+                    &filter,
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "[aout]",
+                ]);
+            }
+        } else {
+            cmd.args(["-map", "0:v:0", "-an"]);
+        }
+
+        if has_vf {
+            cmd.args(["-vf", &vf_parts.join(",")]);
+        }
     }
 
     match options.target_size {

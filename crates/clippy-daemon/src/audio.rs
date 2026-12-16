@@ -144,6 +144,143 @@ fn downmix_frame_f32(ch: &[f32]) -> (f32, f32) {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct MicProcessing {
+    noise_gate: bool,
+    gate_threshold: f32,
+    ptt_vk: Option<u16>,
+}
+
+fn parse_ptt_vk(spec: &str) -> Option<u16> {
+    let token = spec.trim().to_uppercase();
+    if token.is_empty() {
+        return None;
+    }
+    // Use the last key token if a combo was recorded
+    let key = token.split('+').next_back().unwrap_or("").trim();
+    match key {
+        "ALT" => Some(0x12),
+        "CTRL" | "CONTROL" => Some(0x11),
+        "SHIFT" => Some(0x10),
+        "CAPSLOCK" | "CAPS" => Some(0x14),
+        "TAB" => Some(0x09),
+        "SPACE" => Some(0x20),
+        "`" | "~" | "BACKQUOTE" => Some(0xC0),
+        "F1" => Some(0x70),
+        "F2" => Some(0x71),
+        "F3" => Some(0x72),
+        "F4" => Some(0x73),
+        "F5" => Some(0x74),
+        "F6" => Some(0x75),
+        "F7" => Some(0x76),
+        "F8" => Some(0x77),
+        "F9" => Some(0x78),
+        "F10" => Some(0x79),
+        "F11" => Some(0x7A),
+        "F12" => Some(0x7B),
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0];
+            if b.is_ascii_alphanumeric() {
+                Some(b as u16)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Smooth soft-knee noise gate + Push-to-Talk envelope applied to 48kHz stereo i16 mic audio.
+/// Uses a ~180ms hold and gentle release so speech never chops mid-word.
+struct MicGateState {
+    env: f32,
+    hold_frames: usize,
+    ptt_hold_frames: usize,
+}
+
+impl MicGateState {
+    fn new() -> Self {
+        Self {
+            env: 1.0,
+            hold_frames: 0,
+            ptt_hold_frames: 0,
+        }
+    }
+
+    fn process(&mut self, pcm: &mut [i16], cfg: MicProcessing) {
+        if pcm.is_empty() || (!cfg.noise_gate && cfg.ptt_vk.is_none()) {
+            return;
+        }
+        let frames = pcm.len() / AUDIO_CHANNELS;
+
+        #[cfg(windows)]
+        let ptt_down = cfg.ptt_vk.map(|vk| unsafe {
+            (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk as i32) as u16
+                & 0x8000)
+                != 0
+        });
+        #[cfg(not(windows))]
+        let ptt_down: Option<bool> = None;
+
+        if let Some(down) = ptt_down {
+            if down {
+                self.ptt_hold_frames = (AUDIO_SAMPLE_RATE as usize) / 5; // 200ms tail
+            }
+        }
+
+        // Compute packet RMS for stable gate detection
+        let mut sum_sq = 0.0f64;
+        for &s in pcm.iter() {
+            let v = s as f64 / 32768.0;
+            sum_sq += v * v;
+        }
+        let rms = (sum_sq / pcm.len().max(1) as f64).sqrt() as f32;
+        if cfg.noise_gate && rms >= cfg.gate_threshold {
+            self.hold_frames = (AUDIO_SAMPLE_RATE as usize * 180) / 1000;
+        }
+
+        let attack_step = 1.0 / (AUDIO_SAMPLE_RATE as f32 * 0.008); // 8ms fast open
+        let release_step = 1.0 / (AUDIO_SAMPLE_RATE as f32 * 0.120); // 120ms smooth close
+
+        for f in 0..frames {
+            let ptt_open = match ptt_down {
+                Some(true) => true,
+                Some(false) => {
+                    if self.ptt_hold_frames > 0 {
+                        self.ptt_hold_frames -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => true,
+            };
+
+            let gate_open = if !cfg.noise_gate {
+                true
+            } else if self.hold_frames > 0 {
+                self.hold_frames -= 1;
+                true
+            } else {
+                false
+            };
+
+            let target = if ptt_open && gate_open { 1.0 } else { 0.0 };
+            if target > self.env {
+                self.env = (self.env + attack_step).min(1.0);
+            } else {
+                self.env = (self.env - release_step).max(0.0);
+            }
+
+            if self.env < 0.999 {
+                let idx = f * AUDIO_CHANNELS;
+                pcm[idx] = (pcm[idx] as f32 * self.env) as i16;
+                pcm[idx + 1] = (pcm[idx + 1] as f32 * self.env) as i16;
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 mod win_audio {
     use super::*;
@@ -291,6 +428,7 @@ mod win_audio {
         epoch: Instant,
         stop: Arc<AtomicBool>,
         mute_flag: Option<Arc<AtomicBool>>,
+        mic_proc: Option<MicProcessing>,
     ) -> Result<()> {
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
@@ -299,6 +437,7 @@ mod win_audio {
         // Sample-contiguous monotonic cursor so bursty WASAPI packet delivery NEVER
         // causes micro-gaps or overwritten samples.
         let mut cursor_pts_us: Option<i64> = None;
+        let mut gate_state = MicGateState::new();
 
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(8));
@@ -329,7 +468,7 @@ mod win_audio {
                 if num_frames > 0 && !data_ptr.is_null() {
                     let byte_len = num_frames as usize * bytes_per_frame;
                     let raw = std::slice::from_raw_parts(data_ptr, byte_len);
-                    let pcm = convert_to_48k_stereo_i16(
+                    let mut pcm = convert_to_48k_stereo_i16(
                         raw,
                         num_frames as usize,
                         rate,
@@ -338,6 +477,11 @@ mod win_audio {
                         bits,
                         muted,
                     );
+                    if let Some(mp) = mic_proc {
+                        if !muted {
+                            gate_state.process(&mut pcm, mp);
+                        }
+                    }
                     let out_frames = (pcm.len() / AUDIO_CHANNELS) as i64;
                     let pkt_dur_us = (out_frames * 1_000_000) / AUDIO_SAMPLE_RATE as i64;
 
@@ -416,6 +560,7 @@ mod win_audio {
                 epoch,
                 stop,
                 None,
+                None,
             );
         }
     }
@@ -428,6 +573,7 @@ mod win_audio {
         epoch: Instant,
         stop: Arc<AtomicBool>,
         mute_flag: Option<Arc<AtomicBool>>,
+        mic_proc: Option<MicProcessing>,
     ) {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -485,6 +631,7 @@ mod win_audio {
                 epoch,
                 stop,
                 mute_flag,
+                mic_proc,
             );
         }
     }
@@ -639,8 +786,10 @@ pub fn start_multi_track_audio(
                     }
                 }
             };
-            let kind = if label.to_lowercase().contains("chat")
-                || label.to_lowercase().contains("discord")
+            let lower_label = label.to_lowercase();
+            let kind = if lower_label.contains("chat")
+                || lower_label.contains("discord")
+                || lower_label.contains("voice")
             {
                 AudioTrackKind::Comms
             } else {
@@ -711,7 +860,9 @@ pub fn start_multi_track_audio(
             let b = buffer.clone();
             let s = stop.clone();
             handles.push(std::thread::spawn(move || {
-                win_audio::run_device_capture_thread(false, dev_id, track_id, b, epoch, s, None);
+                win_audio::run_device_capture_thread(
+                    false, dev_id, track_id, b, epoch, s, None, None,
+                );
             }));
         }
 
@@ -723,12 +874,26 @@ pub fn start_multi_track_audio(
             }));
         }
 
+        let mic_proc = if settings.mic_noise_gate || !settings.mic_push_to_talk_key.trim().is_empty()
+        {
+            let db = settings.mic_noise_gate_db.clamp(-60.0, -15.0);
+            Some(MicProcessing {
+                noise_gate: settings.mic_noise_gate,
+                gate_threshold: 10f32.powf(db / 20.0),
+                ptt_vk: parse_ptt_vk(&settings.mic_push_to_talk_key),
+            })
+        } else {
+            None
+        };
+
         for (track_id, dev_id) in input_jobs {
             let b = buffer.clone();
             let s = stop.clone();
             let m = mic_muted.clone();
             handles.push(std::thread::spawn(move || {
-                win_audio::run_device_capture_thread(true, dev_id, track_id, b, epoch, s, Some(m));
+                win_audio::run_device_capture_thread(
+                    true, dev_id, track_id, b, epoch, s, Some(m), mic_proc,
+                );
             }));
         }
     }

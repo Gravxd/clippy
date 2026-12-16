@@ -24,7 +24,10 @@ use crossbeam_channel::unbounded;
 use game_detect::{detect_best_game_target, find_comms_root_pid, find_root_pids_for_apps};
 use gamepad::spawn_gamepad_thread;
 use hotkeys::{spawn_hotkey_thread, HotkeyAction};
-use notify::{play_clip_saved_chime, show_clip_saved_toast, show_overlay_toast};
+use notify::{
+    play_clip_saved_chime, show_clip_saved_toast, show_overlay_toast, spawn_recording_indicator,
+    RecordingIndicatorHandle,
+};
 use uuid::Uuid;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -188,6 +191,7 @@ fn main() -> Result<()> {
 
     let mut active_capture: Option<CaptureSessionHandle> = None;
     let mut active_audio: Option<MultiTrackAudioHandle> = None;
+    let mut active_rec_indicator: Option<RecordingIndicatorHandle> = None;
     let mut current_target_hwnd: Option<isize> = None;
     let mut current_comms_pid: Option<u32> = None;
     let mut current_excluded_pids: Vec<u32> = Vec::new();
@@ -259,10 +263,14 @@ fn main() -> Result<()> {
                     let eff_cap = cfg.effective_capture_for_process(&proc_name);
                     if let Some(snapshot) = buffer.snapshot(eff_cap.replay_duration_secs) {
                         if cfg.capture.save_sound {
-                            play_clip_saved_chime();
+                            play_clip_saved_chime(cfg.capture.save_sound_volume);
                         }
                         if cfg.capture.show_clip_notification {
-                            show_clip_saved_toast(game.clone(), eff_cap.replay_duration_secs);
+                            show_clip_saved_toast(
+                                game.clone(),
+                                eff_cap.replay_duration_secs,
+                                cfg.capture.toast_position,
+                            );
                         }
                         let shared_c = shared.clone();
                         std::thread::spawn(move || {
@@ -311,12 +319,13 @@ fn main() -> Result<()> {
                         match cap.grab_screenshot() {
                             Ok(frame) => {
                                 if cfg.capture.save_sound {
-                                    play_clip_saved_chime();
+                                    play_clip_saved_chime(cfg.capture.save_sound_volume);
                                 }
                                 if cfg.capture.show_clip_notification {
                                     show_overlay_toast(
                                         "Screenshot Saved".to_string(),
                                         game.clone(),
+                                        cfg.capture.toast_position,
                                     );
                                 }
                                 let shared_c = shared.clone();
@@ -381,12 +390,15 @@ fn main() -> Result<()> {
                     };
                     let eff_cap = cfg.effective_capture_for_process(&proc_name);
                     if let Some(snapshot) = buffer.stop_long_recording_snapshot() {
+                        if let Some(ind) = active_rec_indicator.take() {
+                            ind.stop();
+                        }
                         let dur = snapshot.duration_secs.round() as u32;
                         if cfg.capture.save_sound {
-                            play_clip_saved_chime();
+                            play_clip_saved_chime(cfg.capture.save_sound_volume);
                         }
                         if cfg.capture.show_clip_notification {
-                            show_clip_saved_toast(game.clone(), dur);
+                            show_clip_saved_toast(game.clone(), dur, cfg.capture.toast_position);
                         }
                         let shared_c = shared.clone();
                         std::thread::spawn(move || {
@@ -414,8 +426,15 @@ fn main() -> Result<()> {
                         });
                     } else {
                         buffer.start_long_recording(epoch.elapsed().as_micros() as i64);
+                        if cfg.capture.show_recording_indicator {
+                            if let Some(ind) = active_rec_indicator.take() {
+                                ind.stop();
+                            }
+                            active_rec_indicator =
+                                Some(spawn_recording_indicator(cfg.capture.toast_position));
+                        }
                         if cfg.capture.save_sound {
-                            play_clip_saved_chime();
+                            play_clip_saved_chime(cfg.capture.save_sound_volume);
                         }
                         info!("started long recording");
                     }

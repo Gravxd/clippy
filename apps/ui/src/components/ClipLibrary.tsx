@@ -1,8 +1,10 @@
 import { useMemo, useRef, useState } from "react";
 import {
+  ArrowUpDown,
   Bell,
   BellOff,
   Check,
+  CheckSquare,
   Copy,
   Film,
   FolderOpen,
@@ -11,8 +13,10 @@ import {
   Loader2,
   Pencil,
   Play,
+  Plus,
   Search,
   Star,
+  Tag,
   Trash2,
   Volume2,
   X,
@@ -20,6 +24,10 @@ import {
 import type { ClipRecord } from "../types";
 import { api, formatBytes, formatDuration } from "../api";
 import { ContextMenu, type ContextMenuEntry } from "./ContextMenu";
+import { Select } from "./Select";
+import { ConfirmModal } from "./ConfirmModal";
+
+type SortOption = "newest" | "oldest" | "largest" | "longest";
 
 interface ClipLibraryProps {
   clips: ClipRecord[];
@@ -31,7 +39,10 @@ interface ClipLibraryProps {
   onOpenClip: (clip: ClipRecord) => void;
   onRenameClip: (clip: ClipRecord, nextTitle: string) => void;
   onToggleFavorite: (clip: ClipRecord) => void;
+  onUpdateTags: (clip: ClipRecord, tags: string[]) => Promise<void>;
   onDeleteClip: (clip: ClipRecord) => void;
+  onBulkDeleteClips: (clipIds: string[]) => Promise<void>;
+  onBulkFavoriteClips: (clipIds: string[], favorite: boolean) => Promise<void>;
   onCopyClip: (clip: ClipRecord) => void;
   onStitchClips: (clipIds: string[]) => Promise<void>;
 }
@@ -46,15 +57,22 @@ export function ClipLibrary({
   onOpenClip,
   onRenameClip,
   onToggleFavorite,
+  onUpdateTags,
   onDeleteClip,
+  onBulkDeleteClips,
+  onBulkFavoriteClips,
   onCopyClip,
   onStitchClips,
 }: ClipLibraryProps) {
   const [query, setQuery] = useState("");
   const [selectedGame, setSelectedGame] = useState<string>("All");
-  const [stitchMode, setStitchMode] = useState(false);
-  const [stitchIds, setStitchIds] = useState<string[]>([]);
-  const [stitching, setStitching] = useState(false);
+  const [selectedTag, setSelectedTag] = useState<string | null>(null);
+  const [sortBy, setSortBy] = useState<SortOption>("newest");
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkBusy, setBulkBusy] = useState<string | null>(null);
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
+
   const [menu, setMenu] = useState<{
     x: number;
     y: number;
@@ -63,6 +81,10 @@ export function ClipLibrary({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const renameInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [tagModalClip, setTagModalClip] = useState<ClipRecord | null>(null);
+  const [tagDraftInput, setTagDraftInput] = useState("");
+  const [tagDraftList, setTagDraftList] = useState<string[]>([]);
 
   const baseClips = useMemo(
     () => (onlyFavorites ? clips.filter((c) => c.favorite) : clips),
@@ -78,19 +100,55 @@ export function ClipLibrary({
     return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
   }, [baseClips]);
 
+  const allTags = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const c of baseClips) {
+      for (const t of c.tags ?? []) {
+        counts.set(t, (counts.get(t) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+  }, [baseClips]);
+
   const filtered = useMemo(() => {
-    return baseClips.filter((c) => {
+    const list = baseClips.filter((c) => {
       const game = c.game_name || "Desktop";
       if (selectedGame !== "All" && game !== selectedGame) return false;
+      if (selectedTag && !(c.tags ?? []).includes(selectedTag)) return false;
       if (query.trim()) {
         const q = query.toLowerCase();
+        const tagMatch = (c.tags ?? []).some((t) =>
+          t.toLowerCase().includes(q)
+        );
         return (
-          c.title.toLowerCase().includes(q) || game.toLowerCase().includes(q)
+          c.title.toLowerCase().includes(q) ||
+          game.toLowerCase().includes(q) ||
+          tagMatch
         );
       }
       return true;
     });
-  }, [baseClips, selectedGame, query]);
+
+    return [...list].sort((a, b) => {
+      switch (sortBy) {
+        case "oldest":
+          return Date.parse(a.created_at) - Date.parse(b.created_at);
+        case "largest":
+          return b.file_size_bytes - a.file_size_bytes;
+        case "longest":
+          return b.duration_secs - a.duration_secs;
+        default:
+          return Date.parse(b.created_at) - Date.parse(a.created_at);
+      }
+    });
+  }, [baseClips, selectedGame, selectedTag, query, sortBy]);
+
+  const selectedBytes = useMemo(() => {
+    const idSet = new Set(selectedIds);
+    return clips
+      .filter((c) => idSet.has(c.id))
+      .reduce((sum, c) => sum + c.file_size_bytes, 0);
+  }, [clips, selectedIds]);
 
   const startRename = (clip: ClipRecord) => {
     setRenamingId(clip.id);
@@ -107,6 +165,21 @@ export function ClipLibrary({
     if (clean && clean !== clip.title) {
       onRenameClip(clip, clean);
     }
+  };
+
+  const openTagEditor = (clip: ClipRecord) => {
+    setTagModalClip(clip);
+    setTagDraftList([...(clip.tags ?? [])]);
+    setTagDraftInput("");
+  };
+
+  const addDraftTag = () => {
+    const clean = tagDraftInput.trim();
+    if (!clean) return;
+    if (!tagDraftList.some((t) => t.toLowerCase() === clean.toLowerCase())) {
+      setTagDraftList((prev) => [...prev, clean]);
+    }
+    setTagDraftInput("");
   };
 
   const buildMenuItems = (clip: ClipRecord): ContextMenuEntry[] => [
@@ -126,6 +199,13 @@ export function ClipLibrary({
       tone: "edit",
       shortcut: "F2",
       run: () => startRename(clip),
+    },
+    {
+      kind: "command",
+      label: "Edit Tags",
+      icon: Tag,
+      tone: "edit",
+      run: () => openTagEditor(clip),
     },
     {
       kind: "command",
@@ -174,38 +254,51 @@ export function ClipLibrary({
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
-          <div className="relative w-64">
+        <div className="flex items-center gap-2">
+          <div className="relative w-56">
             <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
             <input
               type="text"
-              placeholder="Search clips or games..."
+              placeholder="Search clips, games, tags..."
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               className="w-full bg-surface-1 border border-zinc-800 rounded-xl pl-10 pr-3.5 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-accent transition-colors"
             />
           </div>
 
-          {clips.length >= 2 && (
+          <div className="w-36">
+            <Select<SortOption>
+              value={sortBy}
+              onChange={setSortBy}
+              options={[
+                { value: "newest", label: "Newest first" },
+                { value: "oldest", label: "Oldest first" },
+                { value: "largest", label: "Largest file" },
+                { value: "longest", label: "Longest clip" },
+              ]}
+            />
+          </div>
+
+          {clips.length >= 1 && (
             <button
               type="button"
               onClick={() => {
-                setStitchMode((m) => !m);
-                setStitchIds([]);
+                setSelectMode((m) => !m);
+                setSelectedIds([]);
               }}
               className={`px-3 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition-all ${
-                stitchMode
+                selectMode
                   ? "bg-accent text-white border-accent"
                   : "bg-surface-1 border-zinc-800 text-zinc-300 hover:text-white hover:border-zinc-700"
               }`}
             >
-              {stitchMode ? (
+              {selectMode ? (
                 <>
-                  <X className="w-3.5 h-3.5" /> Cancel Stitch
+                  <X className="w-3.5 h-3.5" /> Done
                 </>
               ) : (
                 <>
-                  <Layers className="w-3.5 h-3.5 text-accent" /> Stitch Clips
+                  <CheckSquare className="w-3.5 h-3.5 text-accent" /> Select
                 </>
               )}
             </button>
@@ -219,7 +312,7 @@ export function ClipLibrary({
                 ? "In-game clip popup is On — click to turn off"
                 : "In-game clip popup is Off — click to turn on"
             }
-            className={`px-3.5 py-2 rounded-xl border text-xs font-semibold flex items-center gap-2 transition-all ${
+            className={`px-3 py-2 rounded-xl border text-xs font-semibold flex items-center gap-2 transition-all ${
               showNotifications
                 ? "bg-emerald-500/12 border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/18"
                 : "bg-surface-1 border-zinc-800 text-zinc-500 hover:text-zinc-300 hover:border-zinc-700"
@@ -229,26 +322,29 @@ export function ClipLibrary({
               <>
                 <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]" />
                 <Bell className="w-3.5 h-3.5 text-emerald-400" />
-                <span>In-Game Toast: On</span>
+                <span>Toast: On</span>
               </>
             ) : (
               <>
                 <BellOff className="w-3.5 h-3.5 text-zinc-500" />
-                <span>In-Game Toast: Off</span>
+                <span>Toast: Off</span>
               </>
             )}
           </button>
         </div>
       </header>
 
-      {/* Auto-generated Game / App Filter Bar */}
-      {gameCounts.length > 0 && (
+      {/* Auto-generated Game / App + Tag Filter Bar */}
+      {(gameCounts.length > 0 || allTags.length > 0) && (
         <div className="px-7 py-3 border-b border-zinc-900/70 flex items-center gap-2 overflow-x-auto shrink-0">
           <button
             type="button"
-            onClick={() => setSelectedGame("All")}
+            onClick={() => {
+              setSelectedGame("All");
+              setSelectedTag(null);
+            }}
             className={`px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap flex items-center gap-1.5 transition-all ${
-              selectedGame === "All"
+              selectedGame === "All" && selectedTag === null
                 ? "bg-accent text-white font-semibold shadow-sm shadow-accent/30"
                 : "bg-surface-1 text-zinc-400 hover:text-zinc-100 border border-zinc-800"
             }`}
@@ -263,7 +359,7 @@ export function ClipLibrary({
               <button
                 key={game}
                 type="button"
-                onClick={() => setSelectedGame(game)}
+                onClick={() => setSelectedGame(active ? "All" : game)}
                 className={`px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap flex items-center gap-1.5 transition-all ${
                   active
                     ? "bg-accent text-white font-semibold shadow-sm shadow-accent/30"
@@ -284,38 +380,124 @@ export function ClipLibrary({
               </button>
             );
           })}
+
+          {allTags.length > 0 && (
+            <>
+              <div className="w-px h-4 bg-zinc-800 mx-1 shrink-0" />
+              {allTags.map(([tag, count]) => {
+                const active = selectedTag === tag;
+                return (
+                  <button
+                    key={`tag-${tag}`}
+                    type="button"
+                    onClick={() => setSelectedTag(active ? null : tag)}
+                    className={`px-2.5 py-1.5 rounded-full text-xs font-medium whitespace-nowrap flex items-center gap-1 transition-all ${
+                      active
+                        ? "bg-sky-500/20 text-sky-300 border border-sky-500/45 font-semibold"
+                        : "bg-surface-1 text-zinc-400 hover:text-zinc-100 border border-zinc-800 hover:border-zinc-700"
+                    }`}
+                  >
+                    <Tag className="w-3 h-3 opacity-75" />
+                    {tag}
+                    <span className="text-[10px] opacity-70">{count}</span>
+                  </button>
+                );
+              })}
+            </>
+          )}
         </div>
       )}
 
-      {/* Stitch Selection Banner */}
-      {stitchMode && (
-        <div className="px-7 py-3 bg-accent-soft border-b border-accent/30 flex items-center justify-between gap-4 shrink-0">
-          <div className="text-xs text-zinc-200">
-            <strong>Stitch Montage Mode:</strong> Click 2 or more clips in the
-            order you want to combine them ({stitchIds.length} selected).
-          </div>
-          <button
-            type="button"
-            disabled={stitchIds.length < 2 || stitching}
-            onClick={async () => {
-              setStitching(true);
-              try {
-                await onStitchClips(stitchIds);
-                setStitchMode(false);
-                setStitchIds([]);
-              } finally {
-                setStitching(false);
+      {/* Multi-Select Action Banner */}
+      {selectMode && (
+        <div className="px-7 py-3 bg-accent/[0.08] border-b border-accent/25 flex items-center justify-between gap-4 shrink-0 flex-wrap">
+          <div className="flex items-center gap-3 text-xs text-zinc-200">
+            <span>
+              <strong className="text-white">{selectedIds.length}</strong>{" "}
+              selected
+              {selectedIds.length > 0 && (
+                <span className="text-zinc-400">
+                  {" "}
+                  ({formatBytes(selectedBytes)})
+                </span>
+              )}
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                setSelectedIds(
+                  selectedIds.length === filtered.length
+                    ? []
+                    : filtered.map((c) => c.id)
+                )
               }
-            }}
-            className="px-4 py-1.5 rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5"
-          >
-            {stitching ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Check className="w-3.5 h-3.5" />
-            )}
-            {stitching ? "Creating Montage..." : `Stitch ${stitchIds.length} Clips`}
-          </button>
+              className="text-accent hover:underline font-semibold"
+            >
+              {selectedIds.length === filtered.length && filtered.length > 0
+                ? "Clear Selection"
+                : "Select All"}
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={selectedIds.length === 0 || bulkBusy !== null}
+              onClick={async () => {
+                setBulkBusy("fav");
+                try {
+                  await onBulkFavoriteClips(selectedIds, true);
+                  setSelectMode(false);
+                  setSelectedIds([]);
+                } finally {
+                  setBulkBusy(null);
+                }
+              }}
+              className="px-3 py-1.5 rounded-xl bg-surface-1 hover:bg-surface-2 border border-zinc-700 disabled:opacity-40 text-xs font-semibold text-amber-300 flex items-center gap-1.5 transition-colors"
+            >
+              <Star className="w-3.5 h-3.5" />
+              Favorite
+            </button>
+
+            <button
+              type="button"
+              disabled={selectedIds.length < 2 || bulkBusy !== null}
+              onClick={async () => {
+                setBulkBusy("stitch");
+                try {
+                  await onStitchClips(selectedIds);
+                  setSelectMode(false);
+                  setSelectedIds([]);
+                } finally {
+                  setBulkBusy(null);
+                }
+              }}
+              className="px-3.5 py-1.5 rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            >
+              {bulkBusy === "stitch" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Layers className="w-3.5 h-3.5" />
+              )}
+              {bulkBusy === "stitch"
+                ? "Stitching..."
+                : `Stitch (${selectedIds.length})`}
+            </button>
+
+            <button
+              type="button"
+              disabled={selectedIds.length === 0 || bulkBusy !== null}
+              onClick={() => setConfirmBulkDelete(true)}
+              className="px-3 py-1.5 rounded-xl bg-rose-600/90 hover:bg-rose-500 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            >
+              {bulkBusy === "delete" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="w-3.5 h-3.5" />
+              )}
+              Delete
+            </button>
+          </div>
         </div>
       )}
 
@@ -327,12 +509,14 @@ export function ClipLibrary({
               <Film className="w-7 h-7 text-zinc-600" />
             </div>
             <h2 className="font-brand-black text-xl text-white">
-              {onlyFavorites ? "No favorite clips yet" : "No clips yet"}
+              {onlyFavorites ? "No favorite clips yet" : "No clips found"}
             </h2>
             <p className="text-sm text-zinc-400 mt-1.5 leading-relaxed">
               {onlyFavorites
                 ? "Star your best moments to keep them safe from automatic cleanup."
-                : `Jump into a game and press ${saveHotkey} anytime to save a clip—Clippy detects your game automatically.`}
+                : query.trim() || selectedTag || selectedGame !== "All"
+                  ? "Try clearing your search or game/tag filters."
+                  : `Jump into a game and press ${saveHotkey} anytime to save a clip—Clippy detects your game automatically.`}
             </p>
           </div>
         ) : (
@@ -342,16 +526,16 @@ export function ClipLibrary({
                 (t) => t.kind !== "mix"
               ).length;
               const isRenaming = renamingId === clip.id;
-              const stitchOrder = stitchIds.indexOf(clip.id);
-              const isSelectedForStitch = stitchOrder >= 0;
+              const selectOrder = selectedIds.indexOf(clip.id);
+              const isSelected = selectOrder >= 0;
 
               return (
                 <div
                   key={clip.id}
                   onClick={() => {
                     if (isRenaming) return;
-                    if (stitchMode) {
-                      setStitchIds((prev) =>
+                    if (selectMode) {
+                      setSelectedIds((prev) =>
                         prev.includes(clip.id)
                           ? prev.filter((id) => id !== clip.id)
                           : [...prev, clip.id]
@@ -365,7 +549,7 @@ export function ClipLibrary({
                     setMenu({ x: e.clientX, y: e.clientY, clip });
                   }}
                   className={`group rounded-2xl bg-surface-1 border overflow-hidden cursor-pointer transition-all hover:-translate-y-0.5 hover:shadow-xl hover:shadow-black/40 ${
-                    isSelectedForStitch
+                    isSelected
                       ? "border-accent ring-2 ring-accent/40"
                       : "border-zinc-800/90 hover:border-accent/60"
                   }`}
@@ -386,16 +570,24 @@ export function ClipLibrary({
 
                     <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-black/20 opacity-80 group-hover:opacity-100 transition-opacity" />
 
-                    <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
-                      <div className="w-12 h-12 rounded-full bg-accent/95 text-white flex items-center justify-center shadow-lg shadow-accent/40">
-                        <Play className="w-5 h-5 fill-white ml-0.5" />
+                    {!selectMode && (
+                      <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
+                        <div className="w-12 h-12 rounded-full bg-accent/95 text-white flex items-center justify-center shadow-lg shadow-accent/40">
+                          <Play className="w-5 h-5 fill-white ml-0.5" />
+                        </div>
                       </div>
-                    </div>
+                    )}
 
                     <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5">
-                      {stitchMode && isSelectedForStitch && (
-                        <span className="w-6 h-6 rounded-full bg-accent text-white text-xs font-bold flex items-center justify-center shadow-lg">
-                          {stitchOrder + 1}
+                      {selectMode && (
+                        <span
+                          className={`w-6 h-6 rounded-full text-xs font-bold flex items-center justify-center shadow-lg border transition-colors ${
+                            isSelected
+                              ? "bg-accent border-accent text-white"
+                              : "bg-black/60 border-white/30 text-transparent"
+                          }`}
+                        >
+                          {isSelected ? selectOrder + 1 : <Check className="w-3 h-3" />}
                         </span>
                       )}
                       <span className="px-2 py-0.5 rounded-md bg-black/70 backdrop-blur text-xs font-semibold text-zinc-100 flex items-center gap-1.5">
@@ -445,57 +637,79 @@ export function ClipLibrary({
                   </div>
 
                   {/* Card footer */}
-                  <div className="px-3.5 py-3 flex items-center justify-between gap-2">
-                    <div className="min-w-0 flex-1">
-                      {isRenaming ? (
-                        <input
-                          ref={renameInputRef}
-                          type="text"
-                          value={renameDraft}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={(e) => setRenameDraft(e.target.value)}
-                          onBlur={() => commitRename(clip)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") {
-                              e.preventDefault();
-                              commitRename(clip);
-                            } else if (e.key === "Escape") {
-                              setRenamingId(null);
-                            }
-                          }}
-                          className="w-full bg-surface-0 border border-accent rounded-lg px-2 py-1 text-sm font-semibold text-white focus:outline-none"
-                        />
-                      ) : (
-                        <div className="text-sm font-semibold text-zinc-100 truncate">
-                          {clip.title}
+                  <div className="px-3.5 py-3 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        {isRenaming ? (
+                          <input
+                            ref={renameInputRef}
+                            type="text"
+                            value={renameDraft}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => setRenameDraft(e.target.value)}
+                            onBlur={() => commitRename(clip)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                commitRename(clip);
+                              } else if (e.key === "Escape") {
+                                setRenamingId(null);
+                              }
+                            }}
+                            className="w-full bg-surface-0 border border-accent rounded-lg px-2 py-1 text-sm font-semibold text-white focus:outline-none"
+                          />
+                        ) : (
+                          <div className="text-sm font-semibold text-zinc-100 truncate">
+                            {clip.title}
+                          </div>
+                        )}
+                        <div className="text-xs text-zinc-500 mt-0.5">
+                          {new Date(clip.created_at).toLocaleString()}
                         </div>
-                      )}
-                      <div className="text-xs text-zinc-500 mt-0.5">
-                        {new Date(clip.created_at).toLocaleString()}
+                      </div>
+
+                      <div
+                        className="flex items-center gap-1 shrink-0"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          title="Copy clip file"
+                          onClick={() => onCopyClip(clip)}
+                          className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-surface-2 transition-colors"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          title="Delete clip"
+                          onClick={() => onDeleteClip(clip)}
+                          className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10 transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                     </div>
 
-                    <div
-                      className="flex items-center gap-1 shrink-0"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <button
-                        type="button"
-                        title="Copy clip file"
-                        onClick={() => onCopyClip(clip)}
-                        className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-surface-2 transition-colors"
+                    {(clip.tags ?? []).length > 0 && (
+                      <div
+                        className="flex flex-wrap gap-1 pt-0.5"
+                        onClick={(e) => e.stopPropagation()}
                       >
-                        <Copy className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        title="Delete clip"
-                        onClick={() => onDeleteClip(clip)}
-                        className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10 transition-colors"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
+                        {clip.tags.slice(0, 4).map((t) => (
+                          <button
+                            key={t}
+                            type="button"
+                            onClick={() =>
+                              setSelectedTag((cur) => (cur === t ? null : t))
+                            }
+                            className="px-1.5 py-0.5 rounded-md bg-surface-2 hover:bg-accent/20 text-[10px] font-medium text-zinc-300 hover:text-accent transition-colors"
+                          >
+                            #{t}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 </div>
               );
@@ -512,6 +726,137 @@ export function ClipLibrary({
           onClose={() => setMenu(null)}
         />
       )}
+
+      {/* Quick Edit Tags Modal */}
+      {tagModalClip && (
+        <div
+          onClick={() => setTagModalClip(null)}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl bg-surface-1 border border-zinc-800 shadow-2xl p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="font-brand-black text-base text-white">
+                  Edit Clip Tags
+                </h3>
+                <p className="text-xs text-zinc-400 truncate mt-0.5">
+                  {tagModalClip.title}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTagModalClip(null)}
+                className="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-200 hover:bg-surface-2"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5 min-h-[28px]">
+              {tagDraftList.length === 0 ? (
+                <span className="text-xs text-zinc-500">
+                  No tags yet — add tags like clutch, funny, ace, or montage.
+                </span>
+              ) : (
+                tagDraftList.map((tag) => (
+                  <span
+                    key={tag}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-accent/15 border border-accent/35 text-xs font-medium text-accent"
+                  >
+                    #{tag}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setTagDraftList((prev) => prev.filter((x) => x !== tag))
+                      }
+                      className="hover:text-white"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))
+              )}
+            </div>
+
+            <div className="flex gap-2">
+              <input
+                type="text"
+                autoFocus
+                value={tagDraftInput}
+                onChange={(e) => setTagDraftInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    addDraftTag();
+                  }
+                }}
+                placeholder="Type a tag and press Enter..."
+                className="flex-1 bg-surface-0 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-accent"
+              />
+              <button
+                type="button"
+                onClick={addDraftTag}
+                className="px-3 py-2 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-700 text-xs font-semibold text-white flex items-center gap-1"
+              >
+                <Plus className="w-3.5 h-3.5" /> Add
+              </button>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setTagModalClip(null)}
+                className="px-4 py-2 rounded-xl bg-surface-2 hover:bg-surface-3 text-xs font-semibold text-zinc-200"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const target = tagModalClip;
+                  const finalTags = tagDraftInput.trim()
+                    ? [...tagDraftList, tagDraftInput.trim()]
+                    : tagDraftList;
+                  setTagModalClip(null);
+                  await onUpdateTags(target, finalTags);
+                }}
+                className="px-4 py-2 rounded-xl bg-accent hover:bg-accent-hover text-xs font-semibold text-white"
+              >
+                Save Tags
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <ConfirmModal
+        open={confirmBulkDelete}
+        title={`Delete ${selectedIds.length} ${selectedIds.length === 1 ? "clip" : "clips"}?`}
+        description={`This will permanently remove ${selectedIds.length} selected ${selectedIds.length === 1 ? "clip" : "clips"} (${formatBytes(selectedBytes)}) from your computer.`}
+        confirmLabel={`Delete ${selectedIds.length} ${selectedIds.length === 1 ? "Clip" : "Clips"}`}
+        danger
+        onCancel={() => setConfirmBulkDelete(false)}
+        onConfirm={async () => {
+          const ids = [...selectedIds];
+          setConfirmBulkDelete(false);
+          setBulkBusy("delete");
+          try {
+            await onBulkDeleteClips(ids);
+            setSelectMode(false);
+            setSelectedIds([]);
+          } finally {
+            setBulkBusy(null);
+          }
+        }}
+      />
+
+      {/* Keep unused icon ref clean */}
+      <span className="hidden">
+        <ArrowUpDown />
+      </span>
     </div>
   );
 }

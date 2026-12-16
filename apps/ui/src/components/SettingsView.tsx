@@ -30,6 +30,7 @@ import type {
   ResourceEstimate,
   RunningApp,
   StorageOverview,
+  ToastPosition,
   UpdateState,
 } from "../types";
 import { api, formatBytes } from "../api";
@@ -50,6 +51,7 @@ interface SettingsViewProps {
   onClipsChanged: () => void;
   onNotify: (msg: string) => void;
   onRerunWizard: () => void;
+  onOpenChangelog?: () => void;
 }
 
 type SettingsSection =
@@ -129,6 +131,7 @@ export function SettingsView({
   onClipsChanged,
   onNotify,
   onRerunWizard,
+  onOpenChangelog,
 }: SettingsViewProps) {
   const [section, setSection] = useState<SettingsSection>("capture");
   const [search, setSearch] = useState("");
@@ -143,8 +146,11 @@ export function SettingsView({
   >("idle");
   const checkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [devices, setDevices] = useState<AudioDevice[]>([]);
+  const [audioLevels, setAudioLevels] = useState<Record<string, number>>({});
   const [runningApps, setRunningApps] = useState<RunningApp[]>([]);
   const [newGameApp, setNewGameApp] = useState("");
+  const [newIgnoredApp, setNewIgnoredApp] = useState("");
+  const [showAllIgnored, setShowAllIgnored] = useState(false);
   const [newExcludedApp, setNewExcludedApp] = useState("");
   const [ovExe, setOvExe] = useState("");
   const [ovRes, setOvRes] = useState<AppConfig["capture"]["resolution"]>("p1080");
@@ -190,6 +196,28 @@ export function SettingsView({
     api.getAudioDevices().then(setDevices).catch(() => {});
     api.getRunningApps().then(setRunningApps).catch(() => {});
   }, []);
+
+  // Poll live WASAPI peak levels ONLY while the Audio settings section is visible
+  useEffect(() => {
+    const audioVisible = search.trim().length > 0 || section === "audio";
+    if (!audioVisible || devices.length === 0) return;
+    let cancelled = false;
+    const ids = devices.map((d) => d.id);
+    const tick = () => {
+      api
+        .getAudioLevels(ids)
+        .then((lv) => {
+          if (!cancelled) setAudioLevels(lv);
+        })
+        .catch(() => {});
+    };
+    tick();
+    const handle = setInterval(tick, 120);
+    return () => {
+      cancelled = true;
+      clearInterval(handle);
+    };
+  }, [section, search, devices]);
 
   useEffect(() => {
     if (
@@ -239,6 +267,30 @@ export function SettingsView({
   const has4kDisplay = displays.some(
     (d) => d.height >= 2160 || d.width >= 3840
   );
+
+  // Storage breakdown by game for visual bar in Settings -> Storage
+  const storageByGame = Array.from(
+    clips.reduce((acc, c) => {
+      const name = c.game_name || "Desktop";
+      const prev = acc.get(name) ?? { bytes: 0, count: 0 };
+      acc.set(name, {
+        bytes: prev.bytes + c.file_size_bytes,
+        count: prev.count + 1,
+      });
+      return acc;
+    }, new Map<string, { bytes: number; count: number }>())
+  )
+    .map(([name, info]) => ({ name, ...info }))
+    .sort((a, b) => b.bytes - a.bytes);
+  const totalGameBytes = storageByGame.reduce((s, g) => s + g.bytes, 0);
+  const BREAKDOWN_COLORS = [
+    "bg-accent",
+    "bg-sky-400",
+    "bg-emerald-400",
+    "bg-amber-400",
+    "bg-rose-400",
+    "bg-fuchsia-400",
+  ];
 
   // Unique games present in the clip library for Manual Cleanup
   const cleanupGames = Array.from(
@@ -671,7 +723,7 @@ export function SettingsView({
                     },
                     {
                       label: "In-Game Clip Notification",
-                      sub: "Show a subtle banner in the top-right when a clip saves",
+                      sub: "Show a subtle banner over your game when a clip saves",
                       val: draft.capture.show_clip_notification,
                       onChange: (v: boolean) =>
                         persist({
@@ -679,6 +731,19 @@ export function SettingsView({
                           capture: {
                             ...draft.capture,
                             show_clip_notification: v,
+                          },
+                        }),
+                    },
+                    {
+                      label: "Long Recording Corner Indicator",
+                      sub: "Show a tiny pulsing REC timer pill in the corner while Long Recording is active",
+                      val: draft.capture.show_recording_indicator ?? false,
+                      onChange: (v: boolean) =>
+                        persist({
+                          ...draft,
+                          capture: {
+                            ...draft.capture,
+                            show_recording_indicator: v,
                           },
                         }),
                     },
@@ -722,6 +787,71 @@ export function SettingsView({
                       />
                     </div>
                   ))}
+
+                  {(draft.capture.show_clip_notification ||
+                    draft.capture.show_recording_indicator) && (
+                    <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                      <div>
+                        <div className="text-xs font-semibold text-zinc-100">
+                          Overlay Corner Position
+                        </div>
+                        <div className="text-xs text-zinc-400 mt-0.5">
+                          Choose which screen corner in-game popups and the REC pill appear in
+                        </div>
+                      </div>
+                      <Select<ToastPosition>
+                        className="w-44"
+                        value={draft.capture.toast_position ?? "top_right"}
+                        onChange={(toast_position) =>
+                          persist({
+                            ...draft,
+                            capture: { ...draft.capture, toast_position },
+                          })
+                        }
+                        options={[
+                          { value: "top_right", label: "Top Right" },
+                          { value: "bottom_right", label: "Bottom Right" },
+                          { value: "top_left", label: "Top Left" },
+                          { value: "bottom_left", label: "Bottom Left" },
+                        ]}
+                      />
+                    </div>
+                  )}
+
+                  {draft.capture.save_sound && (
+                    <div className="px-4 py-3.5 space-y-2">
+                      <div className="flex items-center justify-between text-xs">
+                        <div>
+                          <div className="font-semibold text-zinc-100">
+                            Save Sound Volume
+                          </div>
+                          <div className="text-zinc-400 mt-0.5">
+                            Adjust how loud the clip-saved chime plays
+                          </div>
+                        </div>
+                        <span className="font-semibold text-accent tabular-nums">
+                          {Math.round((draft.capture.save_sound_volume ?? 0.8) * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.1}
+                        max={1}
+                        step={0.05}
+                        value={draft.capture.save_sound_volume ?? 0.8}
+                        onChange={(e) =>
+                          persist({
+                            ...draft,
+                            capture: {
+                              ...draft.capture,
+                              save_sound_volume: parseFloat(e.target.value),
+                            },
+                          })
+                        }
+                        className="w-full clippy-slider"
+                      />
+                    </div>
+                  )}
                 </div>
               </section>
             )}
@@ -729,7 +859,7 @@ export function SettingsView({
           {/* AUDIO — Clean Input & Output Device Sections */}
           {showSection("audio") &&
             matchesSearch(
-              "audio input output mic microphone speaker headset volume device track mute youtube music spotify chrome browser exclude app game only discord"
+              "audio input output mic microphone speaker headset volume device track mute youtube music spotify chrome browser exclude app game only discord noise gate push to talk meter"
             ) && (
               <section className="space-y-4">
                 <div>
@@ -750,6 +880,7 @@ export function SettingsView({
                   devices={outputs}
                   selectedIds={draft.audio.output_device_ids ?? []}
                   deviceGains={draft.audio.device_gains ?? {}}
+                  levels={audioLevels}
                   onChangeSelected={(output_device_ids) =>
                     persist({
                       ...draft,
@@ -781,6 +912,7 @@ export function SettingsView({
                   devices={inputs}
                   selectedIds={draft.audio.input_device_ids ?? []}
                   deviceGains={draft.audio.device_gains ?? {}}
+                  levels={audioLevels}
                   onChangeSelected={(input_device_ids) =>
                     persist({
                       ...draft,
@@ -804,6 +936,94 @@ export function SettingsView({
                     })
                   }
                 />
+
+                {/* Microphone Noise Gate & Push-to-Talk */}
+                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-4">
+                  <div>
+                    <div className="text-sm font-semibold text-zinc-100">
+                      Microphone Cleanup
+                    </div>
+                    <div className="text-xs text-zinc-400 mt-0.5">
+                      Keep mechanical keyboard clatter, PC fans, and background
+                      hum out of your mic track.
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl bg-surface-0/70 border border-zinc-800/80 divide-y divide-zinc-800/70">
+                    <div className="px-3.5 py-3 space-y-3">
+                      <div className="flex items-center justify-between gap-4">
+                        <div>
+                          <div className="text-xs font-semibold text-zinc-100">
+                            Mic Noise Gate
+                          </div>
+                          <div className="text-[11px] text-zinc-400 mt-0.5">
+                            Smoothly mutes your mic between sentences when volume
+                            drops below the threshold.
+                          </div>
+                        </div>
+                        <ToggleSwitch
+                          checked={draft.audio.mic_noise_gate ?? false}
+                          onChange={(mic_noise_gate) =>
+                            persist({
+                              ...draft,
+                              audio: { ...draft.audio, mic_noise_gate },
+                            })
+                          }
+                          ariaLabel="Mic Noise Gate"
+                        />
+                      </div>
+
+                      {draft.audio.mic_noise_gate && (
+                        <div className="pt-2 border-t border-zinc-800/70 space-y-1.5">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="text-zinc-400">
+                              Gate Sensitivity Threshold
+                            </span>
+                            <span className="font-semibold text-accent tabular-nums">
+                              {Math.round(draft.audio.mic_noise_gate_db ?? -42)} dB
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={-60}
+                            max={-20}
+                            step={2}
+                            value={draft.audio.mic_noise_gate_db ?? -42}
+                            onChange={(e) =>
+                              persist({
+                                ...draft,
+                                audio: {
+                                  ...draft.audio,
+                                  mic_noise_gate_db: Number(e.target.value),
+                                },
+                              })
+                            }
+                            className="w-full clippy-slider"
+                          />
+                          <div className="flex justify-between text-[10px] text-zinc-500">
+                            <span>Light (-60 dB)</span>
+                            <span>Balanced (-42 dB)</span>
+                            <span>Strong (-20 dB)</span>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="p-2">
+                      <KeybindRecorder
+                        label="Push-to-Talk Key"
+                        description="Optional: only record your mic while holding this key (unset = always active)"
+                        value={draft.audio.mic_push_to_talk_key ?? ""}
+                        onChange={(mic_push_to_talk_key) =>
+                          persist({
+                            ...draft,
+                            audio: { ...draft.audio, mic_push_to_talk_key },
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+                </div>
 
                 {/* App Audio Filtering — Mute YouTube Music / Spotify / Chrome or record Game Only */}
                 <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-4">
@@ -1334,6 +1554,59 @@ export function SettingsView({
                   </div>
                 </div>
 
+                {/* Storage Breakdown by Game */}
+                {storageByGame.length > 0 && totalGameBytes > 0 && (
+                  <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <div className="text-sm font-semibold text-zinc-100">
+                          Space Used by Game
+                        </div>
+                        <div className="text-xs text-zinc-400 mt-0.5">
+                          Breakdown of your saved clip library across games
+                        </div>
+                      </div>
+                      <span className="text-xs font-semibold text-zinc-200 tabular-nums">
+                        {formatBytes(totalGameBytes)}
+                      </span>
+                    </div>
+
+                    <div className="h-2.5 w-full rounded-full bg-surface-0 border border-zinc-800 overflow-hidden flex">
+                      {storageByGame.slice(0, 6).map((g, idx) => {
+                        const pct = Math.max(2, (g.bytes / totalGameBytes) * 100);
+                        return (
+                          <div
+                            key={g.name}
+                            title={`${g.name}: ${formatBytes(g.bytes)} (${g.count} clips)`}
+                            className={`${BREAKDOWN_COLORS[idx % BREAKDOWN_COLORS.length]} h-full transition-all`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      {storageByGame.slice(0, 8).map((g, idx) => (
+                        <button
+                          key={g.name}
+                          type="button"
+                          onClick={() => setCleanupGame(g.name)}
+                          title="Click to select this game in Manual Cleanup below"
+                          className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-surface-0 hover:bg-surface-2 border border-zinc-800 text-[11px] text-zinc-200 transition-colors"
+                        >
+                          <span
+                            className={`w-2 h-2 rounded-full ${BREAKDOWN_COLORS[idx % BREAKDOWN_COLORS.length]}`}
+                          />
+                          <span className="font-medium">{g.name}</span>
+                          <span className="text-zinc-400 tabular-nums">
+                            {formatBytes(g.bytes)} · {g.count}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {/* Manual Clip Cleanup */}
                 <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-4">
                   <div>
@@ -1650,6 +1923,103 @@ export function SettingsView({
                     </button>
                   </div>
                 </div>
+
+                {/* Ignored Apps / Exclusions */}
+                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <div className="text-sm font-semibold text-zinc-100">
+                        Ignored Apps
+                      </div>
+                      <div className="text-xs text-zinc-400 mt-0.5">
+                        Apps listed here are never treated as games (useful for launchers, Wallpaper Engine, or emulators).
+                      </div>
+                    </div>
+                    <span className="px-2.5 py-1 rounded-full bg-surface-2 border border-zinc-800 text-[11px] font-semibold text-zinc-300 shrink-0 tabular-nums">
+                      {(draft.games.ignored_executables ?? []).length} ignored
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {(showAllIgnored
+                      ? draft.games.ignored_executables
+                      : draft.games.ignored_executables.slice(0, 10)
+                    ).map((exe) => (
+                      <span
+                        key={exe}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-surface-0 border border-zinc-800 text-[11px] text-zinc-300"
+                      >
+                        {exe}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            persist({
+                              ...draft,
+                              games: {
+                                ...draft.games,
+                                ignored_executables:
+                                  draft.games.ignored_executables.filter(
+                                    (x) => x !== exe
+                                  ),
+                              },
+                            })
+                          }
+                          className="text-zinc-500 hover:text-rose-400"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </span>
+                    ))}
+                    {draft.games.ignored_executables.length > 10 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllIgnored((v) => !v)}
+                        className="px-2.5 py-1 rounded-lg bg-surface-2 hover:bg-surface-3 border border-zinc-700 text-[11px] font-semibold text-zinc-300"
+                      >
+                        {showAllIgnored
+                          ? "Show fewer"
+                          : `+${draft.games.ignored_executables.length - 10} more`}
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex gap-2">
+                    <input
+                      list="running-apps-list"
+                      placeholder="Ignore app (e.g. wallpaper64.exe)"
+                      value={newIgnoredApp}
+                      onChange={(e) => setNewIgnoredApp(e.target.value)}
+                      className="flex-1 bg-surface-0 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-accent"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const clean = newIgnoredApp.trim();
+                        if (
+                          !clean ||
+                          draft.games.ignored_executables.some(
+                            (x) => x.toLowerCase() === clean.toLowerCase()
+                          )
+                        )
+                          return;
+                        setNewIgnoredApp("");
+                        persist({
+                          ...draft,
+                          games: {
+                            ...draft.games,
+                            ignored_executables: [
+                              clean,
+                              ...draft.games.ignored_executables,
+                            ],
+                          },
+                        });
+                      }}
+                      className="px-3.5 py-2 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-700 text-xs font-semibold text-white flex items-center gap-1"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> Ignore
+                    </button>
+                  </div>
+                </div>
               </section>
             )}
 
@@ -1750,6 +2120,15 @@ export function SettingsView({
                           <span className="px-2 py-0.5 rounded-full bg-accent/15 border border-accent/35 text-accent text-[11px] font-semibold tabular-nums">
                             v{appVersion}
                           </span>
+                        )}
+                        {onOpenChangelog && (
+                          <button
+                            type="button"
+                            onClick={onOpenChangelog}
+                            className="text-[11px] font-medium text-zinc-400 hover:text-accent underline decoration-zinc-700 hover:decoration-accent underline-offset-2 transition-colors"
+                          >
+                            What&apos;s New
+                          </button>
                         )}
                         <span className="text-xs text-zinc-500">
                           · Published by Grav

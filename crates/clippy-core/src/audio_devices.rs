@@ -1,6 +1,6 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -101,6 +101,53 @@ pub fn list_audio_devices() -> Result<Vec<AudioDevice>> {
 #[cfg(not(windows))]
 pub fn list_audio_devices() -> Result<Vec<AudioDevice>> {
     Ok(Vec::new())
+}
+
+/// Samples live peak audio levels (`0.0..=1.0`) for each requested Windows audio endpoint
+/// via `IAudioMeterInformation`. Fast, read-only, and never interrupts playback or capture.
+#[cfg(windows)]
+pub fn get_audio_device_levels(device_ids: &[String]) -> HashMap<String, f32> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+    use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+
+    let mut out = HashMap::with_capacity(device_ids.len());
+    if device_ids.is_empty() {
+        return out;
+    }
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return out;
+        };
+
+        for id in device_ids {
+            let wide: Vec<u16> = OsStr::new(id).encode_wide().chain(Some(0)).collect();
+            let Ok(dev) = enumerator.GetDevice(PCWSTR(wide.as_ptr())) else {
+                continue;
+            };
+            let Ok(meter) = dev.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None) else {
+                continue;
+            };
+            if let Ok(peak) = meter.GetPeakValue() {
+                out.insert(id.clone(), peak.clamp(0.0, 1.0));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn get_audio_device_levels(_device_ids: &[String]) -> HashMap<String, f32> {
+    HashMap::new()
 }
 
 #[cfg(windows)]

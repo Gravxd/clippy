@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ZoomIn, ZoomOut } from "lucide-react";
+import type { CutRange } from "../types";
 
 interface TimelineTrimmerProps {
   duration: number;
   currentTime: number;
   trimStart: number;
   trimEnd: number;
+  cutRanges?: CutRange[];
   filmstripUrl: string | null;
   waveform?: number[];
   bookmarks: number[];
@@ -37,6 +39,7 @@ export function TimelineTrimmer({
   currentTime,
   trimStart,
   trimEnd,
+  cutRanges = [],
   filmstripUrl,
   waveform = [],
   bookmarks,
@@ -270,15 +273,39 @@ export function TimelineTrimmer({
                 />
               )}
 
-              {/* Bookmark pins */}
+              {/* Middle cut sections */}
+              {cutRanges.map((c, idx) => {
+                const l = (c.start / safeDur) * 100;
+                const w = ((c.end - c.start) / safeDur) * 100;
+                return (
+                  <div
+                    key={`cut-${idx}`}
+                    style={{
+                      left: `${l}%`,
+                      width: `${w}%`,
+                      backgroundImage:
+                        "repeating-linear-gradient(135deg, rgba(136,19,55,0.65), rgba(136,19,55,0.65) 5px, rgba(244,63,94,0.3) 5px, rgba(244,63,94,0.3) 10px)",
+                    }}
+                    className="absolute inset-y-0 pointer-events-none"
+                  />
+                );
+              })}
+
+              {/* Interactive clickable bookmark pins */}
               {bookmarks.map((bm, i) => {
                 const pct = Math.max(0, Math.min(100, (bm / safeDur) * 100));
                 return (
-                  <div
+                  <button
                     key={`${bm}-${i}`}
+                    type="button"
                     style={{ left: `${pct}%` }}
-                    title={`Bookmark at ${fmtPrecise(bm)}`}
-                    className="absolute top-[52px] -translate-x-1/2 w-2 h-2 rounded-full bg-amber-400 ring-2 ring-black/70 pointer-events-none"
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSeek(bm);
+                    }}
+                    title={`Jump to bookmark at ${fmtPrecise(bm)}`}
+                    className="absolute top-[50px] -translate-x-1/2 z-20 w-2.5 h-2.5 rounded-full bg-amber-400 hover:scale-125 ring-2 ring-black/75 transition-transform"
                   />
                 );
               })}

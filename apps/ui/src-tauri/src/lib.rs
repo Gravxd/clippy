@@ -1,6 +1,8 @@
 mod updater;
 
-use clippy_core::audio_devices::{list_audio_devices, list_running_apps, AudioDevice, RunningApp};
+use clippy_core::audio_devices::{
+    get_audio_device_levels, list_audio_devices, list_running_apps, AudioDevice, RunningApp,
+};
 use clippy_core::config::{AppConfig, ResourceEstimate};
 use clippy_core::db::{ClipEdits, ClipRecord, ClippyDb, ScreenshotRecord};
 use clippy_core::game_icons::resolve_game_icons;
@@ -8,7 +10,8 @@ use clippy_core::hardware::{probe_hardware_capabilities, HardwareCapabilities};
 use clippy_core::ipc::{DaemonCommand, DaemonStatus, DAEMON_IPC_ADDR};
 use clippy_core::media::{
     copy_file_to_clipboard, export_edited_clip, extract_isolated_audio_tracks, generate_filmstrip,
-    generate_waveform_peaks, stitch_clips, ExportOptions, ExportResult, ExtractedTrackFile,
+    generate_track_waveforms, generate_waveform_peaks, stitch_clips, ExportOptions, ExportResult,
+    ExtractedTrackFile,
 };
 use clippy_core::storage::{dir_size_bytes, list_displays, list_drives, DisplayInfo, DriveInfo};
 use clippy_core::subtitles::{
@@ -188,6 +191,61 @@ struct CleanupResult {
 fn delete_clip(clip_id: String) -> Result<bool, String> {
     let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
     db.delete_clip(&clip_id, true).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_audio_levels(device_ids: Vec<String>) -> std::collections::HashMap<String, f32> {
+    get_audio_device_levels(&device_ids)
+}
+
+#[tauri::command]
+fn update_clip_tags(clip_id: String, tags: Vec<String>) -> Result<(), String> {
+    let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+    db.update_clip_tags(&clip_id, &tags)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn update_clip_bookmarks(clip_id: String, bookmarks: Vec<f64>) -> Result<(), String> {
+    let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+    db.update_clip_bookmarks(&clip_id, &bookmarks)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_clips_bulk(clip_ids: Vec<String>) -> Result<CleanupResult, String> {
+    let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+    let (deleted_count, freed_bytes) = db
+        .delete_clips_bulk(&clip_ids)
+        .map_err(|e| e.to_string())?;
+    Ok(CleanupResult {
+        deleted_count,
+        freed_bytes,
+    })
+}
+
+#[tauri::command]
+fn set_favorites_bulk(clip_ids: Vec<String>, favorite: bool) -> Result<(), String> {
+    let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+    db.set_favorites_bulk(&clip_ids, favorite)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn prepare_clip_track_waveforms(
+    clip_id: String,
+    bars: Option<usize>,
+) -> Result<std::collections::HashMap<String, Vec<f32>>, String> {
+    tokio::task::spawn_blocking(move || {
+        let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+        let clip = db
+            .get_clip(&clip_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "clip not found".to_string())?;
+        generate_track_waveforms(&clip, bars.unwrap_or(140)).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -503,16 +561,22 @@ pub fn run() {
             get_displays,
             get_hardware_capabilities,
             get_audio_devices,
+            get_audio_levels,
             get_running_apps,
             get_game_icons,
             list_clips,
             save_clip_edits,
             rename_clip,
             toggle_favorite,
+            update_clip_tags,
+            update_clip_bookmarks,
             delete_clip,
+            delete_clips_bulk,
+            set_favorites_bulk,
             cleanup_clips,
             prepare_clip_filmstrip,
             prepare_clip_waveform,
+            prepare_clip_track_waveforms,
             prepare_clip_audio_tracks,
             get_whisper_status,
             generate_clip_subtitles,

@@ -32,6 +32,8 @@ export const api = {
   getHardwareCapabilities: () =>
     invoke<HardwareCapabilities>("get_hardware_capabilities"),
   getAudioDevices: () => invoke<AudioDevice[]>("get_audio_devices"),
+  getAudioLevels: (deviceIds: string[]) =>
+    invoke<Record<string, number>>("get_audio_levels", { deviceIds }),
   getRunningApps: () => invoke<RunningApp[]>("get_running_apps"),
   getGameIcons: () => invoke<Record<string, string>>("get_game_icons"),
   listClips: () => invoke<ClipRecord[]>("list_clips"),
@@ -41,7 +43,15 @@ export const api = {
     invoke<void>("rename_clip", { clipId, title }),
   toggleFavorite: (clipId: string, favorite: boolean) =>
     invoke<void>("toggle_favorite", { clipId, favorite }),
+  updateClipTags: (clipId: string, tags: string[]) =>
+    invoke<void>("update_clip_tags", { clipId, tags }),
+  updateClipBookmarks: (clipId: string, bookmarks: number[]) =>
+    invoke<void>("update_clip_bookmarks", { clipId, bookmarks }),
   deleteClip: (clipId: string) => invoke<boolean>("delete_clip", { clipId }),
+  deleteClipsBulk: (clipIds: string[]) =>
+    invoke<CleanupResult>("delete_clips_bulk", { clipIds }),
+  setFavoritesBulk: (clipIds: string[], favorite: boolean) =>
+    invoke<void>("set_favorites_bulk", { clipIds, favorite }),
   cleanupClips: (
     gameName: string | null,
     olderThanDays: number | null,
@@ -56,6 +66,11 @@ export const api = {
     invoke<string>("prepare_clip_filmstrip", { clipId }),
   prepareClipWaveform: (clipId: string, bars?: number) =>
     invoke<number[]>("prepare_clip_waveform", { clipId, bars: bars ?? 140 }),
+  prepareClipTrackWaveforms: (clipId: string, bars?: number) =>
+    invoke<Record<string, number[]>>("prepare_clip_track_waveforms", {
+      clipId,
+      bars: bars ?? 140,
+    }),
   prepareClipAudioTracks: (clipId: string) =>
     invoke<ExtractedTrackFile[]>("prepare_clip_audio_tracks", { clipId }),
   getWhisperStatus: () => invoke<WhisperStatus>("get_whisper_status"),

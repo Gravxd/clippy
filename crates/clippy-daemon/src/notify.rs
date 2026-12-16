@@ -1,9 +1,12 @@
-use std::sync::OnceLock;
+use clippy_core::config::ToastPosition;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Synthesizes a subtle, warm, studio-style double-tap confirmation chime (no harsh beep).
-fn build_success_chime_wav() -> Vec<u8> {
+fn build_success_chime_wav(volume: f32) -> Vec<u8> {
     const SAMPLE_RATE: u32 = 44_100;
     const DURATION_SECS: f32 = 0.24;
+    let vol = volume.clamp(0.0, 1.0);
     let total_samples = (SAMPLE_RATE as f32 * DURATION_SECS) as usize;
     let mut pcm: Vec<i16> = Vec::with_capacity(total_samples);
 
@@ -27,7 +30,7 @@ fn build_success_chime_wav() -> Vec<u8> {
             s += (tone + warmth) * attack * decay * 0.24;
         }
 
-        pcm.push((s.clamp(-1.0, 1.0) * 32767.0) as i16);
+        pcm.push(((s * vol).clamp(-1.0, 1.0) * 32767.0) as i16);
     }
 
     let data_bytes = (pcm.len() * 2) as u32;
@@ -51,17 +54,27 @@ fn build_success_chime_wav() -> Vec<u8> {
     wav
 }
 
-static CHIME_WAV: OnceLock<Vec<u8>> = OnceLock::new();
+// Keeps the latest synthesized WAV buffer alive across SND_ASYNC playback
+static ACTIVE_CHIME_WAV: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
 
 #[cfg(windows)]
-pub fn play_clip_saved_chime() {
+pub fn play_clip_saved_chime(volume: f32) {
+    if volume <= 0.01 {
+        return;
+    }
     use windows::core::PCWSTR;
     use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 
-    let wav = CHIME_WAV.get_or_init(build_success_chime_wav);
+    let cell = ACTIVE_CHIME_WAV.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = cell.lock().unwrap();
+    // Stop any previous async sound before replacing buffer memory
+    unsafe {
+        let _ = PlaySoundW(PCWSTR::null(), None, SND_ASYNC);
+    }
+    *guard = build_success_chime_wav(volume);
     unsafe {
         let _ = PlaySoundW(
-            PCWSTR(wav.as_ptr() as *const u16),
+            PCWSTR(guard.as_ptr() as *const u16),
             None,
             SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
         );
@@ -69,7 +82,7 @@ pub fn play_clip_saved_chime() {
 }
 
 #[cfg(not(windows))]
-pub fn play_clip_saved_chime() {}
+pub fn play_clip_saved_chime(_volume: f32) {}
 
 /// Signed distance function for a rounded rectangle centered at `(cx, cy)` with half-size `(hx, hy)`.
 fn sdf_round_rect(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
@@ -217,20 +230,24 @@ fn render_pill_backdrop(buf: &mut [u8], w: usize, h: usize, pad: f32) {
 /// Shows a sleek, non-distracting, antialiased dark-glass pill overlay with our Clippy logo
 /// that glides smoothly into the top-right corner over games and fades out gently.
 #[cfg(windows)]
-pub fn show_clip_saved_toast(game_name: String, duration_secs: u32) {
+pub fn show_clip_saved_toast(game_name: String, duration_secs: u32, position: ToastPosition) {
     let dur_label = if duration_secs >= 60 && duration_secs % 60 == 0 {
         format!("{}m", duration_secs / 60)
     } else {
         format!("{duration_secs}s")
     };
-    show_overlay_toast("Clip Saved".to_string(), format!("{game_name} · {dur_label}"));
+    show_overlay_toast(
+        "Clip Saved".to_string(),
+        format!("{game_name} · {dur_label}"),
+        position,
+    );
 }
 
 #[cfg(not(windows))]
-pub fn show_clip_saved_toast(_game_name: String, _duration_secs: u32) {}
+pub fn show_clip_saved_toast(_game_name: String, _duration_secs: u32, _position: ToastPosition) {}
 
 #[cfg(windows)]
-pub fn show_overlay_toast(heading: String, subtitle: String) {
+pub fn show_overlay_toast(heading: String, subtitle: String, position: ToastPosition) {
     std::thread::spawn(move || {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
@@ -247,8 +264,9 @@ pub fn show_overlay_toast(heading: String, subtitle: String) {
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetSystemMetrics,
             PeekMessageW, RegisterClassW, ShowWindow, TranslateMessage, UpdateLayeredWindow, MSG,
-            PM_REMOVE, SM_CXSCREEN, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+            PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+            WS_POPUP,
         };
 
         fn to_wide(s: &str) -> Vec<u16> {
@@ -284,8 +302,21 @@ pub fn show_overlay_toast(heading: String, subtitle: String) {
             let _ = RegisterClassW(&wc);
 
             let screen_w = GetSystemMetrics(SM_CXSCREEN);
-            let base_x = (screen_w - WIN_W - MARGIN_X).max(8);
-            let base_y = MARGIN_Y;
+            let screen_h = GetSystemMetrics(SM_CYSCREEN);
+            let (base_x, base_y, slide_sign) = match position {
+                ToastPosition::TopRight => ((screen_w - WIN_W - MARGIN_X).max(8), MARGIN_Y, -1.0f32),
+                ToastPosition::TopLeft => (MARGIN_X, MARGIN_Y, -1.0f32),
+                ToastPosition::BottomRight => (
+                    (screen_w - WIN_W - MARGIN_X).max(8),
+                    (screen_h - WIN_H - MARGIN_Y - 48).max(8),
+                    1.0f32,
+                ),
+                ToastPosition::BottomLeft => (
+                    MARGIN_X,
+                    (screen_h - WIN_H - MARGIN_Y - 48).max(8),
+                    1.0f32,
+                ),
+            };
 
             let Ok(hwnd) = CreateWindowExW(
                 WS_EX_TOPMOST
@@ -474,11 +505,11 @@ pub fn show_overlay_toast(heading: String, subtitle: String) {
                 let (alpha, dy) = if t < IN_MS {
                     let p = (t / IN_MS).clamp(0.0, 1.0);
                     let ease = 1.0 - (1.0 - p).powi(3);
-                    ((ease * 255.0) as u8, ((1.0 - ease) * -12.0) as i32)
+                    ((ease * 255.0) as u8, ((1.0 - ease) * 12.0 * slide_sign) as i32)
                 } else if t > OUT_START_MS {
                     let p = ((t - OUT_START_MS) / (TOTAL_MS - OUT_START_MS)).clamp(0.0, 1.0);
                     let ease = p * p;
-                    (((1.0 - ease) * 255.0) as u8, (ease * -10.0) as i32)
+                    (((1.0 - ease) * 255.0) as u8, (ease * 10.0 * slide_sign) as i32)
                 } else {
                     (255u8, 0i32)
                 };
@@ -517,4 +548,291 @@ pub fn show_overlay_toast(heading: String, subtitle: String) {
 }
 
 #[cfg(not(windows))]
-pub fn show_overlay_toast(_heading: String, _subtitle: String) {}
+pub fn show_overlay_toast(_heading: String, _subtitle: String, _position: ToastPosition) {}
+
+pub struct RecordingIndicatorHandle {
+    stop: Arc<AtomicBool>,
+}
+
+impl RecordingIndicatorHandle {
+    pub fn stop(self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Optional minimal click-through corner pill (`● REC 00:00`) shown only while Long Recording
+/// is active and the user opted in.
+#[cfg(windows)]
+pub fn spawn_recording_indicator(position: ToastPosition) -> RecordingIndicatorHandle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = stop.clone();
+
+    std::thread::spawn(move || {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
+            GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
+            ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+            DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
+            FW_SEMIBOLD, OUT_DEFAULT_PRECIS, TRANSPARENT,
+        };
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetSystemMetrics,
+            PeekMessageW, RegisterClassW, ShowWindow, TranslateMessage, UpdateLayeredWindow, MSG,
+            PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+            WS_POPUP,
+        };
+
+        fn to_wide(s: &str) -> Vec<u16> {
+            OsStr::new(s).encode_wide().chain(Some(0)).collect()
+        }
+
+        const PAD: i32 = 8;
+        const PILL_W: i32 = 114;
+        const PILL_H: i32 = 30;
+        const WIN_W: i32 = PILL_W + PAD * 2;
+        const WIN_H: i32 = PILL_H + PAD * 2;
+
+        unsafe extern "system" fn wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        unsafe {
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let class_name = to_wide("ClippyRecIndicatorOverlay");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+
+            let screen_w = GetSystemMetrics(SM_CXSCREEN);
+            let screen_h = GetSystemMetrics(SM_CYSCREEN);
+            let (base_x, base_y) = match position {
+                ToastPosition::TopRight => ((screen_w - WIN_W - 18).max(8), 16),
+                ToastPosition::TopLeft => (18, 16),
+                ToastPosition::BottomRight => (
+                    (screen_w - WIN_W - 18).max(8),
+                    (screen_h - WIN_H - 64).max(8),
+                ),
+                ToastPosition::BottomLeft => (18, (screen_h - WIN_H - 64).max(8)),
+            };
+
+            let Ok(hwnd) = CreateWindowExW(
+                WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_LAYERED,
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(to_wide("Clippy REC").as_ptr()),
+                WS_POPUP,
+                base_x,
+                base_y,
+                WIN_W,
+                WIN_H,
+                None,
+                None,
+                hinst,
+                None,
+            ) else {
+                return;
+            };
+
+            let screen_dc = GetDC(None);
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let text_dc = CreateCompatibleDC(screen_dc);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: WIN_W,
+                    biHeight: -WIN_H,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            let mut text_bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let Ok(hbmp) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+            else {
+                let _ = DeleteDC(text_dc);
+                let _ = DeleteDC(mem_dc);
+                ReleaseDC(None, screen_dc);
+                let _ = DestroyWindow(hwnd);
+                return;
+            };
+            let Ok(tbmp) = CreateDIBSection(text_dc, &bmi, DIB_RGB_COLORS, &mut text_bits, None, 0)
+            else {
+                let _ = DeleteObject(hbmp);
+                let _ = DeleteDC(text_dc);
+                let _ = DeleteDC(mem_dc);
+                ReleaseDC(None, screen_dc);
+                let _ = DestroyWindow(hwnd);
+                return;
+            };
+            let old_bmp = SelectObject(mem_dc, hbmp);
+            let old_tbmp = SelectObject(text_dc, tbmp);
+
+            let font_name = to_wide("Segoe UI Variable Text");
+            let font = CreateFontW(
+                -13,
+                0,
+                0,
+                0,
+                FW_SEMIBOLD.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.0 as u32,
+                OUT_DEFAULT_PRECIS.0 as u32,
+                0,
+                ANTIALIASED_QUALITY.0 as u32,
+                DEFAULT_PITCH.0 as u32,
+                PCWSTR(font_name.as_ptr()),
+            );
+            SetBkMode(text_dc, TRANSPARENT);
+            SetTextColor(text_dc, COLORREF(0x00FF_FFFF));
+            let old_font = SelectObject(text_dc, font);
+
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+            let start = std::time::Instant::now();
+            let mut msg = MSG::default();
+            let size = SIZE { cx: WIN_W, cy: WIN_H };
+            let src_pt = POINT { x: 0, y: 0 };
+            let dst_pt = POINT { x: base_x, y: base_y };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 245,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+
+            while !stop_c.load(Ordering::Relaxed) {
+                while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                let elapsed = start.elapsed().as_secs();
+                let pulse = (0.55 + 0.45 * (start.elapsed().as_secs_f32() * 3.5).sin()).clamp(0.2, 1.0);
+                let label = format!("REC {:02}:{:02}", elapsed / 60, elapsed % 60);
+
+                let pixel_slice = std::slice::from_raw_parts_mut(
+                    bits_ptr as *mut u8,
+                    (WIN_W * WIN_H * 4) as usize,
+                );
+                let text_slice = std::slice::from_raw_parts_mut(
+                    text_bits as *mut u8,
+                    (WIN_W * WIN_H * 4) as usize,
+                );
+
+                // Render dark glass pill + pulsing red recording dot
+                let cx = WIN_W as f32 * 0.5;
+                let cy = WIN_H as f32 * 0.5;
+                let hx = PILL_W as f32 * 0.5;
+                let hy = PILL_H as f32 * 0.5;
+                let dot_cx = PAD as f32 + 16.0;
+                let dot_cy = cy;
+
+                for y in 0..WIN_H as usize {
+                    for x in 0..WIN_W as usize {
+                        let px = x as f32 + 0.5;
+                        let py = y as f32 + 0.5;
+                        let idx = (y * WIN_W as usize + x) * 4;
+                        let px_out = &mut pixel_slice[idx..idx + 4];
+                        px_out.fill(0);
+
+                        let d = sdf_round_rect(px, py, cx, cy, hx, hy, hy);
+                        if d < 1.0 {
+                            let cov = (0.5 - d).clamp(0.0, 1.0);
+                            blend_premul(px_out, 18.0, 18.0, 24.0, cov * 0.9);
+                            if d > -1.2 {
+                                blend_premul(px_out, 244.0, 63.0, 94.0, cov * 0.45);
+                            }
+                        }
+
+                        let dd = ((px - dot_cx).powi(2) + (py - dot_cy).powi(2)).sqrt() - 4.2;
+                        if dd < 1.0 {
+                            let dcov = (0.5 - dd).clamp(0.0, 1.0);
+                            blend_premul(px_out, 244.0, 63.0, 94.0, dcov * pulse);
+                        }
+                    }
+                }
+
+                text_slice.fill(0);
+                let mut r = RECT {
+                    left: PAD + 28,
+                    top: PAD,
+                    right: PAD + PILL_W - 8,
+                    bottom: PAD + PILL_H,
+                };
+                let mut wide_lbl: Vec<u16> = OsStr::new(&label).encode_wide().collect();
+                DrawTextW(
+                    text_dc,
+                    &mut wide_lbl,
+                    &mut r,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+                for y in (r.top.max(0))..(r.bottom.min(WIN_H)) {
+                    for x in (r.left.max(0))..(r.right.min(WIN_W)) {
+                        let idx = ((y * WIN_W + x) * 4) as usize;
+                        let cov = text_slice[idx + 1] as f32 / 255.0;
+                        if cov > 0.01 {
+                            blend_premul(&mut pixel_slice[idx..idx + 4], 255.0, 255.0, 255.0, cov);
+                        }
+                    }
+                }
+
+                let _ = UpdateLayeredWindow(
+                    hwnd,
+                    screen_dc,
+                    Some(&dst_pt),
+                    Some(&size),
+                    mem_dc,
+                    Some(&src_pt),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                );
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+
+            SelectObject(text_dc, old_font);
+            let _ = DeleteObject(font);
+            SelectObject(text_dc, old_tbmp);
+            let _ = DeleteObject(tbmp);
+            SelectObject(mem_dc, old_bmp);
+            let _ = DeleteObject(hbmp);
+            let _ = DeleteDC(text_dc);
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(None, screen_dc);
+            let _ = DestroyWindow(hwnd);
+        }
+    });
+
+    RecordingIndicatorHandle { stop }
+}
+
+#[cfg(not(windows))]
+pub fn spawn_recording_indicator(_position: ToastPosition) -> RecordingIndicatorHandle {
+    RecordingIndicatorHandle {
+        stop: Arc::new(AtomicBool::new(true)),
+    }
+}

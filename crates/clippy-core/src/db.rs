@@ -24,12 +24,20 @@ pub struct AudioTrackMeta {
     pub process_name: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CutRange {
+    pub start: f64,
+    pub end: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ClipEdits {
     pub trim_start: f64,
     pub trim_end: Option<f64>,
     pub track_volumes: HashMap<String, f32>,
     pub track_mutes: HashMap<String, bool>,
+    #[serde(default)]
+    pub cut_ranges: Vec<CutRange>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -331,6 +339,58 @@ impl ClippyDb {
                 if shot.favorite { 1 } else { 0 },
             ],
         )?;
+        Ok(())
+    }
+
+    pub fn update_clip_tags(&self, id: &str, tags: &[String]) -> Result<()> {
+        let mut clean: Vec<String> = Vec::new();
+        for t in tags {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() && !clean.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
+                clean.push(trimmed.to_string());
+            }
+        }
+        let json = serde_json::to_string(&clean)?;
+        self.conn.execute(
+            "UPDATE clips SET tags_json = ?1 WHERE id = ?2",
+            params![json, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_clip_bookmarks(&self, id: &str, bookmarks: &[f64]) -> Result<()> {
+        let mut sorted: Vec<f64> = bookmarks
+            .iter()
+            .copied()
+            .filter(|b| b.is_finite() && *b >= 0.0)
+            .collect();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let json = serde_json::to_string(&sorted)?;
+        self.conn.execute(
+            "UPDATE clips SET bookmarks_json = ?1 WHERE id = ?2",
+            params![json, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_clips_bulk(&self, ids: &[String]) -> Result<(usize, u64)> {
+        let mut deleted = 0usize;
+        let mut freed = 0u64;
+        for id in ids {
+            if let Some(clip) = self.get_clip(id)? {
+                if self.delete_clip(id, true)? {
+                    deleted += 1;
+                    freed = freed.saturating_add(clip.file_size_bytes);
+                }
+            }
+        }
+        Ok((deleted, freed))
+    }
+
+    pub fn set_favorites_bulk(&self, ids: &[String], favorite: bool) -> Result<()> {
+        for id in ids {
+            self.set_favorite(id, favorite)?;
+        }
         Ok(())
     }
 

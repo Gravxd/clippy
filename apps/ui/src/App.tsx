@@ -15,6 +15,7 @@ import { ScreenshotGallery } from "./components/ScreenshotGallery";
 import { ClipEditor } from "./components/ClipEditor";
 import { SettingsView } from "./components/SettingsView";
 import { ConfirmModal } from "./components/ConfirmModal";
+import { ChangelogModal } from "./components/ChangelogModal";
 import { Toast } from "./components/Toast";
 import { TitleBar } from "./components/TitleBar";
 
@@ -50,6 +51,9 @@ export function App() {
     useState<ScreenshotRecord | null>(null);
   const [daemon, setDaemon] = useState<DaemonStatus>(DEFAULT_DAEMON);
   const [updateState, setUpdateState] = useState<UpdateState>({ state: "idle" });
+  const [appVersion, setAppVersion] = useState<string>("");
+  const [changelogOpen, setChangelogOpen] = useState(false);
+  const [previousVersion, setPreviousVersion] = useState<string | null>(null);
 
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [toastVisible, setToastVisible] = useState(false);
@@ -140,6 +144,25 @@ export function App() {
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     api.getUpdateState().then(setUpdateState).catch(() => {});
+    api
+      .getAppVersion()
+      .then((ver) => {
+        setAppVersion(ver);
+        try {
+          const seenKey = "clippy.lastSeenVersion";
+          const seen = localStorage.getItem(seenKey);
+          if (!seen) {
+            localStorage.setItem(seenKey, ver);
+          } else if (seen !== ver) {
+            setPreviousVersion(seen);
+            setChangelogOpen(true);
+            localStorage.setItem(seenKey, ver);
+          }
+        } catch {
+          // ignore storage errors
+        }
+      })
+      .catch(() => {});
     listen<UpdateState>("update-state", (e) => {
       setUpdateState(e.payload);
     })
@@ -311,6 +334,10 @@ export function App() {
             onClipsChanged={refreshClips}
             onNotify={notify}
             onRerunWizard={() => setShowWizard(true)}
+            onOpenChangelog={() => {
+              setPreviousVersion(null);
+              setChangelogOpen(true);
+            }}
           />
         ) : activeTab === "screenshots" ? (
           <ScreenshotGallery
@@ -358,7 +385,26 @@ export function App() {
               await api.toggleFavorite(clip.id, !clip.favorite);
               refreshClips();
             }}
+            onUpdateTags={async (clip, tags) => {
+              await api.updateClipTags(clip.id, tags);
+              refreshClips();
+              notify("Updated clip tags");
+            }}
             onDeleteClip={(clip) => setPendingDelete(clip)}
+            onBulkDeleteClips={async (clipIds) => {
+              const res = await api.deleteClipsBulk(clipIds);
+              refreshClips();
+              notify(
+                `Deleted ${res.deleted_count} ${res.deleted_count === 1 ? "clip" : "clips"} (${formatBytes(res.freed_bytes)} freed)`
+              );
+            }}
+            onBulkFavoriteClips={async (clipIds, favorite) => {
+              await api.setFavoritesBulk(clipIds, favorite);
+              refreshClips();
+              notify(
+                `Added ${clipIds.length} ${clipIds.length === 1 ? "clip" : "clips"} to Favorites`
+              );
+            }}
             onCopyClip={async (clip) => {
               await api.copyClipToClipboard(clip.file_path);
               notify("Copied clip file to clipboard");
@@ -416,6 +462,13 @@ export function App() {
           refreshClips();
           notify("Screenshot deleted");
         }}
+      />
+
+      <ChangelogModal
+        open={changelogOpen && !showWizard}
+        currentVersion={appVersion || "0.1.5"}
+        previousVersion={previousVersion}
+        onClose={() => setChangelogOpen(false)}
       />
 
       <Toast message={toastMsg} visible={toastVisible} />

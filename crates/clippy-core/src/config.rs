@@ -73,16 +73,45 @@ pub struct CaptureSettings {
     pub auto_record_games: bool,
     pub capture_mode: CaptureMode,
     pub save_sound: bool,
+    #[serde(default = "default_sound_volume")]
+    pub save_sound_volume: f32,
     #[serde(default = "default_true")]
     pub show_clip_notification: bool,
+    #[serde(default)]
+    pub toast_position: ToastPosition,
+    #[serde(default)]
+    pub show_recording_indicator: bool,
     #[serde(default)]
     pub display_id: Option<String>,
     #[serde(default = "default_true")]
     pub hdr_tone_mapping: bool,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToastPosition {
+    TopRight,
+    BottomRight,
+    TopLeft,
+    BottomLeft,
+}
+
+impl Default for ToastPosition {
+    fn default() -> Self {
+        ToastPosition::TopRight
+    }
+}
+
 fn default_true() -> bool {
     true
+}
+
+fn default_sound_volume() -> f32 {
+    0.8
+}
+
+fn default_noise_gate_db() -> f32 {
+    -42.0
 }
 
 impl Default for CaptureSettings {
@@ -98,7 +127,10 @@ impl Default for CaptureSettings {
             auto_record_games: true,
             capture_mode: CaptureMode::ActiveGame,
             save_sound: true,
+            save_sound_volume: 0.8,
             show_clip_notification: true,
+            toast_position: ToastPosition::TopRight,
+            show_recording_indicator: false,
             display_id: None,
             hdr_tone_mapping: true,
         }
@@ -127,6 +159,12 @@ pub struct AudioSettings {
     pub comms_gain: f32,
     pub mic_gain: f32,
     pub mic_muted: bool,
+    #[serde(default)]
+    pub mic_noise_gate: bool,
+    #[serde(default = "default_noise_gate_db")]
+    pub mic_noise_gate_db: f32,
+    #[serde(default)]
+    pub mic_push_to_talk_key: String,
 }
 
 impl Default for AudioSettings {
@@ -147,6 +185,9 @@ impl Default for AudioSettings {
             comms_gain: 1.0,
             mic_gain: 1.0,
             mic_muted: false,
+            mic_noise_gate: false,
+            mic_noise_gate_db: -42.0,
+            mic_push_to_talk_key: String::new(),
         }
     }
 }
