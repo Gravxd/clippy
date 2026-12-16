@@ -193,6 +193,7 @@ export interface ClipRecord {
   fps: number;
   codec: string;
   favorite: boolean;
+  clip_type?: "clip" | "recording" | "montage";
   tags: string[];
   tracks: AudioTrackMeta[];
   edits: ClipEdits;

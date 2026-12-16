@@ -382,6 +382,7 @@ pub fn save_snapshot_to_clip(
     height: u32,
     fps: u32,
     codec: Codec,
+    clip_type: &str,
 ) -> Result<ClipRecord> {
     let clip_id = Uuid::new_v4().to_string();
     let now = Local::now();
@@ -597,6 +598,7 @@ pub fn save_snapshot_to_clip(
         fps,
         codec: codec_str.to_string(),
         favorite: false,
+        clip_type: clip_type.to_string(),
         tags: Vec::new(),
         tracks: tracks_meta,
         edits: ClipEdits::default(),

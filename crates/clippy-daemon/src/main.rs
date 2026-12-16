@@ -283,6 +283,7 @@ fn main() -> Result<()> {
                                 h,
                                 eff_cap.fps,
                                 active_codec,
+                                "clip",
                             ) {
                                 Ok(rec) => {
                                     let mut s = shared_c.lock();
@@ -398,7 +399,16 @@ fn main() -> Result<()> {
                             play_clip_saved_chime(cfg.capture.save_sound_volume);
                         }
                         if cfg.capture.show_clip_notification {
-                            show_clip_saved_toast(game.clone(), dur, cfg.capture.toast_position);
+                            let dur_label = if dur >= 60 {
+                                format!("{}m {}s", dur / 60, dur % 60)
+                            } else {
+                                format!("{dur}s")
+                            };
+                            show_overlay_toast(
+                                "Recording Saved".to_string(),
+                                format!("{game} · {dur_label}"),
+                                cfg.capture.toast_position,
+                            );
                         }
                         let shared_c = shared.clone();
                         std::thread::spawn(move || {
@@ -411,6 +421,7 @@ fn main() -> Result<()> {
                                 h,
                                 eff_cap.fps,
                                 active_codec,
+                                "recording",
                             ) {
                                 Ok(rec) => {
                                     let mut s = shared_c.lock();

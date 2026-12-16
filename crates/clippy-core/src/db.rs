@@ -40,6 +40,10 @@ pub struct ClipEdits {
     pub cut_ranges: Vec<CutRange>,
 }
 
+fn default_clip_type() -> String {
+    "clip".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClipRecord {
     pub id: String,
@@ -56,6 +60,8 @@ pub struct ClipRecord {
     pub fps: u32,
     pub codec: String,
     pub favorite: bool,
+    #[serde(default = "default_clip_type")]
+    pub clip_type: String,
     pub tags: Vec<String>,
     pub tracks: Vec<AudioTrackMeta>,
     pub edits: ClipEdits,
@@ -149,16 +155,25 @@ impl ClippyDb {
             );
             CREATE INDEX IF NOT EXISTS idx_screenshots_created_at ON screenshots(created_at DESC);",
         )?;
+        let _ = self.conn.execute(
+            "ALTER TABLE clips ADD COLUMN clip_type TEXT NOT NULL DEFAULT 'clip'",
+            [],
+        );
         Ok(())
     }
 
     pub fn insert_clip(&self, clip: &ClipRecord) -> Result<()> {
+        let ctype = if clip.clip_type.is_empty() {
+            "clip"
+        } else {
+            clip.clip_type.as_str()
+        };
         self.conn.execute(
             "INSERT OR REPLACE INTO clips (
                 id, title, game_name, process_name, file_path, thumbnail_path,
                 created_at, duration_secs, file_size_bytes, width, height, fps,
-                codec, favorite, tags_json, tracks_json, edits_json, bookmarks_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                codec, favorite, tags_json, tracks_json, edits_json, bookmarks_json, clip_type
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 clip.id,
                 clip.title,
@@ -178,6 +193,7 @@ impl ClippyDb {
                 serde_json::to_string(&clip.tracks)?,
                 serde_json::to_string(&clip.edits)?,
                 serde_json::to_string(&clip.bookmarks)?,
+                ctype,
             ],
         )?;
         Ok(())
@@ -187,7 +203,7 @@ impl ClippyDb {
         let mut stmt = self.conn.prepare(
             "SELECT id, title, game_name, process_name, file_path, thumbnail_path,
                     created_at, duration_secs, file_size_bytes, width, height, fps,
-                    codec, favorite, tags_json, tracks_json, edits_json, bookmarks_json
+                    codec, favorite, tags_json, tracks_json, edits_json, bookmarks_json, clip_type
              FROM clips
              ORDER BY created_at DESC",
         )?;
@@ -204,7 +220,7 @@ impl ClippyDb {
         let mut stmt = self.conn.prepare(
             "SELECT id, title, game_name, process_name, file_path, thumbnail_path,
                     created_at, duration_secs, file_size_bytes, width, height, fps,
-                    codec, favorite, tags_json, tracks_json, edits_json, bookmarks_json
+                    codec, favorite, tags_json, tracks_json, edits_json, bookmarks_json, clip_type
              FROM clips
              WHERE id = ?1",
         )?;
@@ -475,6 +491,9 @@ impl ClippyDb {
             fps: row.get(11)?,
             codec: row.get(12)?,
             favorite: row.get::<_, i64>(13)? != 0,
+            clip_type: row
+                .get::<_, String>(18)
+                .unwrap_or_else(|_| "clip".to_string()),
             tags: serde_json::from_str(&tags_json).unwrap_or_default(),
             tracks: serde_json::from_str(&tracks_json).unwrap_or_default(),
             edits: serde_json::from_str(&edits_json).unwrap_or_default(),

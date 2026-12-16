@@ -717,6 +717,12 @@ export function ClipEditor({
             )}
             {clip.game_name} · {clip.height}p{clip.fps}
           </span>
+          {clip.clip_type === "recording" && (
+            <span className="px-2.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/35 text-xs font-semibold text-rose-300 shrink-0 flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-rose-400" />
+              Recording
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-2 shrink-0">

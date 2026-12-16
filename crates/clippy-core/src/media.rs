@@ -1010,6 +1010,7 @@ pub fn stitch_clips(clips: &[ClipRecord], title: &str, config: &AppConfig) -> Re
         fps: target_fps,
         codec: "h264".to_string(),
         favorite: false,
+        clip_type: "montage".to_string(),
         tags: vec!["montage".to_string()],
         tracks: vec![AudioTrackMeta {
             id: "mix".to_string(),

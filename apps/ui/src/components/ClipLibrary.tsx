@@ -66,6 +66,7 @@ export function ClipLibrary({
 }: ClipLibraryProps) {
   const [query, setQuery] = useState("");
   const [selectedGame, setSelectedGame] = useState<string>("All");
+  const [selectedType, setSelectedType] = useState<"all" | "clip" | "recording">("all");
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
   const [sortBy, setSortBy] = useState<SortOption>("newest");
   const [selectMode, setSelectMode] = useState(false);
@@ -110,10 +111,17 @@ export function ClipLibrary({
     return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
   }, [baseClips]);
 
+  const recordingCount = useMemo(
+    () => baseClips.filter((c) => c.clip_type === "recording").length,
+    [baseClips]
+  );
+
   const filtered = useMemo(() => {
     const list = baseClips.filter((c) => {
       const game = c.game_name || "Desktop";
       if (selectedGame !== "All" && game !== selectedGame) return false;
+      if (selectedType === "recording" && c.clip_type !== "recording") return false;
+      if (selectedType === "clip" && c.clip_type === "recording") return false;
       if (selectedTag && !(c.tags ?? []).includes(selectedTag)) return false;
       if (query.trim()) {
         const q = query.toLowerCase();
@@ -141,7 +149,7 @@ export function ClipLibrary({
           return Date.parse(b.created_at) - Date.parse(a.created_at);
       }
     });
-  }, [baseClips, selectedGame, selectedTag, query, sortBy]);
+  }, [baseClips, selectedGame, selectedType, selectedTag, query, sortBy]);
 
   const selectedBytes = useMemo(() => {
     const idSet = new Set(selectedIds);
@@ -266,6 +274,42 @@ export function ClipLibrary({
             />
           </div>
 
+          <div className="inline-flex items-center p-0.5 rounded-xl bg-surface-1 border border-zinc-800 shrink-0">
+            {(
+              [
+                { id: "all", label: "All" },
+                { id: "clip", label: "Clips" },
+                { id: "recording", label: "Recordings" },
+              ] as const
+            ).map((opt) => {
+              const active = selectedType === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setSelectedType(opt.id)}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all flex items-center gap-1.5 ${
+                    active
+                      ? opt.id === "recording"
+                        ? "bg-rose-500/20 text-rose-300"
+                        : "bg-accent text-white shadow-sm"
+                      : "text-zinc-400 hover:text-zinc-100"
+                  }`}
+                >
+                  {opt.id === "recording" && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-rose-400 shrink-0" />
+                  )}
+                  {opt.label}
+                  {opt.id === "recording" && recordingCount > 0 && (
+                    <span className="text-[10px] opacity-80 tabular-nums">
+                      {recordingCount}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
           <div className="w-36">
             <Select<SortOption>
               value={sortBy}
@@ -341,10 +385,13 @@ export function ClipLibrary({
             type="button"
             onClick={() => {
               setSelectedGame("All");
+              setSelectedType("all");
               setSelectedTag(null);
             }}
             className={`px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap flex items-center gap-1.5 transition-all ${
-              selectedGame === "All" && selectedTag === null
+              selectedGame === "All" &&
+              selectedType === "all" &&
+              selectedTag === null
                 ? "bg-accent text-white font-semibold shadow-sm shadow-accent/30"
                 : "bg-surface-1 text-zinc-400 hover:text-zinc-100 border border-zinc-800"
             }`}
@@ -600,6 +647,17 @@ export function ClipLibrary({
                         )}
                         {clip.game_name}
                       </span>
+                      {clip.clip_type === "recording" && (
+                        <span className="px-2 py-0.5 rounded-md bg-rose-600/90 backdrop-blur text-[11px] font-bold text-white flex items-center gap-1.5 shadow-sm">
+                          <span className="w-1.5 h-1.5 rounded-full bg-white" />
+                          Recording
+                        </span>
+                      )}
+                      {clip.clip_type === "montage" && (
+                        <span className="px-2 py-0.5 rounded-md bg-sky-500/85 backdrop-blur text-[11px] font-bold text-white shadow-sm">
+                          Montage
+                        </span>
+                      )}
                       {isolatedCount > 1 && (
                         <span className="px-1.5 py-0.5 rounded-md bg-accent/85 text-[11px] font-semibold text-white flex items-center gap-1">
                           <Volume2 className="w-2.5 h-2.5" />
