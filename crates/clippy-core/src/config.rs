@@ -288,7 +288,7 @@ impl Default for AccessibilitySettings {
         Self {
             reduced_motion: false,
             high_contrast: false,
-            text_scale: "normal".to_string(),
+            text_scale: "100".to_string(),
         }
     }
 }
