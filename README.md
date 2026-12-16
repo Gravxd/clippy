@@ -19,7 +19,7 @@
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2011-0078D6?style=flat-square&logo=windows11&logoColor=white" />
   <img alt="Backend" src="https://img.shields.io/badge/Engine-Rust%20%2B%20GPU%20Hardware%20Encode-7C5CFF?style=flat-square" />
   <img alt="UI" src="https://img.shields.io/badge/UI-Tauri%20v2%20%2B%20React-18181C?style=flat-square" />
-  <img alt="License" src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0-34D399?style=flat-square" />
+  <img alt="License" src="https://img.shields.io/badge/License-GPL--3.0-34D399?style=flat-square" />
 </p>
 
 ---
@@ -108,6 +108,6 @@ bun run tauri dev
 
 ## License
 
-**[PolyForm Noncommercial 1.0.0](LICENSE)** — Published by **Grav**.
+**[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** — Published by **Grav**.
 
-You are free to download, use, fork, study, and modify Clippy for any non-commercial or personal purpose. Commercial use, redistribution for profit, or locking and reselling Clippy (or derivative works) without written permission from Grav is not permitted.
+You are free to use, fork, study, and modify Clippy. Any redistributed or modified versions must remain open-source under the same GPL-3.0 license with attribution.
