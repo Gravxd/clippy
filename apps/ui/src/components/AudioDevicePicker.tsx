@@ -69,7 +69,7 @@ export function AudioDevicePicker({
                 onClick={() => toggle(dev.id, !enabled)}
                 className={`rounded-xl border px-3.5 py-2.5 cursor-pointer transition-all ${
                   enabled
-                    ? "bg-accent-soft/70 border-accent/50"
+                    ? "bg-accent/[0.08] border-accent/35"
                     : "bg-surface-0/70 border-zinc-800/80 hover:border-zinc-700"
                 }`}
               >
