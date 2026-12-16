@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 
 pub const WHISPER_BIN_URL: &str =
     "https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.2/whisper-bin-x64.zip";
-pub const WHISPER_MODEL_URL: &str =
+pub const WHISPER_MODEL_BASE_URL: &str =
     "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin";
+pub const WHISPER_MODEL_SMALL_URL: &str =
+    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubtitleWord {
@@ -77,13 +79,18 @@ pub fn find_whisper_cli() -> Option<PathBuf> {
     None
 }
 
-pub fn whisper_model_path() -> PathBuf {
-    whisper_dir().join("ggml-base.en.bin")
+pub fn whisper_model_path(model_tier: &str) -> PathBuf {
+    let filename = if model_tier.eq_ignore_ascii_case("small") {
+        "ggml-small.en.bin"
+    } else {
+        "ggml-base.en.bin"
+    };
+    whisper_dir().join(filename)
 }
 
 pub fn get_whisper_status() -> WhisperStatus {
     let binary_ready = find_whisper_cli().is_some();
-    let model_ready = whisper_model_path().exists();
+    let model_ready = whisper_model_path("base").exists() || whisper_model_path("small").exists();
     WhisperStatus {
         installed: binary_ready && model_ready,
         binary_ready,
@@ -91,10 +98,9 @@ pub fn get_whisper_status() -> WhisperStatus {
     }
 }
 
-/// Ensures local `whisper-cli.exe` and the fast `ggml-base.en.bin` model are installed
-/// on-demand inside `%APPDATA%\Clippy\Clippy\data\whisper` so users who never generate
-/// subtitles pay zero disk space.
-pub fn ensure_whisper_installed() -> Result<(PathBuf, PathBuf)> {
+/// Ensures local `whisper-cli.exe` and the selected English model (`base` or `small`) are
+/// installed on-demand inside `%APPDATA%\Clippy\Clippy\data\whisper`.
+pub fn ensure_whisper_installed(model_tier: &str) -> Result<(PathBuf, PathBuf)> {
     let dir = whisper_dir();
     fs::create_dir_all(&dir)?;
 
@@ -120,12 +126,17 @@ pub fn ensure_whisper_installed() -> Result<(PathBuf, PathBuf)> {
         }
     }
 
-    let model = whisper_model_path();
+    let model = whisper_model_path(model_tier);
+    let model_url = if model_tier.eq_ignore_ascii_case("small") {
+        WHISPER_MODEL_SMALL_URL
+    } else {
+        WHISPER_MODEL_BASE_URL
+    };
     if !model.exists() {
-        let tmp_model = dir.join("ggml-base.en.bin.part");
+        let tmp_model = dir.join(format!("{}.part", model.file_name().unwrap_or_default().to_string_lossy()));
         let ps = format!(
             "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing; Move-Item '{}' '{}' -Force",
-            WHISPER_MODEL_URL,
+            model_url,
             tmp_model.to_string_lossy().replace('\'', "''"),
             tmp_model.to_string_lossy().replace('\'', "''"),
             model.to_string_lossy().replace('\'', "''"),
@@ -133,7 +144,7 @@ pub fn ensure_whisper_installed() -> Result<(PathBuf, PathBuf)> {
         let out = new_hidden_cmd("powershell.exe")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
             .output()
-            .context("failed downloading Whisper base.en model")?;
+            .context("failed downloading Whisper model")?;
         if !out.status.success() || !model.exists() {
             let _ = fs::remove_file(&tmp_model);
             bail!(
@@ -171,7 +182,32 @@ fn is_noise_token(word: &str) -> bool {
     if t.is_empty() {
         return true;
     }
-    if (t.starts_with('[') && t.ends_with(']')) || (t.starts_with('(') && t.ends_with(')')) {
+    if (t.starts_with('[') && t.ends_with(']'))
+        || (t.starts_with('(') && t.ends_with(')'))
+        || (t.starts_with('*') && t.ends_with('*'))
+        || t.contains('♪')
+    {
+        return true;
+    }
+    let lower = t.to_lowercase();
+    const HALLUCINATIONS: &[&str] = &[
+        "dramatic music",
+        "upbeat music",
+        "music playing",
+        "soft music",
+        "music",
+        "applause",
+        "cheering",
+        "laughter",
+        "silence",
+        "thank you for watching",
+        "thanks for watching",
+        "subscribe",
+    ];
+    if HALLUCINATIONS
+        .iter()
+        .any(|h| lower.trim_matches(|c: char| !c.is_alphanumeric() && c != ' ') == *h)
+    {
         return true;
     }
     let alpha_num = t.chars().any(|c| c.is_alphanumeric());
@@ -184,8 +220,9 @@ pub fn transcribe_clip_subtitles(
     clip_id: &str,
     video_path: &Path,
     audio_stream_index: usize,
+    model_tier: &str,
 ) -> Result<Vec<SubtitleWord>> {
-    let (cli, model) = ensure_whisper_installed()?;
+    let (cli, model) = ensure_whisper_installed(model_tier)?;
 
     let tmp_dir = AppConfig::cache_dir().join("subtitles").join(clip_id);
     fs::create_dir_all(&tmp_dir)?;
@@ -193,7 +230,7 @@ pub fn transcribe_clip_subtitles(
     let out_prefix = tmp_dir.join(format!("track_{audio_stream_index}_out"));
     let json_path = tmp_dir.join(format!("track_{audio_stream_index}_out.json"));
 
-    // Convert chosen audio track to 16 kHz mono WAV for Whisper
+    // Extract 16 kHz mono WAV with voice-band filter so rumble/chimes don't confuse Whisper
     let ffmpeg = find_ffmpeg();
     let wav_out = new_hidden_cmd(&ffmpeg)
         .args([
@@ -202,6 +239,8 @@ pub fn transcribe_clip_subtitles(
             &video_path.to_string_lossy(),
             "-map",
             &format!("0:a:{audio_stream_index}"),
+            "-af",
+            "highpass=f=85,lowpass=f=8000",
             "-ar",
             "16000",
             "-ac",
@@ -224,7 +263,9 @@ pub fn transcribe_clip_subtitles(
         .unwrap_or(4)
         .to_string();
 
-    // `-ml 1 -sow -oj` splits cleanly on word boundaries and writes word-level JSON offsets
+    // `-ml 1 -sow -oj`: clean word-level JSON offsets
+    // `-sns -nth 0.70`: suppress non-speech SFX/music hallucinations
+    // `--prompt`: casual gaming speech vocabulary so short callouts like "Yo" stay accurate
     let w_out = new_hidden_cmd(&cli)
         .current_dir(cli.parent().unwrap_or_else(|| Path::new(".")))
         .args([
@@ -237,6 +278,11 @@ pub fn transcribe_clip_subtitles(
             "-ml",
             "1",
             "-sow",
+            "-sns",
+            "-nth",
+            "0.70",
+            "--prompt",
+            "Yo, bro, let's go, nice shot, what a save, clip that, gg.",
             "-oj",
             "-of",
             &out_prefix.to_string_lossy(),

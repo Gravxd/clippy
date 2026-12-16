@@ -47,8 +47,16 @@ export const api = {
   prepareClipAudioTracks: (clipId: string) =>
     invoke<ExtractedTrackFile[]>("prepare_clip_audio_tracks", { clipId }),
   getWhisperStatus: () => invoke<WhisperStatus>("get_whisper_status"),
-  generateClipSubtitles: (clipId: string, streamIndex: number) =>
-    invoke<SubtitleWord[]>("generate_clip_subtitles", { clipId, streamIndex }),
+  generateClipSubtitles: (
+    clipId: string,
+    streamIndex: number,
+    model: "base" | "small" = "base"
+  ) =>
+    invoke<SubtitleWord[]>("generate_clip_subtitles", {
+      clipId,
+      streamIndex,
+      model,
+    }),
   exportClip: (clipId: string, edits: ClipEdits, options: ExportOptions) =>
     invoke<ExportResult>("export_clip", { clipId, edits, options }),
   listScreenshots: () => invoke<ScreenshotRecord[]>("list_screenshots"),
