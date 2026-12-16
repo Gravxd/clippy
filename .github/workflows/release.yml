@@ -1,0 +1,66 @@
+name: Release Clippy
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build UI
+        working-directory: apps/ui
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
+      - name: Build Windows Release Binaries
+        run: |
+          cargo build --release -p clippy-daemon
+          cargo build --release -p clippy-ui --features custom-protocol
+
+      - name: Package Release Zip & Updater Manifest
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag.StartsWith("v")) { $tag = "v0.1.0" }
+          $ver = $tag.TrimStart("v")
+
+          New-Item -ItemType Directory -Force -Path "release-stage" | Out-Null
+          Copy-Item "target\release\clippy-ui.exe" "release-stage\"
+          Copy-Item "target\release\clippy-background.exe" "release-stage\"
+          Copy-Item "apps\ui\src-tauri\icons\icon.ico" "release-stage\"
+
+          $zipName = "clippy-win64-$tag.zip"
+          Compress-Archive -Path "release-stage\*" -DestinationPath $zipName -Force
+          $hash = (Get-FileHash $zipName -Algorithm SHA256).Hash.ToLower()
+
+          $manifest = @{
+            version = $ver
+            notes   = "Clippy $tag"
+            url     = "https://github.com/Gravxd/clippy/releases/download/$tag/$zipName"
+            sha256  = $hash
+          } | ConvertTo-Json -Depth 3
+          Set-Content -Path "latest.json" -Value $manifest -Encoding UTF8
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            clippy-win64-*.zip
+            latest.json
+          generate_release_notes: true

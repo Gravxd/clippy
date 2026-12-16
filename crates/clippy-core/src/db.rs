@@ -1,0 +1,257 @@
+use anyhow::{Context, Result};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioTrackKind {
+    Mix,
+    Game,
+    Comms,
+    Mic,
+    App,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioTrackMeta {
+    pub id: String,
+    pub stream_index: usize,
+    pub label: String,
+    pub kind: AudioTrackKind,
+    pub process_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ClipEdits {
+    pub trim_start: f64,
+    pub trim_end: Option<f64>,
+    pub track_volumes: HashMap<String, f32>,
+    pub track_mutes: HashMap<String, bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipRecord {
+    pub id: String,
+    pub title: String,
+    pub game_name: String,
+    pub process_name: String,
+    pub file_path: String,
+    pub thumbnail_path: Option<String>,
+    pub created_at: String,
+    pub duration_secs: f64,
+    pub file_size_bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub codec: String,
+    pub favorite: bool,
+    pub tags: Vec<String>,
+    pub tracks: Vec<AudioTrackMeta>,
+    pub edits: ClipEdits,
+    pub bookmarks: Vec<f64>,
+}
+
+pub struct ClippyDb {
+    conn: Connection,
+}
+
+impl ClippyDb {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("failed opening sqlite db at {}", path.display()))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let db = Self { conn };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    fn migrate(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS clips (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                game_name TEXT NOT NULL,
+                process_name TEXT NOT NULL,
+                file_path TEXT NOT NULL UNIQUE,
+                thumbnail_path TEXT,
+                created_at TEXT NOT NULL,
+                duration_secs REAL NOT NULL,
+                file_size_bytes INTEGER NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                fps INTEGER NOT NULL,
+                codec TEXT NOT NULL,
+                favorite INTEGER NOT NULL DEFAULT 0,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                tracks_json TEXT NOT NULL DEFAULT '[]',
+                edits_json TEXT NOT NULL DEFAULT '{}',
+                bookmarks_json TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE INDEX IF NOT EXISTS idx_clips_created_at ON clips(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_clips_game_name ON clips(game_name);",
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_clip(&self, clip: &ClipRecord) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO clips (
+                id, title, game_name, process_name, file_path, thumbnail_path,
+                created_at, duration_secs, file_size_bytes, width, height, fps,
+                codec, favorite, tags_json, tracks_json, edits_json, bookmarks_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            params![
+                clip.id,
+                clip.title,
+                clip.game_name,
+                clip.process_name,
+                clip.file_path,
+                clip.thumbnail_path,
+                clip.created_at,
+                clip.duration_secs,
+                clip.file_size_bytes as i64,
+                clip.width,
+                clip.height,
+                clip.fps,
+                clip.codec,
+                if clip.favorite { 1 } else { 0 },
+                serde_json::to_string(&clip.tags)?,
+                serde_json::to_string(&clip.tracks)?,
+                serde_json::to_string(&clip.edits)?,
+                serde_json::to_string(&clip.bookmarks)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_clips(&self) -> Result<Vec<ClipRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, game_name, process_name, file_path, thumbnail_path,
+                    created_at, duration_secs, file_size_bytes, width, height, fps,
+                    codec, favorite, tags_json, tracks_json, edits_json, bookmarks_json
+             FROM clips
+             ORDER BY created_at DESC",
+        )?;
+
+        let rows = stmt.query_map([], Self::row_to_clip)?;
+        let mut clips = Vec::new();
+        for row in rows {
+            clips.push(row?);
+        }
+        Ok(clips)
+    }
+
+    pub fn get_clip(&self, id: &str) -> Result<Option<ClipRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, game_name, process_name, file_path, thumbnail_path,
+                    created_at, duration_secs, file_size_bytes, width, height, fps,
+                    codec, favorite, tags_json, tracks_json, edits_json, bookmarks_json
+             FROM clips
+             WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![id], Self::row_to_clip)?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_clip_edits(&self, id: &str, edits: &ClipEdits) -> Result<()> {
+        self.conn.execute(
+            "UPDATE clips SET edits_json = ?1 WHERE id = ?2",
+            params![serde_json::to_string(edits)?, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_clip_title(&self, id: &str, title: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE clips SET title = ?1 WHERE id = ?2",
+            params![title, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_favorite(&self, id: &str, favorite: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE clips SET favorite = ?1 WHERE id = ?2",
+            params![if favorite { 1 } else { 0 }, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_clip(&self, id: &str, delete_file: bool) -> Result<bool> {
+        let Some(clip) = self.get_clip(id)? else {
+            return Ok(false);
+        };
+        self.conn
+            .execute("DELETE FROM clips WHERE id = ?1", params![id])?;
+        if delete_file {
+            let _ = fs::remove_file(&clip.file_path);
+            if let Some(thumb) = clip.thumbnail_path {
+                let _ = fs::remove_file(thumb);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Removes oldest non-favorite clips until total clip size is under `max_bytes`.
+    pub fn prune_to_limit(&self, max_bytes: u64) -> Result<usize> {
+        let clips = self.list_clips()?;
+        let mut total: u64 = clips.iter().map(|c| c.file_size_bytes).sum();
+        if total <= max_bytes {
+            return Ok(0);
+        }
+
+        let mut removed = 0usize;
+        // list_clips is newest-first; iterate from oldest to newest
+        for clip in clips.iter().rev() {
+            if total <= max_bytes {
+                break;
+            }
+            if clip.favorite {
+                continue;
+            }
+            if self.delete_clip(&clip.id, true)? {
+                total = total.saturating_sub(clip.file_size_bytes);
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    fn row_to_clip(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipRecord> {
+        let tags_json: String = row.get(14)?;
+        let tracks_json: String = row.get(15)?;
+        let edits_json: String = row.get(16)?;
+        let bookmarks_json: String = row.get(17)?;
+
+        Ok(ClipRecord {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            game_name: row.get(2)?,
+            process_name: row.get(3)?,
+            file_path: row.get(4)?,
+            thumbnail_path: row.get(5)?,
+            created_at: row.get(6)?,
+            duration_secs: row.get(7)?,
+            file_size_bytes: row.get::<_, i64>(8)?.max(0) as u64,
+            width: row.get(9)?,
+            height: row.get(10)?,
+            fps: row.get(11)?,
+            codec: row.get(12)?,
+            favorite: row.get::<_, i64>(13)? != 0,
+            tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+            tracks: serde_json::from_str(&tracks_json).unwrap_or_default(),
+            edits: serde_json::from_str(&edits_json).unwrap_or_default(),
+            bookmarks: serde_json::from_str(&bookmarks_json).unwrap_or_default(),
+        })
+    }
+}

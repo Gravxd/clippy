@@ -1,0 +1,1076 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  Accessibility,
+  Check,
+  FolderOpen,
+  Gamepad2,
+  HardDrive,
+  Headphones,
+  Keyboard,
+  Monitor,
+  Plus,
+  RotateCcw,
+  Search,
+  Sparkles,
+  Trash2,
+  Video,
+} from "lucide-react";
+import type {
+  AppConfig,
+  AudioDevice,
+  DriveInfo,
+  ResourceEstimate,
+  RunningApp,
+  StorageOverview,
+} from "../types";
+import { api, formatBytes } from "../api";
+import { DriveBar } from "./DriveBar";
+import { KeybindRecorder } from "./KeybindRecorder";
+import { AudioDevicePicker } from "./AudioDevicePicker";
+import { Select } from "./Select";
+import { ToggleSwitch } from "./ToggleSwitch";
+import { formatLengthLabel } from "./OnboardingWizard";
+
+interface SettingsViewProps {
+  config: AppConfig;
+  onConfigSaved: (next: AppConfig) => void;
+  onRerunWizard: () => void;
+}
+
+type SettingsSection =
+  | "capture"
+  | "audio"
+  | "hotkeys"
+  | "storage"
+  | "games"
+  | "system";
+
+const SECTIONS: { id: SettingsSection; label: string; icon: typeof Video }[] = [
+  { id: "capture", label: "Capture", icon: Video },
+  { id: "audio", label: "Audio", icon: Headphones },
+  { id: "hotkeys", label: "Keybinds", icon: Keyboard },
+  { id: "storage", label: "Storage", icon: HardDrive },
+  { id: "games", label: "Games", icon: Gamepad2 },
+  { id: "system", label: "System & Access.", icon: Monitor },
+];
+
+const DURATIONS: { secs: number; label: string }[] = [
+  { secs: 15, label: "15s" },
+  { secs: 30, label: "30s" },
+  { secs: 60, label: "1m" },
+  { secs: 120, label: "2m" },
+  { secs: 180, label: "3m" },
+  { secs: 300, label: "5m" },
+  { secs: 600, label: "10m" },
+];
+
+function recommendedBitrateKbps(
+  resolution: AppConfig["capture"]["resolution"],
+  fps: number
+): number {
+  const base60: Record<AppConfig["capture"]["resolution"], number> = {
+    p720: 10_000,
+    p1080: 18_000,
+    p1440: 30_000,
+    native: 34_000,
+  };
+  const fpsFactor = fps <= 30 ? 0.65 : fps >= 120 ? 1.55 : 1.0;
+  const raw = base60[resolution] * fpsFactor;
+  // Snap cleanly to 2 Mbps increments within 4–50 Mbps
+  return Math.max(4_000, Math.min(50_000, Math.round(raw / 2_000) * 2_000));
+}
+
+function describeBitrate(
+  kbps: number,
+  resolution: AppConfig["capture"]["resolution"],
+  fps: number
+): { tag: string; color: string } {
+  const rec = recommendedBitrateKbps(resolution, fps);
+  if (kbps < rec * 0.75) return { tag: "Smaller files", color: "text-amber-400" };
+  if (kbps <= rec * 1.25) return { tag: "Recommended", color: "text-emerald-400" };
+  return { tag: "Ultra sharp · larger files", color: "text-sky-400" };
+}
+
+export function SettingsView({
+  config: initial,
+  onConfigSaved,
+  onRerunWizard,
+}: SettingsViewProps) {
+  const [section, setSection] = useState<SettingsSection>("capture");
+  const [search, setSearch] = useState("");
+  const [draft, setDraft] = useState<AppConfig>(initial);
+  const [estimate, setEstimate] = useState<ResourceEstimate | null>(null);
+  const [storage, setStorage] = useState<StorageOverview | null>(null);
+  const [devices, setDevices] = useState<AudioDevice[]>([]);
+  const [runningApps, setRunningApps] = useState<RunningApp[]>([]);
+  const [newGameApp, setNewGameApp] = useState("");
+  const [savedVisible, setSavedVisible] = useState(false);
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setDraft(initial);
+  }, [initial]);
+
+  useEffect(() => {
+    api.estimateResources(draft).then(setEstimate).catch(() => {});
+  }, [draft]);
+
+  useEffect(() => {
+    api
+      .getStorageOverview(draft.storage.clips_dir)
+      .then(setStorage)
+      .catch(() => {});
+  }, [draft.storage.clips_dir]);
+
+  useEffect(() => {
+    api.getAudioDevices().then(setDevices).catch(() => {});
+    api.getRunningApps().then(setRunningApps).catch(() => {});
+  }, []);
+
+  const persist = async (next: AppConfig) => {
+    setDraft(next);
+    const saved = await api.saveConfig(next);
+    onConfigSaved(saved);
+    setSavedVisible(true);
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(() => setSavedVisible(false), 1600);
+  };
+
+  const outputs = devices.filter((d) => d.kind === "output");
+  const inputs = devices.filter((d) => d.kind === "input");
+  const activeDrive = draft.storage.clips_dir.slice(0, 2).toUpperCase();
+
+  const matchesSearch = (keywords: string) => {
+    if (!search.trim()) return true;
+    return keywords.toLowerCase().includes(search.toLowerCase());
+  };
+
+  const showSection = (id: SettingsSection) =>
+    search.trim().length > 0 || section === id;
+
+  return (
+    <div className="h-full flex flex-col overflow-hidden">
+      {/* Header */}
+      <header className="px-7 py-5 border-b border-zinc-900 flex items-center justify-between gap-4 shrink-0">
+        <div className="flex items-center gap-3">
+          <div>
+            <h1 className="font-brand-black text-2xl text-white">Settings</h1>
+            <p className="text-xs text-zinc-400 mt-0.5">
+              Changes apply immediately without restarting.
+            </p>
+          </div>
+          {/* Always mounted, smooth opacity fade in/out with zero layout shift */}
+          <span
+            className={`px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 text-xs font-semibold flex items-center gap-1 transition-opacity duration-300 ${
+              savedVisible ? "opacity-100" : "opacity-0 pointer-events-none"
+            }`}
+          >
+            <Check className="w-3 h-3" /> Saved
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2.5">
+          <div className="relative w-64">
+            <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              placeholder="Find a setting..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="w-full bg-surface-1 border border-zinc-800 rounded-xl pl-10 pr-3.5 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-accent transition-colors"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={onRerunWizard}
+            className="px-3.5 py-2 rounded-xl bg-surface-1 hover:bg-surface-2 border border-zinc-800 text-xs font-medium text-zinc-300 flex items-center gap-1.5 transition-colors"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-accent" />
+            Setup Wizard
+          </button>
+        </div>
+      </header>
+
+      <div className="flex-1 overflow-hidden flex">
+        {/* Sub-nav */}
+        <nav className="w-52 border-r border-zinc-900 p-4 space-y-1 shrink-0">
+          {SECTIONS.map((s) => {
+            const Icon = s.icon;
+            const active = !search.trim() && section === s.id;
+            return (
+              <button
+                key={s.id}
+                type="button"
+                onClick={() => {
+                  setSearch("");
+                  setSection(s.id);
+                }}
+                className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition-all ${
+                  active
+                    ? "bg-accent-soft text-white border border-accent/30"
+                    : "text-zinc-400 hover:text-zinc-100 hover:bg-surface-1 border border-transparent"
+                }`}
+              >
+                <Icon
+                  className={`w-4 h-4 ${active ? "text-accent" : "text-zinc-500"}`}
+                />
+                {s.label}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Body — centered spacious canvas sized for 1440p+ monitors */}
+        <div className="flex-1 overflow-y-auto px-10 py-8">
+          <div className="max-w-4xl mx-auto space-y-8">
+          {/* CAPTURE */}
+          {showSection("capture") &&
+            matchesSearch(
+              "capture quality resolution fps bitrate format 720p 1080p duration length cursor sound notification alert"
+            ) && (
+              <section className="space-y-5">
+                <div className="text-center pb-2">
+                  <div className="w-11 h-11 rounded-2xl bg-accent-soft border border-accent/25 text-accent flex items-center justify-center mx-auto mb-3">
+                    <Video className="w-5 h-5" />
+                  </div>
+                  <h2 className="font-brand-black text-2xl text-white">
+                    Capture &amp; Quality
+                  </h2>
+                  <p className="text-xs text-zinc-400 mt-1">
+                    Tune your resolution, framerate, clip length, and visual quality.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-3 gap-3.5">
+                  <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-3.5 space-y-2">
+                    <label className="text-xs font-semibold text-zinc-200 block">
+                      Resolution
+                    </label>
+                    <Select
+                      value={draft.capture.resolution}
+                      onChange={(resolution) =>
+                        persist({
+                          ...draft,
+                          capture: {
+                            ...draft.capture,
+                            preset: "custom",
+                            resolution,
+                            bitrate_kbps: recommendedBitrateKbps(
+                              resolution,
+                              draft.capture.fps
+                            ),
+                          },
+                        })
+                      }
+                      options={[
+                        { value: "p720", label: "720p (Default)" },
+                        { value: "p1080", label: "1080p Full HD" },
+                        { value: "p1440", label: "1440p QHD" },
+                        { value: "native", label: "Native Monitor" },
+                      ]}
+                    />
+                    <p className="text-[11px] text-zinc-500 leading-snug">
+                      Higher looks sharper; 720p keeps clips small and fast to
+                      share.
+                    </p>
+                  </div>
+
+                  <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-3.5 space-y-2">
+                    <label className="text-xs font-semibold text-zinc-200 block">
+                      Framerate
+                    </label>
+                    <Select
+                      value={draft.capture.fps}
+                      onChange={(fps) =>
+                        persist({
+                          ...draft,
+                          capture: {
+                            ...draft.capture,
+                            fps,
+                            bitrate_kbps: recommendedBitrateKbps(
+                              draft.capture.resolution,
+                              fps
+                            ),
+                          },
+                        })
+                      }
+                      options={[
+                        { value: 30, label: "30 fps" },
+                        { value: 60, label: "60 fps (Default)" },
+                        { value: 120, label: "120 fps" },
+                      ]}
+                    />
+                    <p className="text-[11px] text-zinc-500 leading-snug">
+                      60 fps is smooth for most games; 120 fps is ultra-fluid
+                      with larger files.
+                    </p>
+                  </div>
+
+                  <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-3.5 space-y-2">
+                    <label className="text-xs font-semibold text-zinc-200 block">
+                      Video Format
+                    </label>
+                    <Select
+                      value={draft.capture.codec}
+                      onChange={(codec) =>
+                        persist({
+                          ...draft,
+                          capture: { ...draft.capture, codec },
+                        })
+                      }
+                      options={[
+                        {
+                          value: "h264",
+                          label: "H.264",
+                          hint: "Best compatibility",
+                        },
+                        {
+                          value: "hevc",
+                          label: "H.265 / HEVC",
+                          hint: "Smaller files",
+                        },
+                      ]}
+                    />
+                    <p className="text-[11px] text-zinc-500 leading-snug">
+                      H.264 plays everywhere; H.265 cuts file size by ~35%.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-4">
+                  <div className="space-y-2.5">
+                    <div className="flex justify-between text-xs">
+                      <span className="font-semibold text-zinc-200">
+                        Clip Length
+                      </span>
+                      <span className="font-semibold text-accent">
+                        {formatLengthLabel(draft.capture.replay_duration_secs)}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-7 gap-2">
+                      {DURATIONS.map((d) => {
+                        const active =
+                          draft.capture.replay_duration_secs === d.secs;
+                        return (
+                          <button
+                            key={d.secs}
+                            type="button"
+                            onClick={() =>
+                              persist({
+                                ...draft,
+                                capture: {
+                                  ...draft.capture,
+                                  replay_duration_secs: d.secs,
+                                },
+                              })
+                            }
+                            className={`py-2 rounded-xl text-xs font-semibold border transition-all ${
+                              active
+                                ? "bg-accent text-white border-accent shadow-sm"
+                                : "bg-surface-2 text-zinc-300 border-zinc-800 hover:border-zinc-700"
+                            }`}
+                          >
+                            {d.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-zinc-200">
+                        Video Quality (Bitrate)
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {(() => {
+                          const info = describeBitrate(
+                            draft.capture.bitrate_kbps,
+                            draft.capture.resolution,
+                            draft.capture.fps
+                          );
+                          return (
+                            <span className={`text-[11px] font-medium ${info.color}`}>
+                              {info.tag}
+                            </span>
+                          );
+                        })()}
+                        <span className="font-semibold text-accent tabular-nums">
+                          {(draft.capture.bitrate_kbps / 1000).toFixed(0)} Mbps
+                        </span>
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={4000}
+                      max={50000}
+                      step={2000}
+                      value={draft.capture.bitrate_kbps}
+                      onChange={(e) =>
+                        persist({
+                          ...draft,
+                          capture: {
+                            ...draft.capture,
+                            preset: "custom",
+                            bitrate_kbps: Number(e.target.value),
+                          },
+                        })
+                      }
+                      className="w-full clippy-slider"
+                    />
+                    <p className="text-[11px] text-zinc-500 leading-relaxed">
+                      Controls how much detail is kept each second. Raising
+                      bitrate makes fast gameplay look sharper and less blocky,
+                      but increases clip file size. Auto-adjusts when you change
+                      resolution or framerate.
+                    </p>
+                  </div>
+
+                  {estimate && (
+                    <div className="flex items-center gap-6 pt-2.5 border-t border-zinc-800/80 text-xs text-zinc-400">
+                      <span>
+                        Estimated clip size:{" "}
+                        <strong className="text-zinc-100">
+                          ~{estimate.clip_file_mb.toFixed(0)} MB
+                        </strong>
+                      </span>
+                      <span>
+                        Background memory:{" "}
+                        <strong className="text-emerald-400">
+                          ~{estimate.ram_buffer_mb.toFixed(0)} MB
+                        </strong>
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 divide-y divide-zinc-800/70">
+                  {[
+                    {
+                      label: "In-Game Clip Notification",
+                      sub: "Show a subtle banner in the top-right when a clip saves",
+                      val: draft.capture.show_clip_notification,
+                      onChange: (v: boolean) =>
+                        persist({
+                          ...draft,
+                          capture: {
+                            ...draft.capture,
+                            show_clip_notification: v,
+                          },
+                        }),
+                    },
+                    {
+                      label: "Clip Saved Sound",
+                      sub: "Play a soft chime when a clip is saved",
+                      val: draft.capture.save_sound,
+                      onChange: (v: boolean) =>
+                        persist({
+                          ...draft,
+                          capture: { ...draft.capture, save_sound: v },
+                        }),
+                    },
+                    {
+                      label: "Show Mouse Cursor",
+                      sub: "Include your mouse pointer inside saved clips",
+                      val: draft.capture.capture_cursor,
+                      onChange: (v: boolean) =>
+                        persist({
+                          ...draft,
+                          capture: { ...draft.capture, capture_cursor: v },
+                        }),
+                    },
+                  ].map((item) => (
+                    <div
+                      key={item.label}
+                      className="flex items-center justify-between gap-4 px-4 py-3.5"
+                    >
+                      <div>
+                        <div className="text-xs font-semibold text-zinc-100">
+                          {item.label}
+                        </div>
+                        <div className="text-xs text-zinc-400 mt-0.5">
+                          {item.sub}
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={item.val}
+                        onChange={item.onChange}
+                        ariaLabel={item.label}
+                      />
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
+          {/* AUDIO — Clean Input & Output Device Sections */}
+          {showSection("audio") &&
+            matchesSearch(
+              "audio input output mic microphone speaker headset volume device track"
+            ) && (
+              <section className="space-y-4">
+                <div>
+                  <h2 className="font-brand-black text-lg text-white">
+                    Audio Devices
+                  </h2>
+                  <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
+                    Toggle any output or input devices you want Clippy to record
+                    and adjust their volume. Every enabled device is saved on
+                    its own track so you can mute or mix them in the editor.
+                  </p>
+                </div>
+
+                <AudioDevicePicker
+                  title="Output Devices"
+                  subtitle="Select 1 or more outputs (e.g. Game headset + Chat output)"
+                  kind="output"
+                  devices={outputs}
+                  selectedIds={draft.audio.output_device_ids ?? []}
+                  deviceGains={draft.audio.device_gains ?? {}}
+                  onChangeSelected={(output_device_ids) =>
+                    persist({
+                      ...draft,
+                      audio: {
+                        ...draft.audio,
+                        output_device_ids,
+                        output_device_id: output_device_ids[0] ?? null,
+                        capture_comms_track: false,
+                      },
+                    })
+                  }
+                  onChangeGain={(id, gain) =>
+                    persist({
+                      ...draft,
+                      audio: {
+                        ...draft.audio,
+                        device_gains: {
+                          ...(draft.audio.device_gains ?? {}),
+                          [id]: gain,
+                        },
+                      },
+                    })
+                  }
+                />
+
+                <AudioDevicePicker
+                  title="Input Devices (Microphones)"
+                  subtitle="Select 1 or more microphones to capture on separate tracks"
+                  kind="input"
+                  devices={inputs}
+                  selectedIds={draft.audio.input_device_ids ?? []}
+                  deviceGains={draft.audio.device_gains ?? {}}
+                  onChangeSelected={(input_device_ids) =>
+                    persist({
+                      ...draft,
+                      audio: {
+                        ...draft.audio,
+                        input_device_ids,
+                        mic_device_id: input_device_ids[0] ?? null,
+                      },
+                    })
+                  }
+                  onChangeGain={(id, gain) =>
+                    persist({
+                      ...draft,
+                      audio: {
+                        ...draft.audio,
+                        device_gains: {
+                          ...(draft.audio.device_gains ?? {}),
+                          [id]: gain,
+                        },
+                      },
+                    })
+                  }
+                />
+              </section>
+            )}
+
+          {/* HOTKEYS */}
+          {showSection("hotkeys") &&
+            matchesSearch("hotkey keybind shortcut save clip bookmark long recording hold tap") && (
+              <section className="space-y-4">
+                <div className="text-center pb-2">
+                  <div className="w-11 h-11 rounded-2xl bg-accent-soft border border-accent/25 text-accent flex items-center justify-center mx-auto mb-3">
+                    <Keyboard className="w-5 h-5" />
+                  </div>
+                  <h2 className="font-brand-black text-2xl text-white">
+                    Capture Keybinds
+                  </h2>
+                  <p className="text-xs text-zinc-400 mt-1">
+                    Customize shortcuts for instant clips, long recordings, and timeline bookmarks.
+                  </p>
+                </div>
+
+                <KeybindRecorder
+                  label="Save Clip"
+                  description={`Saves your last ${formatLengthLabel(draft.capture.replay_duration_secs)} of gameplay`}
+                  value={draft.hotkeys.save_clip}
+                  onChange={(save_clip) =>
+                    persist({
+                      ...draft,
+                      hotkeys: { ...draft.hotkeys, save_clip },
+                    })
+                  }
+                />
+
+                {/* Long Recording row with Tap / Hold trigger mode */}
+                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-3">
+                  <KeybindRecorder
+                    label="Start / Stop Long Recording"
+                    description="Record an extended full gameplay session straight to your library (unset by default)"
+                    value={draft.hotkeys.long_recording ?? ""}
+                    onChange={(long_recording) =>
+                      persist({
+                        ...draft,
+                        hotkeys: { ...draft.hotkeys, long_recording },
+                      })
+                    }
+                  />
+                  <div className="flex items-center justify-between px-1 pt-1">
+                    <div>
+                      <div className="text-xs font-semibold text-zinc-200">
+                        Trigger Style
+                      </div>
+                      <div className="text-[11px] text-zinc-400">
+                        Hold (~0.5s) prevents accidental starts; Tap starts or stops immediately.
+                      </div>
+                    </div>
+                    <Select
+                      className="w-36"
+                      value={draft.hotkeys.long_recording_mode ?? "hold"}
+                      onChange={(long_recording_mode) =>
+                        persist({
+                          ...draft,
+                          hotkeys: { ...draft.hotkeys, long_recording_mode },
+                        })
+                      }
+                      options={[
+                        { value: "hold", label: "Hold" },
+                        { value: "tap", label: "Tap" },
+                      ]}
+                    />
+                  </div>
+                </div>
+
+                <KeybindRecorder
+                  label="Bookmark Moment"
+                  description="Drops a marker on your clip timeline"
+                  value={draft.hotkeys.bookmark_moment}
+                  onChange={(bookmark_moment) =>
+                    persist({
+                      ...draft,
+                      hotkeys: { ...draft.hotkeys, bookmark_moment },
+                    })
+                  }
+                />
+              </section>
+            )}
+
+          {/* STORAGE */}
+          {showSection("storage") &&
+            matchesSearch("storage folder drive disk space limit cleanup gb") && (
+              <section className="space-y-4">
+                <div className="flex items-center justify-between">
+                  <h2 className="font-brand-black text-lg text-white">
+                    Storage Location
+                  </h2>
+                  {storage && (
+                    <span className="text-xs text-zinc-400">
+                      Clippy uses{" "}
+                      <strong className="text-accent">
+                        {formatBytes(storage.clippy_used_bytes)}
+                      </strong>{" "}
+                      ({storage.clip_count} clips)
+                    </span>
+                  )}
+                </div>
+
+                <div className="space-y-2.5">
+                  {storage?.drives.map((drive: DriveInfo) => (
+                    <DriveBar
+                      key={drive.letter}
+                      drive={drive}
+                      selected={drive.letter.toUpperCase() === activeDrive}
+                      clippyBytesOnDrive={
+                        drive.letter.toUpperCase() === activeDrive
+                          ? storage.clippy_used_bytes
+                          : 0
+                      }
+                      onSelect={(d) => {
+                        const root = d.mount_path.endsWith("\\")
+                          ? d.mount_path
+                          : `${d.mount_path}\\`;
+                        persist({
+                          ...draft,
+                          storage: {
+                            ...draft.storage,
+                            clips_dir: `${root}Clips\\Clippy`,
+                          },
+                        });
+                      }}
+                    />
+                  ))}
+                </div>
+
+                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-4">
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={draft.storage.clips_dir}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          storage: {
+                            ...draft.storage,
+                            clips_dir: e.target.value,
+                          },
+                        })
+                      }
+                      onBlur={() => persist(draft)}
+                      className="flex-1 bg-surface-0 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-xs text-zinc-100 focus:outline-none focus:border-accent"
+                    />
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const picked = await api.pickFolder(
+                          draft.storage.clips_dir
+                        );
+                        if (picked) {
+                          persist({
+                            ...draft,
+                            storage: { ...draft.storage, clips_dir: picked },
+                          });
+                        }
+                      }}
+                      className="px-3.5 py-2.5 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-700 text-xs font-semibold text-white flex items-center gap-1.5 transition-colors"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" /> Browse
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-4 pt-1">
+                    <div>
+                      <div className="text-xs font-semibold text-zinc-200">
+                        Storage Limit
+                      </div>
+                      <div className="text-xs text-zinc-400 mt-0.5">
+                        Auto-deletes oldest unstarred clips when full.
+                      </div>
+                    </div>
+                    <Select
+                      className="w-40"
+                      value={
+                        draft.storage.max_storage_gb === null
+                          ? "unlimited"
+                          : String(draft.storage.max_storage_gb)
+                      }
+                      onChange={(val) =>
+                        persist({
+                          ...draft,
+                          storage: {
+                            ...draft.storage,
+                            max_storage_gb:
+                              val === "unlimited" ? null : Number(val),
+                          },
+                        })
+                      }
+                      options={[
+                        { value: "25", label: "25 GB" },
+                        { value: "50", label: "50 GB" },
+                        { value: "100", label: "100 GB" },
+                        { value: "250", label: "250 GB" },
+                        { value: "500", label: "500 GB" },
+                        { value: "unlimited", label: "Unlimited" },
+                      ]}
+                    />
+                  </div>
+                </div>
+              </section>
+            )}
+
+          {/* GAMES */}
+          {showSection("games") &&
+            matchesSearch("games apps auto detect custom exe") && (
+              <section className="space-y-4">
+                <h2 className="font-brand-black text-lg text-white">
+                  Game Detection
+                </h2>
+
+                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-3">
+                  <div className="text-xs font-semibold text-zinc-100">
+                    Custom Games
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {draft.games.custom_game_executables.length === 0 ? (
+                      <span className="text-xs text-zinc-400">
+                        Steam, Epic, Riot, FiveM, and fullscreen games are
+                        detected automatically—even when you alt-tab.
+                      </span>
+                    ) : (
+                      draft.games.custom_game_executables.map((exe) => (
+                        <span
+                          key={exe}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-surface-2 border border-zinc-700 text-xs text-zinc-200"
+                        >
+                          {exe}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              persist({
+                                ...draft,
+                                games: {
+                                  ...draft.games,
+                                  custom_game_executables:
+                                    draft.games.custom_game_executables.filter(
+                                      (g) => g !== exe
+                                    ),
+                                },
+                              })
+                            }
+                            className="text-zinc-500 hover:text-rose-400"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </span>
+                      ))
+                    )}
+                  </div>
+
+                  <div className="flex gap-2">
+                    <input
+                      list="running-apps-list"
+                      placeholder="Add game (e.g. RocketLeague.exe)"
+                      value={newGameApp}
+                      onChange={(e) => setNewGameApp(e.target.value)}
+                      className="flex-1 bg-surface-0 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-accent"
+                    />
+                    <datalist id="running-apps-list">
+                      {runningApps.map((a) => (
+                        <option key={a.exe_name} value={a.exe_name} />
+                      ))}
+                    </datalist>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const clean = newGameApp.trim();
+                        if (
+                          !clean ||
+                          draft.games.custom_game_executables.includes(clean)
+                        )
+                          return;
+                        setNewGameApp("");
+                        persist({
+                          ...draft,
+                          games: {
+                            ...draft.games,
+                            custom_game_executables: [
+                              ...draft.games.custom_game_executables,
+                              clean,
+                            ],
+                          },
+                        });
+                      }}
+                      className="px-3.5 py-2 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-700 text-xs font-semibold text-white flex items-center gap-1"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> Add
+                    </button>
+                  </div>
+                </div>
+              </section>
+            )}
+
+          {/* SYSTEM & ACCESSIBILITY */}
+          {showSection("system") &&
+            matchesSearch(
+              "system startup windows boot minimized tray accessibility reduced motion high contrast text size updates about"
+            ) && (
+              <section className="space-y-5">
+                <div className="text-center pb-2">
+                  <div className="w-11 h-11 rounded-2xl bg-accent-soft border border-accent/25 text-accent flex items-center justify-center mx-auto mb-3">
+                    <Monitor className="w-5 h-5" />
+                  </div>
+                  <h2 className="font-brand-black text-2xl text-white">
+                    System &amp; Accessibility
+                  </h2>
+                  <p className="text-xs text-zinc-400 mt-1">
+                    Control Windows startup behavior, accessibility preferences,
+                    and app updates.
+                  </p>
+                </div>
+
+                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 divide-y divide-zinc-800/70">
+                  {[
+                    {
+                      label: "Run Clippy on Windows Startup",
+                      sub: "Starts Clippy Background quietly when you sign in to Windows",
+                      val: draft.launch_on_startup,
+                      onChange: (v: boolean) =>
+                        persist({ ...draft, launch_on_startup: v }),
+                    },
+                    {
+                      label: "Start Minimized to Tray",
+                      sub: "Keep Clippy out of your way in the system tray at launch",
+                      val: draft.start_minimized ?? true,
+                      onChange: (v: boolean) =>
+                        persist({ ...draft, start_minimized: v }),
+                    },
+                    {
+                      label: "Keep Clipping When Window Closes",
+                      sub: "Closing the UI frees all window memory while Clippy Background stays ready",
+                      val: draft.minimize_to_tray,
+                      onChange: (v: boolean) =>
+                        persist({ ...draft, minimize_to_tray: v }),
+                    },
+                  ].map((item) => (
+                    <div
+                      key={item.label}
+                      className="flex items-center justify-between gap-4 px-4 py-3.5"
+                    >
+                      <div>
+                        <div className="text-xs font-semibold text-zinc-100">
+                          {item.label}
+                        </div>
+                        <div className="text-xs text-zinc-400 mt-0.5">
+                          {item.sub}
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={item.val}
+                        onChange={item.onChange}
+                        ariaLabel={item.label}
+                      />
+                    </div>
+                  ))}
+                </div>
+
+                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 divide-y divide-zinc-800/70">
+                  <div className="px-4 py-3 flex items-center gap-2 text-xs font-semibold text-zinc-200">
+                    <Accessibility className="w-4 h-4 text-accent" />
+                    Accessibility
+                  </div>
+
+                  <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                    <div>
+                      <div className="text-xs font-semibold text-zinc-100">
+                        Reduce Motion
+                      </div>
+                      <div className="text-xs text-zinc-400 mt-0.5">
+                        Minimizes UI animations and transitions across the app
+                      </div>
+                    </div>
+                    <ToggleSwitch
+                      checked={draft.accessibility?.reduced_motion ?? false}
+                      onChange={(reduced_motion) =>
+                        persist({
+                          ...draft,
+                          accessibility: {
+                            reduced_motion,
+                            high_contrast:
+                              draft.accessibility?.high_contrast ?? false,
+                            text_scale:
+                              draft.accessibility?.text_scale ?? "normal",
+                          },
+                        })
+                      }
+                      ariaLabel="Reduce Motion"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                    <div>
+                      <div className="text-xs font-semibold text-zinc-100">
+                        High-Contrast Borders
+                      </div>
+                      <div className="text-xs text-zinc-400 mt-0.5">
+                        Strengthens card outlines and control borders for better
+                        legibility
+                      </div>
+                    </div>
+                    <ToggleSwitch
+                      checked={draft.accessibility?.high_contrast ?? false}
+                      onChange={(high_contrast) =>
+                        persist({
+                          ...draft,
+                          accessibility: {
+                            reduced_motion:
+                              draft.accessibility?.reduced_motion ?? false,
+                            high_contrast,
+                            text_scale:
+                              draft.accessibility?.text_scale ?? "normal",
+                          },
+                        })
+                      }
+                      ariaLabel="High-Contrast Borders"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                    <div>
+                      <div className="text-xs font-semibold text-zinc-100">
+                        Interface Text Size
+                      </div>
+                      <div className="text-xs text-zinc-400 mt-0.5">
+                        Scale UI text for high-resolution monitors or easier
+                        reading
+                      </div>
+                    </div>
+                    <Select
+                      className="w-40"
+                      value={draft.accessibility?.text_scale ?? "normal"}
+                      onChange={(text_scale) =>
+                        persist({
+                          ...draft,
+                          accessibility: {
+                            reduced_motion:
+                              draft.accessibility?.reduced_motion ?? false,
+                            high_contrast:
+                              draft.accessibility?.high_contrast ?? false,
+                            text_scale,
+                          },
+                        })
+                      }
+                      options={[
+                        { value: "normal", label: "Default" },
+                        { value: "large", label: "Large" },
+                        { value: "xl", label: "Extra Large" },
+                      ]}
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 rounded-2xl bg-surface-1 border border-zinc-800/90 px-4 py-3.5">
+                  <div>
+                    <div className="text-xs font-semibold text-zinc-100">
+                      Clippy · Published by Grav
+                    </div>
+                    <div className="text-xs text-zinc-400 mt-0.5">
+                      Checks for updates automatically on startup from GitHub
+                      Releases.
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => api.checkForUpdates().catch(() => {})}
+                      className="px-3.5 py-2 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-700 text-xs font-semibold text-zinc-100 transition-colors"
+                    >
+                      Check for Updates
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onRerunWizard}
+                      className="px-3.5 py-2 rounded-xl bg-surface-0 hover:bg-surface-2 border border-zinc-800 text-xs font-medium text-zinc-300 flex items-center gap-1.5 transition-colors"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Setup Wizard
+                    </button>
+                  </div>
+                </div>
+              </section>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

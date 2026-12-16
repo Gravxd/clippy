@@ -1,0 +1,398 @@
+use anyhow::{Context, Result};
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Resolution {
+    P720,
+    P1080,
+    P1440,
+    Native,
+}
+
+impl Resolution {
+    pub fn dimensions(self) -> Option<(u32, u32)> {
+        match self {
+            Resolution::P720 => Some((1280, 720)),
+            Resolution::P1080 => Some((1920, 1080)),
+            Resolution::P1440 => Some((2560, 1440)),
+            Resolution::Native => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Resolution::P720 => "720p",
+            Resolution::P1080 => "1080p",
+            Resolution::P1440 => "1440p",
+            Resolution::Native => "Native",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Codec {
+    H264,
+    Hevc,
+    Av1,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureMode {
+    ActiveGame,
+    PrimaryMonitor,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityPreset {
+    Compact,
+    Balanced,
+    High,
+    Custom,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureSettings {
+    pub preset: QualityPreset,
+    pub resolution: Resolution,
+    pub fps: u32,
+    pub replay_duration_secs: u32,
+    pub bitrate_kbps: u32,
+    pub codec: Codec,
+    pub capture_cursor: bool,
+    pub auto_record_games: bool,
+    pub capture_mode: CaptureMode,
+    pub save_sound: bool,
+    #[serde(default = "default_true")]
+    pub show_clip_notification: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for CaptureSettings {
+    fn default() -> Self {
+        Self {
+            preset: QualityPreset::Compact,
+            resolution: Resolution::P720,
+            fps: 60,
+            replay_duration_secs: 30,
+            bitrate_kbps: 10_000,
+            codec: Codec::H264,
+            capture_cursor: true,
+            auto_record_games: true,
+            capture_mode: CaptureMode::ActiveGame,
+            save_sound: true,
+            show_clip_notification: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioSettings {
+    pub capture_game_track: bool,
+    pub capture_comms_track: bool,
+    pub comms_apps: Vec<String>,
+    pub capture_mic_track: bool,
+    pub output_device_id: Option<String>,
+    pub mic_device_id: Option<String>,
+    #[serde(default)]
+    pub output_device_ids: Vec<String>,
+    #[serde(default)]
+    pub input_device_ids: Vec<String>,
+    #[serde(default)]
+    pub device_gains: HashMap<String, f32>,
+    pub game_gain: f32,
+    pub comms_gain: f32,
+    pub mic_gain: f32,
+    pub mic_muted: bool,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            capture_game_track: true,
+            capture_comms_track: false,
+            comms_apps: Vec::new(),
+            capture_mic_track: true,
+            output_device_id: None,
+            mic_device_id: None,
+            output_device_ids: Vec::new(),
+            input_device_ids: Vec::new(),
+            device_gains: HashMap::new(),
+            game_gain: 1.0,
+            comms_gain: 1.0,
+            mic_gain: 1.0,
+            mic_muted: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeyTriggerMode {
+    Tap,
+    Hold,
+}
+
+impl Default for HotkeyTriggerMode {
+    fn default() -> Self {
+        HotkeyTriggerMode::Hold
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HotkeySettings {
+    pub save_clip: String,
+    pub toggle_mic_mute: String,
+    pub bookmark_moment: String,
+    #[serde(default)]
+    pub long_recording: String,
+    #[serde(default)]
+    pub long_recording_mode: HotkeyTriggerMode,
+}
+
+impl Default for HotkeySettings {
+    fn default() -> Self {
+        Self {
+            save_clip: "F8".to_string(),
+            toggle_mic_mute: String::new(),
+            bookmark_moment: "F9".to_string(),
+            long_recording: String::new(),
+            long_recording_mode: HotkeyTriggerMode::Hold,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageSettings {
+    pub clips_dir: PathBuf,
+    pub organize_by_game: bool,
+    pub max_storage_gb: Option<u64>,
+}
+
+impl Default for StorageSettings {
+    fn default() -> Self {
+        let clips_dir = directories::UserDirs::new()
+            .and_then(|u| u.video_dir().map(|v| v.join("Clippy")))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Clips\Clippy"));
+        Self {
+            clips_dir,
+            organize_by_game: true,
+            max_storage_gb: Some(50),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameSettings {
+    pub ignored_executables: Vec<String>,
+    pub custom_game_executables: Vec<String>,
+}
+
+impl Default for GameSettings {
+    fn default() -> Self {
+        Self {
+            ignored_executables: vec![
+                "chrome.exe".to_string(),
+                "msedge.exe".to_string(),
+                "firefox.exe".to_string(),
+                "brave.exe".to_string(),
+                "opera.exe".to_string(),
+                "Discord.exe".to_string(),
+                "DiscordPTB.exe".to_string(),
+                "DiscordCanary.exe".to_string(),
+                "Code.exe".to_string(),
+                "explorer.exe".to_string(),
+                "Spotify.exe".to_string(),
+                "clippy-ui.exe".to_string(),
+                "clippy-background.exe".to_string(),
+                "clippy-daemon.exe".to_string(),
+                "GLGitTool.exe".to_string(),
+                "T3 Code.exe".to_string(),
+                "T3 Code (Beta).exe".to_string(),
+                "t3-code.exe".to_string(),
+                "WindowsTerminal.exe".to_string(),
+                "cmd.exe".to_string(),
+                "powershell.exe".to_string(),
+                "pwsh.exe".to_string(),
+                "Taskmgr.exe".to_string(),
+                "ApplicationFrameHost.exe".to_string(),
+                "SearchHost.exe".to_string(),
+                "ShellExperienceHost.exe".to_string(),
+                "TextInputHost.exe".to_string(),
+                "msedgewebview2.exe".to_string(),
+                "steamwebhelper.exe".to_string(),
+                "EpicGamesLauncher.exe".to_string(),
+                "Medal.exe".to_string(),
+            ],
+            custom_game_executables: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourceEstimate {
+    pub ram_buffer_mb: f64,
+    pub clip_file_mb: f64,
+    pub audio_tracks: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessibilitySettings {
+    pub reduced_motion: bool,
+    pub high_contrast: bool,
+    pub text_scale: String,
+}
+
+impl Default for AccessibilitySettings {
+    fn default() -> Self {
+        Self {
+            reduced_motion: false,
+            high_contrast: false,
+            text_scale: "normal".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub wizard_completed: bool,
+    pub launch_on_startup: bool,
+    #[serde(default = "default_true")]
+    pub start_minimized: bool,
+    pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub accessibility: AccessibilitySettings,
+    pub capture: CaptureSettings,
+    pub audio: AudioSettings,
+    pub hotkeys: HotkeySettings,
+    pub storage: StorageSettings,
+    pub games: GameSettings,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            wizard_completed: false,
+            launch_on_startup: true,
+            start_minimized: true,
+            minimize_to_tray: true,
+            accessibility: AccessibilitySettings::default(),
+            capture: CaptureSettings::default(),
+            audio: AudioSettings::default(),
+            hotkeys: HotkeySettings::default(),
+            storage: StorageSettings::default(),
+            games: GameSettings::default(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn app_data_dir() -> PathBuf {
+        ProjectDirs::from("gg", "Clippy", "Clippy")
+            .map(|p| p.data_dir().to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData\Clippy"))
+    }
+
+    pub fn config_path() -> PathBuf {
+        Self::app_data_dir().join("config.json")
+    }
+
+    pub fn db_path() -> PathBuf {
+        Self::app_data_dir().join("clippy.db")
+    }
+
+    pub fn cache_dir() -> PathBuf {
+        Self::app_data_dir().join("cache")
+    }
+
+    pub fn load_or_default() -> Result<Self> {
+        let path = Self::config_path();
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("failed reading config at {}", path.display()))?;
+        let cfg: Self = serde_json::from_str(&raw)
+            .with_context(|| format!("failed parsing config at {}", path.display()))?;
+        Ok(cfg)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        fs::write(&path, json)
+            .with_context(|| format!("failed writing config to {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn ensure_dirs(&self) -> Result<()> {
+        fs::create_dir_all(Self::app_data_dir())?;
+        fs::create_dir_all(Self::cache_dir())?;
+        fs::create_dir_all(&self.storage.clips_dir)?;
+        Ok(())
+    }
+
+    pub fn estimate_resources(&self) -> ResourceEstimate {
+        let secs = self.capture.replay_duration_secs as f64;
+        // Encoded video bytes in RAM & on disk
+        let video_mb = (self.capture.bitrate_kbps as f64 * 1000.0 / 8.0) * secs / (1024.0 * 1024.0);
+
+        let out_count = if self.audio.output_device_ids.is_empty() {
+            usize::from(self.audio.capture_game_track)
+        } else {
+            self.audio.output_device_ids.len()
+        };
+        let in_count = if self.audio.input_device_ids.is_empty() {
+            usize::from(self.audio.capture_mic_track)
+        } else {
+            self.audio.input_device_ids.len()
+        };
+        let comms_count = usize::from(self.audio.capture_comms_track);
+        let tracks = (out_count + in_count + comms_count).max(1);
+
+        // Uncompressed 48kHz stereo i16 PCM in RAM (~0.183 MB/s per track)
+        let pcm_ram_mb = (48_000.0 * 2.0 * 2.0 * secs * tracks as f64) / (1024.0 * 1024.0);
+        // Encoded AAC on disk (Track 0 mix + N isolated tracks @ 160 kbps)
+        let aac_disk_mb =
+            (160_000.0 / 8.0) * secs * (tracks as f64 + 1.0) / (1024.0 * 1024.0);
+
+        ResourceEstimate {
+            ram_buffer_mb: ((video_mb + pcm_ram_mb) * 10.0).round() / 10.0,
+            clip_file_mb: ((video_mb + aac_disk_mb) * 10.0).round() / 10.0,
+            audio_tracks: tracks,
+        }
+    }
+
+    pub fn clip_output_dir(&self, game_name: &str) -> PathBuf {
+        if self.storage.organize_by_game && !game_name.trim().is_empty() {
+            let safe: String = game_name
+                .chars()
+                .map(|c| match c {
+                    '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+                    _ => c,
+                })
+                .collect();
+            self.storage.clips_dir.join(safe.trim())
+        } else {
+            self.storage.clips_dir.clone()
+        }
+    }
+}
+
+pub fn ensure_dir(path: &Path) -> Result<()> {
+    fs::create_dir_all(path)?;
+    Ok(())
+}

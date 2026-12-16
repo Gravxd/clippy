@@ -1,0 +1,662 @@
+use crate::buffer::{ReplayBuffer, TrackSpec, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
+use anyhow::{anyhow, Result};
+use clippy_core::audio_devices::{list_audio_devices, AudioDeviceKind};
+use clippy_core::config::AudioSettings;
+use clippy_core::db::AudioTrackKind;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
+
+/// Converts arbitrary PCM format (float32 or i16, mono/stereo/5.1/7.1, any sample rate)
+/// into crisp interleaved 48kHz stereo i16 PCM.
+fn convert_to_48k_stereo_i16(
+    raw: &[u8],
+    frames: usize,
+    src_rate: u32,
+    src_channels: usize,
+    is_float: bool,
+    bits_per_sample: u16,
+    muted: bool,
+) -> Vec<i16> {
+    if frames == 0 || src_channels == 0 {
+        return Vec::new();
+    }
+
+    let out_frames = if src_rate == AUDIO_SAMPLE_RATE || src_rate == 0 {
+        frames
+    } else {
+        ((frames as u64 * AUDIO_SAMPLE_RATE as u64) / src_rate as u64).max(1) as usize
+    };
+
+    if muted {
+        return vec![0i16; out_frames * AUDIO_CHANNELS];
+    }
+
+    let mut stereo = Vec::with_capacity(frames * 2);
+    if is_float && bits_per_sample == 32 {
+        let floats = unsafe {
+            std::slice::from_raw_parts(raw.as_ptr() as *const f32, frames * src_channels)
+        };
+        for f in 0..frames {
+            let base = f * src_channels;
+            let (l, r) = downmix_frame_f32(&floats[base..base + src_channels]);
+            stereo.push(l);
+            stereo.push(r);
+        }
+    } else if bits_per_sample == 16 {
+        let ints = unsafe {
+            std::slice::from_raw_parts(raw.as_ptr() as *const i16, frames * src_channels)
+        };
+        for f in 0..frames {
+            let base = f * src_channels;
+            let l = ints[base] as f32 / 32768.0;
+            let r = if src_channels > 1 {
+                ints[base + 1] as f32 / 32768.0
+            } else {
+                l
+            };
+            stereo.push(l);
+            stereo.push(r);
+        }
+    } else if bits_per_sample == 24 {
+        // 24-bit packed PCM (common on USB DACs/mics)
+        for f in 0..frames {
+            let base = f * src_channels * 3;
+            let read_s24 = |off: usize| -> f32 {
+                let b0 = raw[off] as i32;
+                let b1 = raw[off + 1] as i32;
+                let b2 = raw[off + 2] as i8 as i32;
+                ((b2 << 16) | (b1 << 8) | b0) as f32 / 8_388_608.0
+            };
+            let l = read_s24(base);
+            let r = if src_channels > 1 {
+                read_s24(base + 3)
+            } else {
+                l
+            };
+            stereo.push(l);
+            stereo.push(r);
+        }
+    } else if bits_per_sample == 32 && !is_float {
+        let ints = unsafe {
+            std::slice::from_raw_parts(raw.as_ptr() as *const i32, frames * src_channels)
+        };
+        for f in 0..frames {
+            let base = f * src_channels;
+            let l = ints[base] as f32 / 2_147_483_648.0;
+            let r = if src_channels > 1 {
+                ints[base + 1] as f32 / 2_147_483_648.0
+            } else {
+                l
+            };
+            stereo.push(l);
+            stereo.push(r);
+        }
+    } else {
+        return vec![0i16; out_frames * AUDIO_CHANNELS];
+    }
+
+    let mut out = Vec::with_capacity(out_frames * 2);
+    if out_frames == frames {
+        for s in stereo {
+            out.push((s.clamp(-1.0, 1.0) * 32767.0) as i16);
+        }
+    } else {
+        let ratio = (frames as f64) / (out_frames as f64);
+        for i in 0..out_frames {
+            let pos = i as f64 * ratio;
+            let idx = (pos as usize).min(frames - 1);
+            let next = (idx + 1).min(frames - 1);
+            let frac = (pos - idx as f64) as f32;
+            let l = stereo[idx * 2] * (1.0 - frac) + stereo[next * 2] * frac;
+            let r = stereo[idx * 2 + 1] * (1.0 - frac) + stereo[next * 2 + 1] * frac;
+            out.push((l.clamp(-1.0, 1.0) * 32767.0) as i16);
+            out.push((r.clamp(-1.0, 1.0) * 32767.0) as i16);
+        }
+    }
+    out
+}
+
+/// Cleanly downmixes mono, stereo, 5.1, or 7.1 surround frames (common on gaming headsets/Sonar)
+/// into stereo without losing center/surround channels.
+fn downmix_frame_f32(ch: &[f32]) -> (f32, f32) {
+    match ch.len() {
+        0 => (0.0, 0.0),
+        1 => (ch[0], ch[0]),
+        2 => (ch[0], ch[1]),
+        6 => {
+            // 5.1: FL, FR, FC, LFE, BL, BR
+            let c = ch[2] * 0.707;
+            let l = ch[0] + c + ch[4] * 0.707;
+            let r = ch[1] + c + ch[5] * 0.707;
+            (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0))
+        }
+        8 => {
+            // 7.1: FL, FR, FC, LFE, BL, BR, SL, SR
+            let c = ch[2] * 0.707;
+            let l = ch[0] + c + ch[4] * 0.6 + ch[6] * 0.6;
+            let r = ch[1] + c + ch[5] * 0.6 + ch[7] * 0.6;
+            (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0))
+        }
+        _ => (ch[0], ch[1]),
+    }
+}
+
+#[cfg(windows)]
+mod win_audio {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::{implement, IUnknown, Interface, PCWSTR, PROPVARIANT};
+    use windows::Win32::Media::Audio::{
+        eCapture, eConsole, eRender, ActivateAudioInterfaceAsync,
+        IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
+        IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
+        IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
+        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS,
+        AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+        VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    };
+    use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
+    use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, BLOB, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+    use windows::Win32::System::Variant::VT_BLOB;
+
+    const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+
+    #[repr(C)]
+    struct StackBlobPropVariant {
+        vt: u16,
+        reserved1: u16,
+        reserved2: u16,
+        reserved3: u16,
+        blob: BLOB,
+    }
+
+    #[implement(IActivateAudioInterfaceCompletionHandler)]
+    struct ActivationHandler {
+        tx: crossbeam_channel::Sender<()>,
+    }
+
+    impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
+        fn ActivateCompleted(
+            &self,
+            _activateoperation: Option<&IActivateAudioInterfaceAsyncOperation>,
+        ) -> windows::core::Result<()> {
+            let _ = self.tx.send(());
+            Ok(())
+        }
+    }
+
+    unsafe fn activate_process_loopback(pid: u32) -> Result<IAudioClient> {
+        let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                    TargetProcessId: pid,
+                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                },
+            },
+        };
+
+        let pv = StackBlobPropVariant {
+            vt: VT_BLOB.0,
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+            blob: BLOB {
+                cbSize: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                pBlobData: &mut params as *mut _ as *mut u8,
+            },
+        };
+
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let handler: IActivateAudioInterfaceCompletionHandler = ActivationHandler { tx }.into();
+
+        let op = ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(&pv as *const StackBlobPropVariant as *const PROPVARIANT),
+            &handler,
+        )?;
+
+        rx.recv_timeout(Duration::from_secs(3))
+            .map_err(|_| anyhow!("timed out activating process loopback for pid {pid}"))?;
+
+        let mut hr = windows::core::HRESULT(0);
+        let mut unknown: Option<IUnknown> = None;
+        op.GetActivateResult(&mut hr, &mut unknown)?;
+        hr.ok()?;
+
+        let unk = unknown.ok_or_else(|| anyhow!("process loopback returned null IUnknown"))?;
+        let client: IAudioClient = unk.cast()?;
+        Ok(client)
+    }
+
+    unsafe fn open_device_by_id_or_default(
+        is_capture: bool,
+        device_id: Option<&str>,
+    ) -> Result<IMMDevice> {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        if let Some(id) = device_id.filter(|s| !s.is_empty()) {
+            let mut wide: Vec<u16> = OsStr::new(id).encode_wide().collect();
+            wide.push(0);
+            if let Ok(dev) = enumerator.GetDevice(PCWSTR(wide.as_ptr())) {
+                return Ok(dev);
+            }
+        }
+        let flow = if is_capture { eCapture } else { eRender };
+        Ok(enumerator.GetDefaultAudioEndpoint(flow, eConsole)?)
+    }
+
+    fn inspect_wave_format(fmt: *const WAVEFORMATEX) -> (u32, usize, bool, u16) {
+        unsafe {
+            let wfx = &*fmt;
+            let rate = wfx.nSamplesPerSec;
+            let ch = wfx.nChannels as usize;
+            let bits = wfx.wBitsPerSample;
+            let is_float = if wfx.wFormatTag == WAVE_FORMAT_IEEE_FLOAT {
+                true
+            } else if wfx.wFormatTag as u32 == WAVE_FORMAT_EXTENSIBLE {
+                let ext = &*(fmt as *const WAVEFORMATEXTENSIBLE);
+                let sub = std::ptr::addr_of!(ext.SubFormat).read_unaligned();
+                sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+            } else {
+                false
+            };
+            (rate, ch, is_float, bits)
+        }
+    }
+
+    unsafe fn run_capture_loop(
+        client: IAudioClient,
+        rate: u32,
+        channels: usize,
+        is_float: bool,
+        bits: u16,
+        track_id: &str,
+        buffer: ReplayBuffer,
+        epoch: Instant,
+        stop: Arc<AtomicBool>,
+        mute_flag: Option<Arc<AtomicBool>>,
+    ) -> Result<()> {
+        let capture: IAudioCaptureClient = client.GetService()?;
+        client.Start()?;
+
+        let bytes_per_frame = channels * (bits as usize / 8).max(1);
+        // Sample-contiguous monotonic cursor so bursty WASAPI packet delivery NEVER
+        // causes micro-gaps or overwritten samples.
+        let mut cursor_pts_us: Option<i64> = None;
+
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(8));
+            loop {
+                let Ok(packet_len) = capture.GetNextPacketSize() else {
+                    break;
+                };
+                if packet_len == 0 {
+                    break;
+                }
+                let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                let mut num_frames = 0u32;
+                let mut flags = 0u32;
+                if capture
+                    .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+                    .is_err()
+                {
+                    break;
+                }
+
+                let now_us = epoch.elapsed().as_micros() as i64;
+                let muted = mute_flag
+                    .as_ref()
+                    .map(|m| m.load(Ordering::Relaxed))
+                    .unwrap_or(false)
+                    || (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
+
+                if num_frames > 0 && !data_ptr.is_null() {
+                    let byte_len = num_frames as usize * bytes_per_frame;
+                    let raw = std::slice::from_raw_parts(data_ptr, byte_len);
+                    let pcm = convert_to_48k_stereo_i16(
+                        raw,
+                        num_frames as usize,
+                        rate,
+                        channels,
+                        is_float,
+                        bits,
+                        muted,
+                    );
+                    let out_frames = (pcm.len() / AUDIO_CHANNELS) as i64;
+                    let pkt_dur_us = (out_frames * 1_000_000) / AUDIO_SAMPLE_RATE as i64;
+
+                    let wall_start_us = now_us - pkt_dur_us;
+                    let pts_us = match cursor_pts_us {
+                        Some(cur) if (wall_start_us - cur).abs() < 150_000 => cur,
+                        _ => wall_start_us,
+                    };
+                    cursor_pts_us = Some(pts_us + pkt_dur_us);
+
+                    buffer.push_audio(track_id, pts_us, pcm);
+                }
+                let _ = capture.ReleaseBuffer(num_frames);
+            }
+        }
+
+        let _ = client.Stop();
+        Ok(())
+    }
+
+    pub fn run_process_loopback_thread(
+        pid: u32,
+        track_id: String,
+        buffer: ReplayBuffer,
+        epoch: Instant,
+        stop: Arc<AtomicBool>,
+    ) {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let client = match activate_process_loopback(pid) {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!("process loopback activation failed for pid {pid} ({track_id}): {e}");
+                    return;
+                }
+            };
+
+            let wfx = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
+                nChannels: 2,
+                nSamplesPerSec: AUDIO_SAMPLE_RATE,
+                nAvgBytesPerSec: AUDIO_SAMPLE_RATE * 2 * 4,
+                nBlockAlign: 8,
+                wBitsPerSample: 32,
+                cbSize: 0,
+            };
+
+            if let Err(e) = client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                1_000_000,
+                0,
+                &wfx,
+                None,
+            ) {
+                warn!("process loopback Initialize failed for pid {pid}: {e}");
+                return;
+            }
+
+            info!("started WASAPI process loopback for pid {pid} ({track_id})");
+            let _ = run_capture_loop(
+                client,
+                AUDIO_SAMPLE_RATE,
+                2,
+                true,
+                32,
+                &track_id,
+                buffer,
+                epoch,
+                stop,
+                None,
+            );
+        }
+    }
+
+    pub fn run_device_capture_thread(
+        is_mic: bool,
+        device_id: Option<String>,
+        track_id: String,
+        buffer: ReplayBuffer,
+        epoch: Instant,
+        stop: Arc<AtomicBool>,
+        mute_flag: Option<Arc<AtomicBool>>,
+    ) {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let device = match open_device_by_id_or_default(is_mic, device_id.as_deref()) {
+                Ok(d) => d,
+                Err(e) => {
+                    warn!("could not open WASAPI device ({track_id}): {e}");
+                    return;
+                }
+            };
+            let client: IAudioClient = match device.Activate(CLSCTX_ALL, None) {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!("could not activate IAudioClient ({track_id}): {e}");
+                    return;
+                }
+            };
+            let Ok(mix_fmt) = client.GetMixFormat() else {
+                warn!("GetMixFormat failed ({track_id})");
+                return;
+            };
+            let (rate, channels, is_float, bits) = inspect_wave_format(mix_fmt);
+            let flags = if is_mic {
+                0
+            } else {
+                AUDCLNT_STREAMFLAGS_LOOPBACK
+            };
+            let init_res = client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                flags,
+                1_000_000,
+                0,
+                mix_fmt,
+                None,
+            );
+            CoTaskMemFree(Some(mix_fmt as *const _));
+
+            if let Err(e) = init_res {
+                warn!("WASAPI Initialize failed ({track_id}): {e}");
+                return;
+            }
+
+            info!(
+                "started WASAPI {} capture ({track_id}, {rate}Hz {channels}ch {bits}bit float={is_float})",
+                if is_mic { "input" } else { "output loopback" }
+            );
+            let _ = run_capture_loop(
+                client,
+                rate,
+                channels,
+                is_float,
+                bits,
+                &track_id,
+                buffer,
+                epoch,
+                stop,
+                mute_flag,
+            );
+        }
+    }
+}
+
+pub struct MultiTrackAudioHandle {
+    stop: Arc<AtomicBool>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl MultiTrackAudioHandle {
+    pub fn stop(self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for h in self.handles {
+            let _ = h.join();
+        }
+    }
+}
+
+fn short_device_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= 28 {
+        trimmed.to_string()
+    } else {
+        format!("{}...", &trimmed[..25])
+    }
+}
+
+pub fn start_multi_track_audio(
+    settings: &AudioSettings,
+    _game_pid: Option<u32>,
+    comms_pid: Option<u32>,
+    buffer: ReplayBuffer,
+    epoch: Instant,
+    mic_muted: Arc<AtomicBool>,
+) -> MultiTrackAudioHandle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::new();
+    let mut specs = Vec::new();
+
+    let device_names: HashMap<String, (String, AudioDeviceKind)> = list_audio_devices()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| (d.id, (d.name, d.kind)))
+        .collect();
+
+    // Resolve output devices: multi-select `output_device_ids`, falling back to legacy single or Windows Default
+    let outputs: Vec<Option<String>> = if !settings.output_device_ids.is_empty() {
+        settings
+            .output_device_ids
+            .iter()
+            .cloned()
+            .map(Some)
+            .collect()
+    } else if settings.capture_game_track {
+        vec![settings.output_device_id.clone()]
+    } else {
+        Vec::new()
+    };
+
+    // Resolve input (mic) devices: multi-select `input_device_ids`, falling back to legacy single or Windows Default
+    let inputs: Vec<Option<String>> = if !settings.input_device_ids.is_empty() {
+        settings
+            .input_device_ids
+            .iter()
+            .cloned()
+            .map(Some)
+            .collect()
+    } else if settings.capture_mic_track {
+        vec![settings.mic_device_id.clone()]
+    } else {
+        Vec::new()
+    };
+
+    // Register TrackSpecs in ReplayBuffer before spawning threads
+    let mut output_jobs = Vec::new();
+    for (idx, dev_id) in outputs.into_iter().enumerate() {
+        let track_id = format!("out_{idx}");
+        let label = match dev_id
+            .as_ref()
+            .and_then(|id| device_names.get(id))
+            .map(|(n, _)| short_device_label(n))
+        {
+            Some(name) => name,
+            None => {
+                if idx == 0 {
+                    "Game / Desktop Audio".to_string()
+                } else {
+                    format!("Output {}", idx + 1)
+                }
+            }
+        };
+        let kind = if label.to_lowercase().contains("chat")
+            || label.to_lowercase().contains("discord")
+        {
+            AudioTrackKind::Comms
+        } else {
+            AudioTrackKind::Game
+        };
+        let gain = dev_id
+            .as_ref()
+            .and_then(|id| settings.device_gains.get(id).copied())
+            .unwrap_or(settings.game_gain);
+        specs.push(TrackSpec {
+            id: track_id.clone(),
+            label,
+            kind,
+            gain,
+        });
+        output_jobs.push((track_id, dev_id));
+    }
+
+    let mut discord_job = None;
+    if settings.capture_comms_track {
+        if let Some(pid) = comms_pid {
+            let track_id = "discord".to_string();
+            specs.push(TrackSpec {
+                id: track_id.clone(),
+                label: "Discord".to_string(),
+                kind: AudioTrackKind::Comms,
+                gain: settings.comms_gain,
+            });
+            discord_job = Some((track_id, pid));
+        }
+    }
+
+    let mut input_jobs = Vec::new();
+    for (idx, dev_id) in inputs.into_iter().enumerate() {
+        let track_id = format!("mic_{idx}");
+        let label = match dev_id
+            .as_ref()
+            .and_then(|id| device_names.get(id))
+            .map(|(n, _)| short_device_label(n))
+        {
+            Some(name) => name,
+            None => {
+                if idx == 0 {
+                    "Microphone".to_string()
+                } else {
+                    format!("Microphone {}", idx + 1)
+                }
+            }
+        };
+        let gain = dev_id
+            .as_ref()
+            .and_then(|id| settings.device_gains.get(id).copied())
+            .unwrap_or(settings.mic_gain);
+        specs.push(TrackSpec {
+            id: track_id.clone(),
+            label,
+            kind: AudioTrackKind::Mic,
+            gain,
+        });
+        input_jobs.push((track_id, dev_id));
+    }
+
+    buffer.set_tracks(specs);
+
+    #[cfg(windows)]
+    {
+        for (track_id, dev_id) in output_jobs {
+            let b = buffer.clone();
+            let s = stop.clone();
+            handles.push(std::thread::spawn(move || {
+                win_audio::run_device_capture_thread(false, dev_id, track_id, b, epoch, s, None);
+            }));
+        }
+
+        if let Some((track_id, pid)) = discord_job {
+            let b = buffer.clone();
+            let s = stop.clone();
+            handles.push(std::thread::spawn(move || {
+                win_audio::run_process_loopback_thread(pid, track_id, b, epoch, s);
+            }));
+        }
+
+        for (track_id, dev_id) in input_jobs {
+            let b = buffer.clone();
+            let s = stop.clone();
+            let m = mic_muted.clone();
+            handles.push(std::thread::spawn(move || {
+                win_audio::run_device_capture_thread(true, dev_id, track_id, b, epoch, s, Some(m));
+            }));
+        }
+    }
+
+    MultiTrackAudioHandle { stop, handles }
+}

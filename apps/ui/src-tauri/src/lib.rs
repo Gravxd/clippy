@@ -1,0 +1,373 @@
+mod updater;
+
+use clippy_core::audio_devices::{list_audio_devices, list_running_apps, AudioDevice, RunningApp};
+use clippy_core::config::{AppConfig, ResourceEstimate};
+use clippy_core::db::{ClipEdits, ClipRecord, ClippyDb};
+use clippy_core::ipc::{DaemonCommand, DaemonStatus, DAEMON_IPC_ADDR};
+use clippy_core::media::{
+    copy_file_to_clipboard, export_edited_clip, extract_isolated_audio_tracks, generate_filmstrip,
+    ExportOptions, ExportResult, ExtractedTrackFile,
+};
+use clippy_core::storage::{dir_size_bytes, list_drives, DriveInfo};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use tauri::{AppHandle, State};
+use updater::{UpdateState, UpdaterManager, CURRENT_VERSION};
+
+#[derive(serde::Serialize)]
+struct StorageOverview {
+    drives: Vec<DriveInfo>,
+    clips_dir: String,
+    clippy_used_bytes: u64,
+    clip_count: usize,
+}
+
+#[tauri::command]
+fn get_config() -> Result<AppConfig, String> {
+    AppConfig::load_or_default().map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn sync_windows_startup(enabled: bool) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if enabled {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let bg = dir.join("clippy-background.exe");
+                if bg.exists() {
+                    let val = format!("\"{}\"", bg.to_string_lossy());
+                    let _ = Command::new("reg")
+                        .args([
+                            "add",
+                            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                            "/v",
+                            "Clippy",
+                            "/t",
+                            "REG_SZ",
+                            "/d",
+                            &val,
+                            "/f",
+                        ])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .status();
+                }
+            }
+        }
+    } else {
+        let _ = Command::new("reg")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "Clippy",
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+}
+
+#[cfg(not(windows))]
+fn sync_windows_startup(_enabled: bool) {}
+
+#[tauri::command]
+async fn save_config(config: AppConfig) -> Result<AppConfig, String> {
+    config.ensure_dirs().map_err(|e| e.to_string())?;
+    config.save().map_err(|e| e.to_string())?;
+    sync_windows_startup(config.launch_on_startup);
+    // Notify running daemon to hot-reload settings & keybinds
+    let _ = send_daemon_command(DaemonCommand::ReloadConfig).await;
+    Ok(config)
+}
+
+#[tauri::command]
+fn estimate_resources(config: AppConfig) -> ResourceEstimate {
+    config.estimate_resources()
+}
+
+#[tauri::command]
+fn get_storage_overview(clips_dir: Option<String>) -> Result<StorageOverview, String> {
+    let cfg = AppConfig::load_or_default().map_err(|e| e.to_string())?;
+    let target_dir = clips_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cfg.storage.clips_dir.clone());
+    let drives = list_drives().map_err(|e| e.to_string())?;
+    let clippy_used_bytes = dir_size_bytes(&target_dir);
+    let clip_count = ClippyDb::open(&AppConfig::db_path())
+        .and_then(|db| db.list_clips())
+        .map(|c| c.len())
+        .unwrap_or(0);
+
+    Ok(StorageOverview {
+        drives,
+        clips_dir: target_dir.to_string_lossy().to_string(),
+        clippy_used_bytes,
+        clip_count,
+    })
+}
+
+#[tauri::command]
+fn get_audio_devices() -> Result<Vec<AudioDevice>, String> {
+    list_audio_devices().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_running_apps() -> Result<Vec<RunningApp>, String> {
+    list_running_apps().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_clips() -> Result<Vec<ClipRecord>, String> {
+    let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+    db.list_clips().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_clip_edits(clip_id: String, edits: ClipEdits) -> Result<(), String> {
+    let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+    db.save_clip_edits(&clip_id, &edits)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn rename_clip(clip_id: String, title: String) -> Result<(), String> {
+    let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+    db.update_clip_title(&clip_id, &title)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn toggle_favorite(clip_id: String, favorite: bool) -> Result<(), String> {
+    let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+    db.set_favorite(&clip_id, favorite)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_clip(clip_id: String) -> Result<bool, String> {
+    let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+    db.delete_clip(&clip_id, true).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn prepare_clip_filmstrip(clip_id: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+        let clip = db
+            .get_clip(&clip_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "clip not found".to_string())?;
+        let path = generate_filmstrip(&clip.id, &PathBuf::from(&clip.file_path), clip.duration_secs)
+            .map_err(|e| e.to_string())?;
+        Ok(path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn prepare_clip_audio_tracks(clip_id: String) -> Result<Vec<ExtractedTrackFile>, String> {
+    tokio::task::spawn_blocking(move || {
+        let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+        let clip = db
+            .get_clip(&clip_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "clip not found".to_string())?;
+        extract_isolated_audio_tracks(&clip).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn export_clip(
+    clip_id: String,
+    edits: ClipEdits,
+    options: ExportOptions,
+) -> Result<ExportResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+        let clip = db
+            .get_clip(&clip_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "clip not found".to_string())?;
+        let _ = db.save_clip_edits(&clip_id, &edits);
+        export_edited_clip(&clip, &edits, &options).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn copy_clip_to_clipboard(file_path: String) -> Result<(), String> {
+    copy_file_to_clipboard(&PathBuf::from(file_path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_daemon_status() -> DaemonStatus {
+    let url = format!("http://{DAEMON_IPC_ADDR}/status");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(600))
+        .build()
+        .ok();
+    if let Some(client) = client {
+        if let Ok(resp) = client.get(&url).send().await {
+            if let Ok(status) = resp.json::<DaemonStatus>().await {
+                return status;
+            }
+        }
+    }
+    DaemonStatus::default()
+}
+
+#[tauri::command]
+async fn send_daemon_command(command: DaemonCommand) -> Result<(), String> {
+    let url = format!("http://{DAEMON_IPC_ADDR}/command");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .post(&url)
+        .json(&command)
+        .send()
+        .await
+        .map_err(|e| format!("daemon not reachable: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("daemon returned HTTP {}", resp.status()));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn start_daemon() -> Result<bool, String> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("clippy-background.exe");
+            if candidate.exists() {
+                Command::new(candidate)
+                    .spawn()
+                    .map_err(|e| format!("failed spawning background recorder: {e}"))?;
+                return Ok(true);
+            }
+        }
+    }
+    for rel in [
+        r"..\..\..\target\release\clippy-background.exe",
+        r"..\..\..\target\debug\clippy-background.exe",
+    ] {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let p = dir.join(rel);
+                if p.exists() {
+                    Command::new(p)
+                        .spawn()
+                        .map_err(|e| format!("failed spawning background recorder: {e}"))?;
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+fn get_app_version() -> String {
+    CURRENT_VERSION.to_string()
+}
+
+#[tauri::command]
+fn get_update_state(updater: State<'_, Arc<UpdaterManager>>) -> UpdateState {
+    updater.current_state()
+}
+
+#[tauri::command]
+fn check_for_updates(app: AppHandle, updater: State<'_, Arc<UpdaterManager>>) {
+    updater.spawn_check(app, true);
+}
+
+#[tauri::command]
+async fn install_update(
+    app: AppHandle,
+    updater: State<'_, Arc<UpdaterManager>>,
+) -> Result<(), String> {
+    updater.install_and_restart(&app).await
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    use tauri::{LogicalSize, Manager};
+
+    let updater_mgr = Arc::new(UpdaterManager::default());
+    let updater_for_setup = updater_mgr.clone();
+
+    tauri::Builder::default()
+        .manage(updater_mgr)
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(move |app| {
+            // Scale initial window generously to the user's monitor (e.g. ~1680x1020 on 1440p)
+            if let Some(win) = app.get_webview_window("main") {
+                if let Ok(Some(mon)) = win.current_monitor() {
+                    let scale = mon.scale_factor();
+                    let mon_w = mon.size().width as f64 / scale;
+                    let mon_h = mon.size().height as f64 / scale;
+                    let target_w = (mon_w * 0.76).clamp(1240.0, 1840.0);
+                    let target_h = (mon_h * 0.80).clamp(780.0, 1120.0);
+                    let _ = win.set_size(LogicalSize::new(target_w, target_h));
+                    let _ = win.center();
+                }
+                let _ = win.show();
+            }
+
+            // Graceful startup update check + 15-minute background poll (matching GL-Cloth pattern)
+            let handle = app.handle().clone();
+            let poll_mgr = updater_for_setup.clone();
+            updater_for_setup.spawn_check(handle.clone(), true);
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(15 * 60));
+                interval.tick().await; // skip immediate tick
+                loop {
+                    interval.tick().await;
+                    poll_mgr.spawn_check(handle.clone(), true);
+                }
+            });
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_config,
+            save_config,
+            estimate_resources,
+            get_storage_overview,
+            get_audio_devices,
+            get_running_apps,
+            list_clips,
+            save_clip_edits,
+            rename_clip,
+            toggle_favorite,
+            delete_clip,
+            prepare_clip_filmstrip,
+            prepare_clip_audio_tracks,
+            export_clip,
+            copy_clip_to_clipboard,
+            get_daemon_status,
+            send_daemon_command,
+            start_daemon,
+            get_app_version,
+            get_update_state,
+            check_for_updates,
+            install_update,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Clippy UI");
+}
