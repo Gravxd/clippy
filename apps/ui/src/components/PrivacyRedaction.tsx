@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
-import { Plus, Shield, Trash2, X } from "lucide-react";
+import { EyeOff, Plus, Trash2, X } from "lucide-react";
 import type { PrivacyBox, PrivacyBoxStyle } from "../types";
 
 interface VideoRect {
@@ -229,7 +229,7 @@ export function PrivacyBoxOverlay({
                   });
                 }}
                 className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-surface-2 hover:bg-surface-3 text-zinc-200 transition-colors"
-                title="Switch between Irreversible Frosted Mosaic and Solid Blackout"
+                title="Switch between Frosted Blur and Solid Fill"
               >
                 {box.style === "frosted" ? "Frosted" : "Solid"}
               </button>
@@ -240,7 +240,7 @@ export function PrivacyBoxOverlay({
                   removeBox(box.id);
                 }}
                 className="p-0.5 rounded text-zinc-400 hover:text-rose-400 transition-colors"
-                title="Remove privacy box"
+                title="Remove blur box"
               >
                 <X className="w-3 h-3" />
               </button>
@@ -281,8 +281,8 @@ export function PrivacyPanel({
     <div className="space-y-3">
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <Shield className="w-4 h-4 text-accent" />
-          <h2 className="font-brand-black text-sm text-white">Privacy Redaction</h2>
+          <EyeOff className="w-4 h-4 text-accent" />
+          <h2 className="font-brand-black text-sm text-white">Blur Boxes</h2>
           {boxes.length > 0 && (
             <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-accent/15 text-accent tabular-nums">
               {boxes.length}
@@ -301,7 +301,7 @@ export function PrivacyPanel({
       </div>
 
       <p className="text-[11px] text-zinc-400 leading-relaxed">
-        Hide chat windows, usernames, IPs, or notifications before sharing. Drag boxes directly on the video preview and resize from the corner.
+        Cover chat windows, usernames, or notifications before sharing. Drag boxes directly on the video preview and resize from the corner.
       </p>
 
       <button
@@ -310,7 +310,7 @@ export function PrivacyPanel({
         className="w-full py-2.5 px-3 rounded-xl bg-accent/15 hover:bg-accent/25 border border-accent/40 text-xs font-semibold text-white flex items-center justify-center gap-2 transition-colors"
       >
         <Plus className="w-3.5 h-3.5 text-accent" />
-        Add Privacy Box
+        Add Blur Box
       </button>
 
       {boxes.length > 0 && (
@@ -322,7 +322,7 @@ export function PrivacyPanel({
             >
               <div className="min-w-0">
                 <div className="text-xs font-semibold text-zinc-100">
-                  Redaction #{idx + 1}
+                  Blur #{idx + 1}
                 </div>
                 <div className="text-[10px] text-zinc-500 tabular-nums">
                   {Math.round(box.w * 100)}% × {Math.round(box.h * 100)}% area
@@ -348,7 +348,7 @@ export function PrivacyPanel({
                 <button
                   type="button"
                   onClick={() => onRemoveBox(box.id)}
-                  title="Remove privacy box"
+                  title="Remove blur box"
                   className="p-1.5 rounded-lg bg-surface-0 hover:bg-rose-500/15 border border-zinc-800 hover:border-rose-500/40 text-zinc-400 hover:text-rose-400 transition-colors"
                 >
                   <Trash2 className="w-3 h-3" />
@@ -359,9 +359,8 @@ export function PrivacyPanel({
         </div>
       )}
 
-      <div className="rounded-xl px-3 py-2.5 bg-emerald-500/[0.06] border border-emerald-500/20 text-[11px] text-zinc-300 leading-relaxed">
-        <strong className="text-emerald-300 font-semibold">Irreversible on export:</strong>{" "}
-        Frosted mode destroys pixel detail before blurring and Solid mode replaces pixels completely, permanently burned into exported MP4 frames so it cannot be reversed or AI-deblurred.
+      <div className="rounded-xl px-3 py-2.5 bg-surface-0/70 border border-zinc-800/80 text-[11px] text-zinc-400 leading-relaxed">
+        Applied directly to exported MP4 video frames. Use <strong className="text-zinc-200 font-semibold">Solid</strong> for completely opaque coverage.
       </div>
     </div>
   );

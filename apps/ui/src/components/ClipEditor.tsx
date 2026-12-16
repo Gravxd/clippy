@@ -21,7 +21,6 @@ import {
   RotateCcw,
   Save,
   Scissors,
-  Shield,
   Sliders,
   Trash2,
   Undo2,
@@ -1334,8 +1333,8 @@ export function ClipEditor({
                         : "text-zinc-400 hover:text-zinc-200"
                     }`}
                   >
-                    <Shield className="w-3.5 h-3.5 text-accent" />
-                    Privacy
+                    <EyeOff className="w-3.5 h-3.5 text-accent" />
+                    Blur
                     {privacyBoxes.length > 0 && (
                       <span className="px-1.5 py-0.2 rounded-full bg-accent/25 text-[10px] font-bold text-white tabular-nums">
                         {privacyBoxes.length}
@@ -1407,8 +1406,8 @@ export function ClipEditor({
                         : "text-zinc-400 hover:text-zinc-200"
                     }`}
                   >
-                    <Shield className="w-3.5 h-3.5 text-accent" />
-                    Privacy
+                    <EyeOff className="w-3.5 h-3.5 text-accent" />
+                    Blur
                     {privacyBoxes.length > 0 && (
                       <span className="px-1 rounded-full bg-accent/30 text-[9px] font-bold text-white tabular-nums">
                         {privacyBoxes.length}

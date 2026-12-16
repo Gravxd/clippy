@@ -16,7 +16,7 @@ export const CHANGELOG: ReleaseNotes[] = [
   {
     version: "0.1.8",
     date: "Latest",
-    headline: "Discord Rich Presence, Full Session Recording, Privacy Redaction & Mouse Keybinds",
+    headline: "Discord Rich Presence, Full Session Recording, Blur Boxes & Mouse Keybinds",
     changes: [
       {
         kind: "added",
@@ -28,7 +28,7 @@ export const CHANGELOG: ReleaseNotes[] = [
       },
       {
         kind: "added",
-        text: "Irreversible Privacy Redaction boxes in the Clip Editor — drag & resize Frosted Mosaic or Solid Blackout boxes burned permanently into exported MP4 frames.",
+        text: "Draggable Blur boxes in the Clip Editor (Frosted blur or Solid fill) baked directly into exported MP4 clips.",
       },
       {
         kind: "added",
