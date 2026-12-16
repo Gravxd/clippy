@@ -10,7 +10,7 @@ $repoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $installDir = Join-Path $env:LOCALAPPDATA "Programs\Clippy"
 $releaseDir = Join-Path $repoRoot "target\release"
 $iconSrc = Join-Path $repoRoot "apps\ui\src-tauri\icons\icon.ico"
-$version = "0.1.3"
+$version = "0.1.4"
 
 if ($Rebuild) {
     $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
