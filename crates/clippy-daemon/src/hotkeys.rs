@@ -13,7 +13,7 @@ pub enum HotkeyAction {
     BookmarkMoment,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ParsedBinding {
     ctrl: bool,
     alt: bool,
@@ -160,13 +160,33 @@ pub fn spawn_hotkey_thread(
         }
 
         let mut bindings = Vec::new();
+        let mut push_unique = |b: ParsedBinding| {
+            let dup = bindings.iter().any(|existing: &ParsedBinding| {
+                existing.action == b.action
+                    && existing.vk == b.vk
+                    && existing.ctrl == b.ctrl
+                    && existing.alt == b.alt
+                    && existing.shift == b.shift
+                    && existing.win == b.win
+            });
+            if !dup {
+                bindings.push(b);
+            }
+        };
+
         if let Some(b) = parse_hotkey(
             &hotkeys.save_clip,
             HotkeyTriggerMode::Tap,
             HotkeyAction::SaveClip,
         ) {
             info!("listening for global keybind [save_clip] = {}", hotkeys.save_clip);
-            bindings.push(b);
+            push_unique(b);
+        }
+        for extra in &hotkeys.save_clip_extra {
+            if let Some(b) = parse_hotkey(extra, HotkeyTriggerMode::Tap, HotkeyAction::SaveClip) {
+                info!("listening for global keybind [save_clip_extra] = {}", extra);
+                push_unique(b);
+            }
         }
         if let Some(b) = parse_hotkey(
             &hotkeys.long_recording,
@@ -177,7 +197,7 @@ pub fn spawn_hotkey_thread(
                 "listening for global keybind [long_recording] = {} ({:?})",
                 hotkeys.long_recording, hotkeys.long_recording_mode
             );
-            bindings.push(b);
+            push_unique(b);
         }
         if let Some(b) = parse_hotkey(
             &hotkeys.take_screenshot,
@@ -188,7 +208,7 @@ pub fn spawn_hotkey_thread(
                 "listening for global keybind [take_screenshot] = {}",
                 hotkeys.take_screenshot
             );
-            bindings.push(b);
+            push_unique(b);
         }
         if let Some(b) = parse_hotkey(
             &hotkeys.bookmark_moment,
@@ -199,7 +219,7 @@ pub fn spawn_hotkey_thread(
                 "listening for global keybind [bookmark_moment] = {}",
                 hotkeys.bookmark_moment
             );
-            bindings.push(b);
+            push_unique(b);
         }
 
         let has_mouse_binding = bindings.iter().any(|b| matches!(b.vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06));

@@ -167,7 +167,7 @@ export function SubtitlePanel({
     const mic = tracks.find((t) => t.kind === "mic");
     return mic ? mic.stream_index : 0;
   });
-  const [modelTier, setModelTier] = useState<"base" | "small">("base");
+  const [modelTier, setModelTier] = useState<"base" | "small" | "turbo">("turbo");
   const [generating, setGenerating] = useState(false);
 
   useEffect(() => {
@@ -267,15 +267,20 @@ export function SubtitlePanel({
               onChange={setSelectedStream}
               options={trackOptions}
             />
-            <Select<"base" | "small">
+            <Select<"base" | "small" | "turbo">
               value={modelTier}
               onChange={setModelTier}
               options={[
                 { value: "base", label: "Fast (Base)", hint: "148 MB · ~2s" },
                 {
                   value: "small",
-                  label: "Accurate (Small)",
-                  hint: "465 MB · sharpest",
+                  label: "Balanced (Small)",
+                  hint: "465 MB · sharp",
+                },
+                {
+                  value: "turbo",
+                  label: "Turbo (Large-v3)",
+                  hint: "547 MB · best for accents & slang",
                 },
               ]}
             />

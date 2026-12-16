@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  Accessibility,
   ArrowDownCircle,
   Check,
+  Cog,
   FileText,
   FolderOpen,
   Gamepad2,
@@ -10,7 +10,10 @@ import {
   Headphones,
   Keyboard,
   Loader2,
+  Mic,
   Monitor,
+  Music,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -71,8 +74,8 @@ const SECTIONS: { id: SettingsSection; label: string; icon: typeof Video }[] = [
   { id: "hotkeys", label: "Keybinds", icon: Keyboard },
   { id: "storage", label: "Storage", icon: HardDrive },
   { id: "games", label: "Games", icon: Gamepad2 },
+  { id: "accessibility", label: "Accessibility", icon: Cog },
   { id: "system", label: "System", icon: Monitor },
-  { id: "accessibility", label: "Accessibility", icon: Accessibility },
 ];
 
 interface SettingSearchItem {
@@ -90,9 +93,10 @@ const SETTINGS_INDEX: SettingSearchItem[] = [
   { id: "capture-bitrate", section: "capture", title: "Video Quality (Bitrate)", description: "Adjust sharpness vs file size in Mbps", keywords: "bitrate mbps sharpness compression quality" },
   { id: "capture-game-only", section: "capture", title: "Only Capture While a Game Is Running", description: "Use 0% GPU on Desktop and start automatically when a game launches", keywords: "game only idle gpu desktop zero usage battery power" },
   { id: "capture-full-session", section: "capture", title: "Full Session Recording", description: "Auto-record entire game sessions in split intervals from launch to close", keywords: "full session auto record parts interval split medal long recording" },
+  { id: "capture-voice-clip", section: "capture", title: "Voice Command (\"Clippy, clip that\")", description: "Hands-free offline voice trigger to save clips (off by default)", keywords: "voice command speech say clippy clip that hands free auto microphone" },
   { id: "capture-notifications", section: "capture", title: "In-Game Clip Notification", description: "Subtle popup over your game when a clip saves", keywords: "toast alert popup notification overlay banner" },
   { id: "capture-rec-pill", section: "capture", title: "Long Recording Corner Indicator", description: "Tiny pulsing REC timer pill while Long Recording is active", keywords: "rec indicator pill overlay long recording" },
-  { id: "capture-sound", section: "capture", title: "Clip Saved Sound & Volume", description: "Confirmation chime and volume slider", keywords: "chime audio sound volume ding" },
+  { id: "capture-sound", section: "capture", title: "Clip Saved Sound, Custom Audio & Volume", description: "Default chime or custom .wav/.mp3 sound and volume slider", keywords: "chime audio sound volume ding custom wav mp3 ogg" },
   { id: "capture-cursor", section: "capture", title: "Show Mouse Cursor", description: "Include your mouse pointer inside saved clips", keywords: "mouse pointer cursor" },
   { id: "capture-overlay-pos", section: "capture", title: "Overlay Corner Position", description: "Choose which screen corner popups and REC appear in", keywords: "toast corner position top bottom left right" },
   // Audio
@@ -103,7 +107,7 @@ const SETTINGS_INDEX: SettingSearchItem[] = [
   { id: "audio-isolate-discord", section: "audio", title: "Isolate Discord on Separate Track", description: "Record Discord voice chat on its own track for the mixer", keywords: "discord voice chat comms separate track isolate" },
   { id: "audio-mute-apps", section: "audio", title: "Mute Specific Apps in Clips", description: "Exclude Spotify, Chrome, Edge, Firefox, or Brave audio", keywords: "mute exclude apps spotify chrome youtube music firefox brave" },
   // Keybinds
-  { id: "hotkey-save", section: "hotkeys", title: "Save Clip Keybind", description: "Global shortcut to save your instant replay clip", keywords: "hotkey shortcut keybind f12 win save clip" },
+  { id: "hotkey-save", section: "hotkeys", title: "Save Clip Keybinds", description: "Primary & secondary shortcuts (keyboard or mouse) to save a clip", keywords: "hotkey shortcut keybind f12 win mouse4 mouse5 secondary multiple extra save clip" },
   { id: "hotkey-long-rec", section: "hotkeys", title: "Start / Stop Long Recording", description: "Tap or Hold shortcut for full-session recordings", keywords: "long recording full session hold tap hotkey keybind" },
   { id: "hotkey-screenshot", section: "hotkeys", title: "Take Screenshot Keybind", description: "Global shortcut for full-resolution PNG screenshots", keywords: "screenshot png photo win alt s keybind" },
   { id: "hotkey-bookmark", section: "hotkeys", title: "Bookmark Moment Keybind", description: "Drop a timeline highlight marker while playing", keywords: "bookmark marker timeline keybind" },
@@ -176,6 +180,24 @@ function overrideBitrateKbps(
   return Math.max(4_000, Math.min(80_000, Math.round((base * mult) / 2_000) * 2_000));
 }
 
+function bitratePresetOptions(
+  resolution: AppConfig["capture"]["resolution"],
+  fps: number
+): { id: string; label: string; kbps: number }[] {
+  const rec = recommendedBitrateKbps(resolution, fps);
+  const snap = (mult: number) =>
+    Math.max(4_000, Math.min(80_000, Math.round((rec * mult) / 2_000) * 2_000));
+  const compact = Math.min(snap(0.65), Math.max(4_000, rec - 2_000));
+  const high = Math.max(snap(1.4), Math.min(80_000, rec + 4_000));
+  const ultra = Math.max(snap(1.85), Math.min(80_000, high + 6_000));
+  return [
+    { id: "compact", label: "Compact", kbps: compact },
+    { id: "recommended", label: "Recommended", kbps: rec },
+    { id: "high", label: "High", kbps: high },
+    { id: "ultra", label: "Ultra", kbps: ultra },
+  ];
+}
+
 function describeBitrate(
   kbps: number,
   resolution: AppConfig["capture"]["resolution"],
@@ -245,6 +267,7 @@ export function SettingsView({
   const [cleaningUp, setCleaningUp] = useState<boolean>(false);
   const [savedVisible, setSavedVisible] = useState(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saveSeqRef = useRef(0);
 
   useEffect(() => {
     setDraft(initial);
@@ -323,8 +346,10 @@ export function SettingsView({
   };
 
   const persist = async (next: AppConfig) => {
+    const seq = ++saveSeqRef.current;
     setDraft(next);
     const saved = await api.saveConfig(next);
+    if (seq !== saveSeqRef.current) return;
     onConfigSaved(saved);
     setSavedVisible(true);
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
@@ -847,7 +872,7 @@ export function SettingsView({
 
                   <div
                     data-setting-id="capture-bitrate"
-                    className={`space-y-2 rounded-xl p-1 -m-1 ${highlightRing("capture-bitrate")}`}
+                    className={`space-y-2.5 rounded-xl p-1 -m-1 ${highlightRing("capture-bitrate")}`}
                   >
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-semibold text-zinc-200">
@@ -871,29 +896,92 @@ export function SettingsView({
                         </span>
                       </div>
                     </div>
+
+                    {/* Resolution-aware preset buttons (1 click for Compact / Recommended / High / Ultra) */}
+                    <div className="grid grid-cols-4 gap-2">
+                      {bitratePresetOptions(
+                        draft.capture.resolution,
+                        draft.capture.fps
+                      ).map((tier) => {
+                        const active = draft.capture.bitrate_kbps === tier.kbps;
+                        return (
+                          <button
+                            key={tier.id}
+                            type="button"
+                            onClick={() =>
+                              persist({
+                                ...draft,
+                                capture: {
+                                  ...draft.capture,
+                                  preset: "custom",
+                                  bitrate_kbps: tier.kbps,
+                                },
+                              })
+                            }
+                            className={`px-2 py-2 rounded-xl border text-center transition-all ${
+                              active
+                                ? "bg-accent/20 border-accent text-white shadow-sm"
+                                : "bg-surface-2 border-zinc-800 text-zinc-300 hover:border-zinc-700"
+                            }`}
+                          >
+                            <div className="text-[11px] font-semibold leading-tight">
+                              {tier.label}
+                            </div>
+                            <div
+                              className={`text-[10px] tabular-nums mt-0.5 ${
+                                active ? "text-accent" : "text-zinc-500"
+                              }`}
+                            >
+                              {(tier.kbps / 1000).toFixed(0)} Mbps
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+
                     <input
                       type="range"
                       min={4000}
                       max={80000}
                       step={2000}
                       value={draft.capture.bitrate_kbps}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        setDraft((prev) => ({
+                          ...prev,
+                          capture: {
+                            ...prev.capture,
+                            preset: "custom",
+                            bitrate_kbps: val,
+                          },
+                        }));
+                      }}
+                      onPointerUp={(e) => {
+                        const val = Number(e.currentTarget.value);
                         persist({
                           ...draft,
                           capture: {
                             ...draft.capture,
                             preset: "custom",
-                            bitrate_kbps: Number(e.target.value),
+                            bitrate_kbps: val,
                           },
-                        })
-                      }
+                        });
+                      }}
+                      onKeyUp={(e) => {
+                        const val = Number(e.currentTarget.value);
+                        persist({
+                          ...draft,
+                          capture: {
+                            ...draft.capture,
+                            preset: "custom",
+                            bitrate_kbps: val,
+                          },
+                        });
+                      }}
                       className="w-full clippy-slider"
                     />
                     <p className="text-[11px] text-zinc-500 leading-relaxed">
-                      Controls how much detail is kept each second. Raising
-                      bitrate makes fast gameplay look sharper and less blocky,
-                      but increases clip file size. Auto-adjusts when you change
-                      resolution or framerate.
+                      Presets scale automatically with your resolution and framerate — pick a tier above or fine-tune with the slider.
                     </p>
                   </div>
 
@@ -1146,36 +1234,222 @@ export function SettingsView({
                   )}
 
                   {draft.capture.save_sound && (
-                    <div className="px-4 py-3.5 space-y-2">
-                      <div className="flex items-center justify-between text-xs">
-                        <div>
-                          <div className="font-semibold text-zinc-100">
-                            Save Sound Volume
+                    <div className="px-4 py-3.5 space-y-3">
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between text-xs">
+                          <div>
+                            <div className="font-semibold text-zinc-100">
+                              Save Sound Volume
+                            </div>
+                            <div className="text-zinc-400 mt-0.5">
+                              Adjust how loud the clip-saved sound plays
+                            </div>
                           </div>
-                          <div className="text-zinc-400 mt-0.5">
-                            Adjust how loud the clip-saved chime plays
+                          <span className="font-semibold text-accent tabular-nums">
+                            {Math.round((draft.capture.save_sound_volume ?? 0.8) * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.1}
+                          max={1}
+                          step={0.05}
+                          value={draft.capture.save_sound_volume ?? 0.8}
+                          onChange={(e) => {
+                            const val = parseFloat(e.target.value);
+                            setDraft((prev) => ({
+                              ...prev,
+                              capture: {
+                                ...prev.capture,
+                                save_sound_volume: val,
+                              },
+                            }));
+                          }}
+                          onPointerUp={(e) => {
+                            const val = parseFloat(e.currentTarget.value);
+                            persist({
+                              ...draft,
+                              capture: {
+                                ...draft.capture,
+                                save_sound_volume: val,
+                              },
+                            });
+                          }}
+                          onKeyUp={(e) => {
+                            const val = parseFloat(e.currentTarget.value);
+                            persist({
+                              ...draft,
+                              capture: {
+                                ...draft.capture,
+                                save_sound_volume: val,
+                              },
+                            });
+                          }}
+                          className="w-full clippy-slider"
+                        />
+                      </div>
+
+                      <div className="pt-2.5 border-t border-zinc-800/70 flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="w-7 h-7 rounded-lg bg-accent/15 text-accent flex items-center justify-center shrink-0">
+                            <Music className="w-3.5 h-3.5" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-zinc-100 truncate">
+                              {draft.capture.save_sound_custom_name || "Default Clippy Chime"}
+                            </div>
+                            <div className="text-[11px] text-zinc-500">
+                              Custom audio file (.wav, .mp3, .ogg — up to 5s)
+                            </div>
                           </div>
                         </div>
-                        <span className="font-semibold text-accent tabular-nums">
-                          {Math.round((draft.capture.save_sound_volume ?? 0.8) * 100)}%
-                        </span>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              api
+                                .previewSaveSound(
+                                  draft.capture.save_sound_volume ?? 0.8,
+                                  draft.capture.save_sound_custom_path ?? null
+                                )
+                                .catch(() => {})
+                            }
+                            className="px-2.5 py-1.5 rounded-lg bg-surface-2 hover:bg-surface-3 border border-zinc-800 text-[11px] font-semibold text-zinc-200 flex items-center gap-1 transition-colors"
+                          >
+                            <Play className="w-3 h-3 text-emerald-400 fill-emerald-400" />
+                            Test
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const picked = await api.pickCustomSound();
+                              if (!picked) return;
+                              try {
+                                const cachedPath =
+                                  await api.prepareCustomSaveSound(picked);
+                                const fileName =
+                                  picked.split(/[\\/]/).pop() || "Custom Sound";
+                                await persist({
+                                  ...draft,
+                                  capture: {
+                                    ...draft.capture,
+                                    save_sound_custom_path: cachedPath,
+                                    save_sound_custom_name: fileName,
+                                  },
+                                });
+                                api
+                                  .previewSaveSound(
+                                    draft.capture.save_sound_volume ?? 0.8,
+                                    cachedPath
+                                  )
+                                  .catch(() => {});
+                                onNotify(`Custom clip sound set to ${fileName}`);
+                              } catch (err) {
+                                onNotify(`Could not load sound: ${String(err)}`);
+                              }
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-accent/15 hover:bg-accent/25 border border-accent/35 text-[11px] font-semibold text-white transition-colors"
+                          >
+                            Choose File
+                          </button>
+                          {draft.capture.save_sound_custom_path && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                persist({
+                                  ...draft,
+                                  capture: {
+                                    ...draft.capture,
+                                    save_sound_custom_path: null,
+                                    save_sound_custom_name: null,
+                                  },
+                                })
+                              }
+                              title="Reset to default Clippy chime"
+                              className="p-1.5 rounded-lg bg-surface-2 hover:bg-surface-3 border border-zinc-800 text-zinc-400 hover:text-white transition-colors"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Offline Voice Command ("Clippy, clip that") — Off by default */}
+                <div
+                  data-setting-id="capture-voice-clip"
+                  className={`rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-3 ${highlightRing("capture-voice-clip")}`}
+                >
+                  <div className="flex items-center justify-between gap-4">
+                    <div className="flex items-start gap-2.5">
+                      <div className="w-8 h-8 rounded-xl bg-accent/15 text-accent flex items-center justify-center shrink-0 mt-0.5">
+                        <Mic className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-semibold text-zinc-100">
+                            Voice Clip Command
+                          </span>
+                          <span className="px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-500/35 text-[9px] font-bold uppercase tracking-wide text-amber-300">
+                            Beta
+                          </span>
+                        </div>
+                        <div className="text-xs text-zinc-400 mt-0.5">
+                          Say your wake phrase hands-free to save a clip. Uses Windows built-in offline speech recognition (off by default, nothing leaves your PC).
+                        </div>
+                      </div>
+                    </div>
+                    <ToggleSwitch
+                      checked={draft.capture.voice_clip_enabled ?? false}
+                      onChange={(v) =>
+                        persist({
+                          ...draft,
+                          capture: { ...draft.capture, voice_clip_enabled: v },
+                        })
+                      }
+                      ariaLabel="Voice Clip Command"
+                    />
+                  </div>
+
+                  {(draft.capture.voice_clip_enabled ?? false) && (
+                    <div className="pt-3 border-t border-zinc-800/80 flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="text-[11px] font-semibold text-zinc-200">
+                          Wake Phrase
+                        </div>
+                        <div className="text-[11px] text-zinc-500">
+                          Short, distinct 2–4 word phrases work best (8s cooldown between saves).
+                        </div>
                       </div>
                       <input
-                        type="range"
-                        min={0.1}
-                        max={1}
-                        step={0.05}
-                        value={draft.capture.save_sound_volume ?? 0.8}
+                        type="text"
+                        value={draft.capture.voice_clip_phrase ?? "clippy clip that"}
+                        maxLength={48}
                         onChange={(e) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            capture: {
+                              ...prev.capture,
+                              voice_clip_phrase: e.target.value,
+                            },
+                          }))
+                        }
+                        onBlur={() =>
                           persist({
                             ...draft,
                             capture: {
                               ...draft.capture,
-                              save_sound_volume: parseFloat(e.target.value),
+                              voice_clip_phrase:
+                                draft.capture.voice_clip_phrase?.trim() ||
+                                "clippy clip that",
                             },
                           })
                         }
-                        className="w-full clippy-slider"
+                        placeholder="clippy clip that"
+                        className="w-56 px-3 py-1.5 rounded-xl bg-surface-0 border border-zinc-800 focus:border-accent focus:outline-none text-xs font-medium text-zinc-100"
                       />
                     </div>
                   )}
@@ -1583,7 +1857,7 @@ export function SettingsView({
 
                 <div
                   data-setting-id="hotkey-save"
-                  className={`rounded-2xl ${highlightRing("hotkey-save")}`}
+                  className={`rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-3 ${highlightRing("hotkey-save")}`}
                 >
                   <KeybindRecorder
                     label="Save Clip"
@@ -1596,6 +1870,72 @@ export function SettingsView({
                       })
                     }
                   />
+
+                  {(draft.hotkeys.save_clip_extra ?? []).map((extraKey, idx) => (
+                    <div key={idx} className="flex items-center gap-2">
+                      <div className="flex-1 min-w-0">
+                        <KeybindRecorder
+                          label={
+                            idx === 0
+                              ? "Secondary Save Clip Keybind"
+                              : `Save Clip Keybind #${idx + 2}`
+                          }
+                          description="Alternative keyboard or mouse shortcut for saving a clip"
+                          value={extraKey}
+                          onChange={(nextVal) => {
+                            const list = [...(draft.hotkeys.save_clip_extra ?? [])];
+                            if (!nextVal) {
+                              list.splice(idx, 1);
+                            } else {
+                              list[idx] = nextVal;
+                            }
+                            persist({
+                              ...draft,
+                              hotkeys: { ...draft.hotkeys, save_clip_extra: list },
+                            });
+                          }}
+                        />
+                      </div>
+                      {!extraKey && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const list = [...(draft.hotkeys.save_clip_extra ?? [])];
+                            list.splice(idx, 1);
+                            persist({
+                              ...draft,
+                              hotkeys: { ...draft.hotkeys, save_clip_extra: list },
+                            });
+                          }}
+                          title="Remove extra keybind slot"
+                          className="p-2.5 rounded-xl bg-surface-2 hover:bg-rose-500/15 border border-zinc-800 hover:border-rose-500/40 text-zinc-400 hover:text-rose-400 transition-colors shrink-0"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+
+                  {(draft.hotkeys.save_clip_extra?.length ?? 0) < 4 && (
+                    <div className="pt-0.5 px-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const list = [...(draft.hotkeys.save_clip_extra ?? []), ""];
+                          persist({
+                            ...draft,
+                            hotkeys: { ...draft.hotkeys, save_clip_extra: list },
+                          });
+                        }}
+                        className="inline-flex items-center gap-1.5 text-xs font-semibold text-accent hover:text-accent-hover transition-colors"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        {(draft.hotkeys.save_clip_extra?.length ?? 0) === 0
+                          ? "Add secondary keybind"
+                          : "Add another keybind"}
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 {/* Long Recording row with Tap / Hold trigger mode */}
@@ -2668,7 +3008,7 @@ export function SettingsView({
               <section className="space-y-5">
                 <div className="text-center pb-2">
                   <div className="w-11 h-11 rounded-2xl bg-accent-soft border border-accent/25 text-accent flex items-center justify-center mx-auto mb-3">
-                    <Accessibility className="w-5 h-5" />
+                    <Cog className="w-5 h-5" />
                   </div>
                   <h2 className="font-brand-black text-2xl text-white">
                     Accessibility

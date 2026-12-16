@@ -11,6 +11,8 @@ pub const WHISPER_MODEL_BASE_URL: &str =
     "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin";
 pub const WHISPER_MODEL_SMALL_URL: &str =
     "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin";
+pub const WHISPER_MODEL_TURBO_URL: &str =
+    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubtitleWord {
@@ -80,7 +82,9 @@ pub fn find_whisper_cli() -> Option<PathBuf> {
 }
 
 pub fn whisper_model_path(model_tier: &str) -> PathBuf {
-    let filename = if model_tier.eq_ignore_ascii_case("small") {
+    let filename = if model_tier.eq_ignore_ascii_case("turbo") {
+        "ggml-large-v3-turbo-q5_0.bin"
+    } else if model_tier.eq_ignore_ascii_case("small") {
         "ggml-small.en.bin"
     } else {
         "ggml-base.en.bin"
@@ -90,7 +94,9 @@ pub fn whisper_model_path(model_tier: &str) -> PathBuf {
 
 pub fn get_whisper_status() -> WhisperStatus {
     let binary_ready = find_whisper_cli().is_some();
-    let model_ready = whisper_model_path("base").exists() || whisper_model_path("small").exists();
+    let model_ready = whisper_model_path("base").exists()
+        || whisper_model_path("small").exists()
+        || whisper_model_path("turbo").exists();
     WhisperStatus {
         installed: binary_ready && model_ready,
         binary_ready,
@@ -127,7 +133,9 @@ pub fn ensure_whisper_installed(model_tier: &str) -> Result<(PathBuf, PathBuf)> 
     }
 
     let model = whisper_model_path(model_tier);
-    let model_url = if model_tier.eq_ignore_ascii_case("small") {
+    let model_url = if model_tier.eq_ignore_ascii_case("turbo") {
+        WHISPER_MODEL_TURBO_URL
+    } else if model_tier.eq_ignore_ascii_case("small") {
         WHISPER_MODEL_SMALL_URL
     } else {
         WHISPER_MODEL_BASE_URL
@@ -230,7 +238,8 @@ pub fn transcribe_clip_subtitles(
     let out_prefix = tmp_dir.join(format!("track_{audio_stream_index}_out"));
     let json_path = tmp_dir.join(format!("track_{audio_stream_index}_out.json"));
 
-    // Extract 16 kHz mono WAV with voice-band filter so rumble/chimes don't confuse Whisper
+    // Extract 16 kHz mono WAV with voice-band filter + dynamic loudness leveling so
+    // quiet or fast callouts come through clearly without distortion.
     let ffmpeg = find_ffmpeg();
     let wav_out = new_hidden_cmd(&ffmpeg)
         .args([
@@ -240,7 +249,7 @@ pub fn transcribe_clip_subtitles(
             "-map",
             &format!("0:a:{audio_stream_index}"),
             "-af",
-            "highpass=f=85,lowpass=f=8000",
+            "highpass=f=85,lowpass=f=8000,dynaudnorm=f=150:g=15",
             "-ar",
             "16000",
             "-ac",
@@ -263,9 +272,9 @@ pub fn transcribe_clip_subtitles(
         .unwrap_or(4)
         .to_string();
 
+    // `-l en -bs 5`: lock English + 5-beam decoding for noticeably better accent & slang accuracy
     // `-ml 1 -sow -oj`: clean word-level JSON offsets
     // `-sns -nth 0.70`: suppress non-speech SFX/music hallucinations
-    // `--prompt`: casual gaming speech vocabulary so short callouts like "Yo" stay accurate
     let w_out = new_hidden_cmd(&cli)
         .current_dir(cli.parent().unwrap_or_else(|| Path::new(".")))
         .args([
@@ -273,8 +282,12 @@ pub fn transcribe_clip_subtitles(
             &model.to_string_lossy(),
             "-f",
             &wav_path.to_string_lossy(),
+            "-l",
+            "en",
             "-t",
             &threads,
+            "-bs",
+            "5",
             "-ml",
             "1",
             "-sow",
@@ -282,7 +295,7 @@ pub fn transcribe_clip_subtitles(
             "-nth",
             "0.70",
             "--prompt",
-            "Yo, bro, let's go, nice shot, what a save, clip that, gg.",
+            "Yo, mate, bruv, bro, innit, let's go, no way, nice shot, what a save, cracked, clutched, whiffed, clip that, gg.",
             "-oj",
             "-of",
             &out_prefix.to_string_lossy(),

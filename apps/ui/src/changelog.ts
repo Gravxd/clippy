@@ -14,8 +14,47 @@ export interface ReleaseNotes {
 
 export const CHANGELOG: ReleaseNotes[] = [
   {
-    version: "0.1.8",
+    version: "0.1.9",
     date: "Latest",
+    headline: "GIF Maker, Grab Frame, Voice Command, Custom Save Sound & Whisper Turbo",
+    changes: [
+      {
+        kind: "added",
+        text: "GIF Maker in the Clip Editor — turn any 3s–10s clip moment into a crisp looping GIF with optional Top/Bottom caption text and one-click Copy GIF for Discord.",
+      },
+      {
+        kind: "added",
+        text: "Grab Frame button in the Clip Editor to export the current frame (including blur boxes, subtitles, or caption text) as a PNG straight into Screenshots and your clipboard.",
+      },
+      {
+        kind: "added",
+        text: "Multiple / secondary Save Clip keybinds so you can clip with both keyboard and mouse shortcuts.",
+      },
+      {
+        kind: "added",
+        text: "Custom Clip-Saved Sound picker in Settings → Capture (supports .wav, .mp3, .ogg, .m4a, .flac with a Test preview button).",
+      },
+      {
+        kind: "added",
+        text: "Offline Voice Clip Command (Beta, off by default) — say \"Clippy clip that\" hands-free to save a clip using Windows' built-in offline speech engine.",
+      },
+      {
+        kind: "improved",
+        text: "Upgraded Auto Subtitles with Whisper Large-v3-Turbo (547 MB on-demand), 5-beam decoding, and dynamic speech leveling for much better accent and slang accuracy.",
+      },
+      {
+        kind: "fixed",
+        text: "Fixed the Video Quality bitrate slider jumping while dragging and added one-click Compact / Recommended / High / Ultra bitrate presets tailored to each resolution and framerate.",
+      },
+      {
+        kind: "improved",
+        text: "Updated the Accessibility icon in Settings and moved System to the bottom of the Settings sidebar.",
+      },
+    ],
+  },
+  {
+    version: "0.1.8",
+    date: "Previous",
     headline: "Discord Rich Presence, Full Session Recording, Blur Boxes & Mouse Keybinds",
     changes: [
       {

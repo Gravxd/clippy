@@ -75,6 +75,10 @@ pub struct CaptureSettings {
     pub save_sound: bool,
     #[serde(default = "default_sound_volume")]
     pub save_sound_volume: f32,
+    #[serde(default)]
+    pub save_sound_custom_path: Option<String>,
+    #[serde(default)]
+    pub save_sound_custom_name: Option<String>,
     #[serde(default = "default_true")]
     pub show_clip_notification: bool,
     #[serde(default)]
@@ -91,6 +95,10 @@ pub struct CaptureSettings {
     pub full_session_recording: bool,
     #[serde(default = "default_full_session_split_mins")]
     pub full_session_split_mins: u32,
+    #[serde(default)]
+    pub voice_clip_enabled: bool,
+    #[serde(default = "default_voice_clip_phrase")]
+    pub voice_clip_phrase: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -124,6 +132,10 @@ fn default_full_session_split_mins() -> u32 {
     15
 }
 
+fn default_voice_clip_phrase() -> String {
+    "clippy clip that".to_string()
+}
+
 impl Default for CaptureSettings {
     fn default() -> Self {
         Self {
@@ -138,6 +150,8 @@ impl Default for CaptureSettings {
             capture_mode: CaptureMode::ActiveGame,
             save_sound: true,
             save_sound_volume: 0.8,
+            save_sound_custom_path: None,
+            save_sound_custom_name: None,
             show_clip_notification: true,
             toast_position: ToastPosition::TopRight,
             show_recording_indicator: false,
@@ -146,6 +160,8 @@ impl Default for CaptureSettings {
             only_capture_games: false,
             full_session_recording: false,
             full_session_split_mins: 15,
+            voice_clip_enabled: false,
+            voice_clip_phrase: default_voice_clip_phrase(),
         }
     }
 }
@@ -221,6 +237,8 @@ impl Default for HotkeyTriggerMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HotkeySettings {
     pub save_clip: String,
+    #[serde(default)]
+    pub save_clip_extra: Vec<String>,
     pub toggle_mic_mute: String,
     pub bookmark_moment: String,
     #[serde(default)]
@@ -237,6 +255,7 @@ impl Default for HotkeySettings {
     fn default() -> Self {
         Self {
             save_clip: "F8".to_string(),
+            save_clip_extra: Vec::new(),
             toggle_mic_mute: String::new(),
             bookmark_moment: String::new(),
             long_recording: String::new(),

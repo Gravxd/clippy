@@ -2,11 +2,13 @@ import { useEffect, useRef, useState, type MutableRefObject } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
+  Camera,
   Captions,
   Copy,
   Download,
   Eye,
   EyeOff,
+  Film,
   Gamepad2,
   Headphones,
   LayoutList,
@@ -53,6 +55,7 @@ import {
   SubtitlePanel,
 } from "./SubtitlePanel";
 import { PrivacyBoxOverlay, PrivacyPanel } from "./PrivacyRedaction";
+import { GifMakerModal } from "./GifMakerModal";
 
 interface ClipEditorProps {
   clip: ClipRecord;
@@ -247,6 +250,8 @@ export function ClipEditor({
   const [exportingMode, setExportingMode] = useState<"export" | "copy" | null>(
     null
   );
+  const [gifModalOpen, setGifModalOpen] = useState(false);
+  const [grabbingFrame, setGrabbingFrame] = useState(false);
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
 
   useEffect(() => {
@@ -848,6 +853,29 @@ export function ClipEditor({
       onNotify(`Export failed: ${String(e)}`);
     } finally {
       setExportingMode(null);
+    }
+  };
+
+  const handleGrabFrame = async () => {
+    setGrabbingFrame(true);
+    try {
+      await api.grabClipFrame(clip.id, edits, {
+        timestamp_secs: currentTime,
+        aspect_ratio: aspectRatio,
+        subtitles:
+          subtitleWords.length > 0 && subtitleStyle.enabled
+            ? { words: subtitleWords, style: subtitleStyle }
+            : null,
+        top_text: "",
+        bottom_text: "",
+        copy_to_clipboard: true,
+      });
+      onUpdated();
+      onNotify("Saved frame PNG to Screenshots & copied to clipboard");
+    } catch (e) {
+      onNotify(`Grab frame failed: ${String(e)}`);
+    } finally {
+      setGrabbingFrame(false);
     }
   };
 
@@ -1764,6 +1792,37 @@ export function ClipEditor({
                   Copy File
                 </button>
               </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={exportingMode !== null}
+                  onClick={() => {
+                    if (playing) togglePlay();
+                    setGifModalOpen(true);
+                  }}
+                  title="Create a short looping GIF (with optional text captions)"
+                  className="py-2 rounded-xl bg-surface-0/80 hover:bg-surface-3 border border-zinc-800 text-[11px] font-semibold text-zinc-200 flex items-center justify-center gap-1.5 disabled:opacity-50 transition-colors"
+                >
+                  <Film className="w-3.5 h-3.5 text-accent" />
+                  Make GIF
+                </button>
+
+                <button
+                  type="button"
+                  disabled={grabbingFrame || exportingMode !== null}
+                  onClick={handleGrabFrame}
+                  title="Export the current frame as a PNG into Screenshots (includes blur & subtitles)"
+                  className="py-2 rounded-xl bg-surface-0/80 hover:bg-surface-3 border border-zinc-800 text-[11px] font-semibold text-zinc-200 flex items-center justify-center gap-1.5 disabled:opacity-50 transition-colors"
+                >
+                  {grabbingFrame ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Camera className="w-3.5 h-3.5 text-emerald-400" />
+                  )}
+                  Grab Frame
+                </button>
+              </div>
             </div>
           </aside>
         </div>
@@ -1885,6 +1944,19 @@ export function ClipEditor({
           </div>
         </div>
       )}
+
+      <GifMakerModal
+        open={gifModalOpen}
+        clip={clip}
+        edits={edits}
+        aspectRatio={aspectRatio}
+        initialStartSecs={currentTime}
+        durationSecs={duration}
+        defaultExportDir={defaultExportDir}
+        onClose={() => setGifModalOpen(false)}
+        onNotify={onNotify}
+        onScreenshotSaved={onUpdated}
+      />
 
       <ConfirmModal
         open={confirmResetOpen}

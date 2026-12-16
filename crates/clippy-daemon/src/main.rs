@@ -11,6 +11,7 @@ mod hdr;
 mod hotkeys;
 mod notify;
 mod tray;
+mod voice_trigger;
 
 use anyhow::Result;
 use audio::{start_multi_track_audio, MultiTrackAudioHandle};
@@ -38,6 +39,7 @@ use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Response, Server};
 use tracing::{error, info, warn};
 use tray::{create_tray, launch_ui_executable, TrayAction};
+use voice_trigger::{sanitize_voice_phrase, start_voice_trigger, VoiceTriggerHandle};
 
 struct SharedState {
     config: AppConfig,
@@ -84,7 +86,10 @@ fn spawn_session_part_save(
 
     if is_final {
         if cfg.capture.save_sound {
-            play_clip_saved_chime(cfg.capture.save_sound_volume);
+            play_clip_saved_chime(
+                cfg.capture.save_sound_volume,
+                cfg.capture.save_sound_custom_path.as_deref(),
+            );
         }
         if cfg.capture.show_clip_notification {
             let dur_label = if dur >= 60 {
@@ -277,6 +282,18 @@ fn main() -> Result<()> {
     );
     let _tray = create_tray(tray_tx);
     let discord_rpc = DiscordRpcHandle::spawn();
+    let mut voice_trigger: Option<VoiceTriggerHandle> = if config.capture.voice_clip_enabled {
+        let tx_v = cmd_tx.clone();
+        Some(start_voice_trigger(
+            &config.capture.voice_clip_phrase,
+            mic_muted.clone(),
+            move || {
+                let _ = tx_v.send(DaemonCommand::SaveClip);
+            },
+        ))
+    } else {
+        None
+    };
 
     let mut active_capture: Option<CaptureSessionHandle> = None;
     let mut active_audio: Option<MultiTrackAudioHandle> = None;
@@ -354,7 +371,10 @@ fn main() -> Result<()> {
                     let eff_cap = cfg.effective_capture_for_process(&proc_name);
                     if let Some(snapshot) = buffer.snapshot(eff_cap.replay_duration_secs) {
                         if cfg.capture.save_sound {
-                            play_clip_saved_chime(cfg.capture.save_sound_volume);
+                            play_clip_saved_chime(
+                cfg.capture.save_sound_volume,
+                cfg.capture.save_sound_custom_path.as_deref(),
+            );
                         }
                         if cfg.capture.show_clip_notification {
                             show_clip_saved_toast(
@@ -412,7 +432,10 @@ fn main() -> Result<()> {
                         match cap.grab_screenshot() {
                             Ok(frame) => {
                                 if cfg.capture.save_sound {
-                                    play_clip_saved_chime(cfg.capture.save_sound_volume);
+                                    play_clip_saved_chime(
+                cfg.capture.save_sound_volume,
+                cfg.capture.save_sound_custom_path.as_deref(),
+            );
                                 }
                                 if cfg.capture.show_clip_notification {
                                     show_overlay_toast(
@@ -489,7 +512,10 @@ fn main() -> Result<()> {
                         }
                         let dur = snapshot.duration_secs.round() as u32;
                         if cfg.capture.save_sound {
-                            play_clip_saved_chime(cfg.capture.save_sound_volume);
+                            play_clip_saved_chime(
+                cfg.capture.save_sound_volume,
+                cfg.capture.save_sound_custom_path.as_deref(),
+            );
                         }
                         if cfg.capture.show_clip_notification {
                             let dur_label = if dur >= 60 {
@@ -539,7 +565,10 @@ fn main() -> Result<()> {
                                 Some(spawn_recording_indicator(cfg.capture.toast_position));
                         }
                         if cfg.capture.save_sound {
-                            play_clip_saved_chime(cfg.capture.save_sound_volume);
+                            play_clip_saved_chime(
+                cfg.capture.save_sound_volume,
+                cfg.capture.save_sound_custom_path.as_deref(),
+            );
                         }
                         info!("started long recording");
                     }
@@ -577,8 +606,18 @@ fn main() -> Result<()> {
 
                         let hotkeys_changed = serde_json::to_string(&old_cfg.hotkeys).ok()
                             != serde_json::to_string(&new_cfg.hotkeys).ok();
-                        let capture_changed = serde_json::to_string(&old_cfg.capture).ok()
-                            != serde_json::to_string(&new_cfg.capture).ok();
+                        let oc = &old_cfg.capture;
+                        let nc = &new_cfg.capture;
+                        let capture_changed = oc.resolution != nc.resolution
+                            || oc.fps != nc.fps
+                            || oc.bitrate_kbps != nc.bitrate_kbps
+                            || oc.codec != nc.codec
+                            || oc.capture_cursor != nc.capture_cursor
+                            || oc.capture_mode != nc.capture_mode
+                            || oc.display_id != nc.display_id
+                            || oc.hdr_tone_mapping != nc.hdr_tone_mapping
+                            || oc.only_capture_games != nc.only_capture_games
+                            || oc.full_session_recording != nc.full_session_recording;
                         let audio_changed = serde_json::to_string(&old_cfg.audio).ok()
                             != serde_json::to_string(&new_cfg.audio).ok();
                         let games_changed = serde_json::to_string(&old_cfg.games).ok()
@@ -586,6 +625,32 @@ fn main() -> Result<()> {
 
                         buffer.set_duration_secs(new_cfg.capture.replay_duration_secs);
                         mic_muted.store(new_cfg.audio.mic_muted, Ordering::Relaxed);
+
+                        // Sync offline voice trigger ("Clippy, clip that") without interrupting GPU capture
+                        let want_voice = new_cfg.capture.voice_clip_enabled;
+                        let want_phrase = sanitize_voice_phrase(&new_cfg.capture.voice_clip_phrase);
+                        let current_matches = voice_trigger
+                            .as_ref()
+                            .map(|h| h.phrase() == want_phrase)
+                            .unwrap_or(false);
+                        if !want_voice {
+                            if let Some(v) = voice_trigger.take() {
+                                v.stop();
+                                info!("stopped offline voice trigger");
+                            }
+                        } else if !current_matches {
+                            if let Some(v) = voice_trigger.take() {
+                                v.stop();
+                            }
+                            let tx_v = cmd_tx.clone();
+                            voice_trigger = Some(start_voice_trigger(
+                                &want_phrase,
+                                mic_muted.clone(),
+                                move || {
+                                    let _ = tx_v.send(DaemonCommand::SaveClip);
+                                },
+                            ));
+                        }
 
                         if hotkeys_changed {
                             // Flush any active full-session recording completely before exiting
@@ -602,6 +667,9 @@ fn main() -> Result<()> {
         }
     }
 
+    if let Some(v) = voice_trigger.take() {
+        v.stop();
+    }
     hk_stop.store(true, Ordering::Relaxed);
                             let _ = hk_handle.join();
                             let _ = gp_handle.join();
@@ -910,6 +978,9 @@ fn main() -> Result<()> {
         }
     }
 
+    if let Some(v) = voice_trigger.take() {
+        v.stop();
+    }
     hk_stop.store(true, Ordering::Relaxed);
     let _ = hk_handle.join();
     let _ = gp_handle.join();

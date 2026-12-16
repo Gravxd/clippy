@@ -12,6 +12,8 @@ import type {
   ExportOptions,
   ExportResult,
   ExtractedTrackFile,
+  GifExportOptions,
+  GrabFrameOptions,
   HardwareCapabilities,
   ResourceEstimate,
   RunningApp,
@@ -78,7 +80,7 @@ export const api = {
   generateClipSubtitles: (
     clipId: string,
     streamIndex: number,
-    model: "base" | "small" = "base"
+    model: "base" | "small" | "turbo" = "base"
   ) =>
     invoke<SubtitleWord[]>("generate_clip_subtitles", {
       clipId,
@@ -87,6 +89,14 @@ export const api = {
     }),
   exportClip: (clipId: string, edits: ClipEdits, options: ExportOptions) =>
     invoke<ExportResult>("export_clip", { clipId, edits, options }),
+  exportClipGif: (clipId: string, edits: ClipEdits, options: GifExportOptions) =>
+    invoke<ExportResult>("export_clip_gif", { clipId, edits, options }),
+  grabClipFrame: (clipId: string, edits: ClipEdits, options: GrabFrameOptions) =>
+    invoke<ScreenshotRecord>("grab_clip_frame", { clipId, edits, options }),
+  prepareCustomSaveSound: (sourcePath: string) =>
+    invoke<string>("prepare_custom_save_sound", { sourcePath }),
+  previewSaveSound: (volume: number, customPath: string | null) =>
+    invoke<void>("preview_save_sound", { volume, customPath }),
   listScreenshots: () => invoke<ScreenshotRecord[]>("list_screenshots"),
   renameScreenshot: (id: string, title: string) =>
     invoke<void>("rename_screenshot", { id, title }),
@@ -128,6 +138,26 @@ export const api = {
       title: "Export Clip",
       defaultPath: defaultFileName,
       filters: [{ name: "MP4 Video", extensions: ["mp4"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
+  pickGifPath: async (defaultFileName: string): Promise<string | null> => {
+    const selected = await save({
+      title: "Save GIF",
+      defaultPath: defaultFileName,
+      filters: [{ name: "Animated GIF", extensions: ["gif"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
+  pickCustomSound: async (): Promise<string | null> => {
+    const selected = await open({
+      multiple: false,
+      title: "Choose Custom Clip Sound",
+      filters: [
+        { name: "Audio Files", extensions: ["wav", "mp3", "ogg", "m4a", "flac"] },
+      ],
     });
     return typeof selected === "string" ? selected : null;
   },

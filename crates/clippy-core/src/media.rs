@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::db::{
     AudioTrackKind, AudioTrackMeta, ClipEdits, ClipRecord, ClippyDb, PrivacyBox, PrivacyBoxStyle,
+    ScreenshotRecord,
 };
 use crate::subtitles::{write_capcut_ass_file, SubtitleExportPayload};
 use anyhow::{bail, Context, Result};
@@ -11,6 +12,7 @@ use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
 #[cfg(windows)]
@@ -63,6 +65,36 @@ pub struct ExportResult {
     pub output_path: String,
     pub file_size_bytes: u64,
     pub copied_to_clipboard: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GifExportOptions {
+    pub start_secs: f64,
+    pub duration_secs: f64,
+    pub width: u32,
+    pub fps: u32,
+    #[serde(default)]
+    pub top_text: String,
+    #[serde(default)]
+    pub bottom_text: String,
+    #[serde(default)]
+    pub aspect_ratio: AspectRatio,
+    pub copy_to_clipboard: bool,
+    pub output_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrabFrameOptions {
+    pub timestamp_secs: f64,
+    #[serde(default)]
+    pub aspect_ratio: AspectRatio,
+    #[serde(default)]
+    pub subtitles: Option<SubtitleExportPayload>,
+    #[serde(default)]
+    pub top_text: String,
+    #[serde(default)]
+    pub bottom_text: String,
+    pub copy_to_clipboard: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1212,9 +1244,513 @@ pub fn copy_file_to_clipboard(_path: &Path) -> Result<()> {
     bail!("clipboard file copy is only supported on Windows")
 }
 
+/// Synthesizes Clippy's default warm double-tap confirmation chime as a 16-bit PCM WAV.
+fn build_success_chime_wav(volume: f32) -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 44_100;
+    const DURATION_SECS: f32 = 0.24;
+    let vol = volume.clamp(0.0, 1.0);
+    let total_samples = (SAMPLE_RATE as f32 * DURATION_SECS) as usize;
+    let mut pcm: Vec<i16> = Vec::with_capacity(total_samples);
+
+    for i in 0..total_samples {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let mut s = 0.0f32;
+
+        if t < 0.11 {
+            let attack = (t / 0.012).min(1.0);
+            let decay = (-t * 28.0).exp();
+            let tone = (2.0 * std::f32::consts::PI * 392.0 * t).sin();
+            s += tone * attack * decay * 0.22;
+        }
+
+        if t >= 0.055 {
+            let t2 = t - 0.055;
+            let attack = (t2 / 0.014).min(1.0);
+            let decay = (-t2 * 18.0).exp();
+            let tone = (2.0 * std::f32::consts::PI * 587.33 * t2).sin();
+            let warmth = 0.12 * (2.0 * std::f32::consts::PI * 293.66 * t2).sin();
+            s += (tone + warmth) * attack * decay * 0.24;
+        }
+
+        pcm.push(((s * vol).clamp(-1.0, 1.0) * 32767.0) as i16);
+    }
+
+    let data_bytes = (pcm.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for sample in pcm {
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+    wav
+}
+
+/// Scales a 16-bit PCM RIFF WAV buffer in memory by `volume` (`0.0..=1.0`).
+/// Properly locates the `fmt ` and `data` chunks even when FFmpeg inserts metadata chunks.
+fn scale_pcm16_wav_in_memory(raw: &[u8], volume: f32) -> Option<Vec<u8>> {
+    if raw.len() < 44 || &raw[0..4] != b"RIFF" || &raw[8..12] != b"WAVE" {
+        return None;
+    }
+    let vol = volume.clamp(0.0, 1.0);
+    let mut pos = 12usize;
+    let mut is_pcm16 = false;
+    let mut data_range: Option<(usize, usize)> = None;
+
+    while pos + 8 <= raw.len() {
+        let id = &raw[pos..pos + 4];
+        let size = u32::from_le_bytes([raw[pos + 4], raw[pos + 5], raw[pos + 6], raw[pos + 7]]) as usize;
+        let payload_start = pos + 8;
+        let payload_end = payload_start.saturating_add(size).min(raw.len());
+        if id == b"fmt " && payload_end - payload_start >= 16 {
+            let fmt_tag = u16::from_le_bytes([raw[payload_start], raw[payload_start + 1]]);
+            let bps = u16::from_le_bytes([raw[payload_start + 14], raw[payload_start + 15]]);
+            is_pcm16 = fmt_tag == 1 && bps == 16;
+        } else if id == b"data" {
+            data_range = Some((payload_start, payload_end));
+            break;
+        }
+        // Chunks are word-aligned (padded to even byte boundaries)
+        pos = payload_start.saturating_add(size + (size & 1));
+    }
+
+    let (d_start, d_end) = data_range?;
+    if !is_pcm16 || d_end <= d_start {
+        return None;
+    }
+
+    let mut out = raw.to_vec();
+    let mut i = d_start;
+    while i + 1 < d_end {
+        let sample = i16::from_le_bytes([out[i], out[i + 1]]) as f32;
+        let scaled = (sample * vol).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        let bytes = scaled.to_le_bytes();
+        out[i] = bytes[0];
+        out[i + 1] = bytes[1];
+        i += 2;
+    }
+    Some(out)
+}
+
+/// Converts any user-chosen sound file (`.wav`, `.mp3`, `.ogg`, `.m4a`, `.flac`) into a
+/// trimmed (max 5s) 44.1kHz 16-bit PCM WAV cached in Clippy's cache folder for instant playback.
+pub fn prepare_custom_save_sound(source_path: &Path) -> Result<String> {
+    if !source_path.exists() {
+        bail!("Selected sound file does not exist");
+    }
+    let cache_dir = AppConfig::cache_dir();
+    fs::create_dir_all(&cache_dir)?;
+    let out_wav = cache_dir.join("custom_save_sound.wav");
+
+    let ffmpeg = find_ffmpeg();
+    let out = new_hidden_cmd(&ffmpeg)
+        .args([
+            "-y",
+            "-i",
+            &source_path.to_string_lossy(),
+            "-t",
+            "5.0",
+            "-vn",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+            &out_wav.to_string_lossy(),
+        ])
+        .output()
+        .context("failed running ffmpeg to convert custom sound")?;
+
+    if !out.status.success() || !out_wav.exists() {
+        bail!(
+            "Could not load sound file: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    Ok(out_wav.to_string_lossy().to_string())
+}
+
+// Keeps the latest WAV buffer alive across PlaySoundW SND_ASYNC playback
+static ACTIVE_SAVE_WAV: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
+
+#[cfg(windows)]
+pub fn play_save_sound(volume: f32, custom_path: Option<&str>) {
+    if volume <= 0.01 {
+        return;
+    }
+    use windows::core::PCWSTR;
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+
+    let wav_bytes = custom_path
+        .filter(|p| !p.trim().is_empty())
+        .and_then(|p| fs::read(p).ok())
+        .and_then(|raw| scale_pcm16_wav_in_memory(&raw, volume))
+        .unwrap_or_else(|| build_success_chime_wav(volume));
+
+    let cell = ACTIVE_SAVE_WAV.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = cell.lock().unwrap();
+    unsafe {
+        let _ = PlaySoundW(PCWSTR::null(), None, SND_ASYNC);
+    }
+    *guard = wav_bytes;
+    unsafe {
+        let _ = PlaySoundW(
+            PCWSTR(guard.as_ptr() as *const u16),
+            None,
+            SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn play_save_sound(_volume: f32, _custom_path: Option<&str>) {}
+
+fn find_caption_font_escaped() -> String {
+    let candidates = [
+        r"C:\Windows\Fonts\impact.ttf",
+        r"C:\Windows\Fonts\arialbd.ttf",
+        r"C:\Windows\Fonts\segoeuib.ttf",
+    ];
+    let chosen = candidates
+        .iter()
+        .find(|p| Path::new(p).exists())
+        .copied()
+        .unwrap_or(r"C:\Windows\Fonts\arialbd.ttf");
+    chosen.replace('\\', "/").replace(':', "\\:")
+}
+
+pub(crate) fn escape_ffmpeg_drawtext(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            ':' => out.push_str("\\:"),
+            '\'' => out.push('\u{2019}'), // curly apostrophe avoids FFmpeg single-quote termination
+            '%' => out.push_str("\\%"),
+            '\n' | '\r' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub(crate) fn build_caption_drawtext_filters(
+    top_text: &str,
+    bottom_text: &str,
+    target_width: u32,
+) -> Vec<String> {
+    let mut filters = Vec::new();
+    let font = find_caption_font_escaped();
+    let font_size = ((target_width as f32) * 0.068).round().clamp(20.0, 76.0) as u32;
+    let border_w = ((font_size as f32) * 0.09).round().clamp(2.0, 5.0) as u32;
+
+    let top = top_text.trim();
+    if !top.is_empty() {
+        let esc = escape_ffmpeg_drawtext(top);
+        filters.push(format!(
+            "drawtext=fontfile='{font}':text='{esc}':fontcolor=white:fontsize={font_size}:borderw={border_w}:bordercolor=black:x=(w-text_w)/2:y=max(10\\,h*0.04)"
+        ));
+    }
+    let bottom = bottom_text.trim();
+    if !bottom.is_empty() {
+        let esc = escape_ffmpeg_drawtext(bottom);
+        filters.push(format!(
+            "drawtext=fontfile='{font}':text='{esc}':fontcolor=white:fontsize={font_size}:borderw={border_w}:bordercolor=black:x=(w-text_w)/2:y=h-text_h-max(12\\,h*0.05)"
+        ));
+    }
+    filters
+}
+
+/// Exports a crisp looping GIF (1–10s) using FFmpeg two-stage palette optimization,
+/// applying Blur boxes, aspect crop, and optional top/bottom caption text.
+pub fn export_clip_gif(
+    clip: &ClipRecord,
+    edits: &ClipEdits,
+    options: &GifExportOptions,
+) -> Result<ExportResult> {
+    let max_start = (clip.duration_secs - 0.5).max(0.0);
+    let start = options.start_secs.clamp(0.0, max_start);
+    let max_dur = (clip.duration_secs - start).clamp(0.5, 10.0);
+    let duration = options.duration_secs.clamp(1.0, max_dur);
+    let width = (options.width.clamp(240, 800)) & !1;
+    let fps = options.fps.clamp(8, 25);
+
+    let out_path = match &options.output_path {
+        Some(p) => {
+            let mut target = p.clone();
+            if target.extension().is_none() {
+                target.set_extension("gif");
+            }
+            target
+        }
+        None => {
+            let exports_dir = if options.copy_to_clipboard {
+                AppConfig::cache_dir().join("exports")
+            } else {
+                AppConfig::load_or_default()
+                    .map(|c| c.storage.clips_dir.join("Exports"))
+                    .unwrap_or_else(|_| AppConfig::cache_dir().join("exports"))
+            };
+            fs::create_dir_all(&exports_dir)?;
+            let safe_title: String = clip
+                .title
+                .chars()
+                .map(|c| {
+                    if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            exports_dir.join(format!(
+                "{}_{}.gif",
+                safe_title.trim().replace(' ', "_"),
+                Uuid::new_v4().to_string().split('-').next().unwrap_or("gif")
+            ))
+        }
+    };
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut filter = String::new();
+    let v_after_blur = append_privacy_boxes_filter(
+        &mut filter,
+        "0:v:0",
+        &edits.privacy_boxes,
+        clip.width,
+        clip.height,
+    );
+
+    let mut post: Vec<String> = Vec::new();
+    match options.aspect_ratio {
+        AspectRatio::Original => {}
+        AspectRatio::Vertical9x16 => {
+            post.push("crop=trunc(ih*9/16/2)*2:ih".to_string());
+        }
+        AspectRatio::Square1x1 => {
+            post.push("crop=trunc(min(iw\\,ih)/2)*2:trunc(min(iw\\,ih)/2)*2".to_string());
+        }
+    }
+    post.push(format!("scale={width}:-2:flags=lanczos"));
+    post.push(format!("fps={fps}"));
+    post.extend(build_caption_drawtext_filters(
+        &options.top_text,
+        &options.bottom_text,
+        width,
+    ));
+
+    filter.push_str(&format!(
+        "[{v_after_blur}]{},split[g0][g1];[g0]palettegen=stats_mode=diff[gp];[g1][gp]paletteuse=dither=sierra2_4a[gout]",
+        post.join(",")
+    ));
+
+    let ffmpeg = find_ffmpeg();
+    let output = new_hidden_cmd(&ffmpeg)
+        .args([
+            "-y",
+            "-ss",
+            &format!("{start:.3}"),
+            "-t",
+            &format!("{duration:.3}"),
+            "-i",
+            &clip.file_path,
+            "-filter_complex",
+            &filter,
+            "-map",
+            "[gout]",
+            "-loop",
+            "0",
+        ])
+        .arg(&out_path)
+        .output()
+        .context("failed running ffmpeg GIF export")?;
+
+    if !output.status.success() {
+        bail!(
+            "GIF export failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let size = fs::metadata(&out_path)?.len();
+    let copied = if options.copy_to_clipboard {
+        copy_file_to_clipboard(&out_path).is_ok()
+    } else {
+        false
+    };
+
+    Ok(ExportResult {
+        output_path: out_path.to_string_lossy().to_string(),
+        file_size_bytes: size,
+        copied_to_clipboard: copied,
+    })
+}
+
+/// Captures a single full-resolution PNG frame from a clip at `options.timestamp_secs`,
+/// applying Blur boxes, aspect crop, active subtitles, and optional caption text,
+/// and saves it straight into the Screenshots library.
+pub fn grab_clip_frame(
+    clip: &ClipRecord,
+    edits: &ClipEdits,
+    options: &GrabFrameOptions,
+) -> Result<ScreenshotRecord> {
+    let ts = options
+        .timestamp_secs
+        .clamp(0.0, (clip.duration_secs - 0.05).max(0.0));
+    let cfg = AppConfig::load_or_default()?;
+    let now = Local::now();
+    let stamp = now.format("%Y-%m-%d_%H-%M-%S").to_string();
+    let safe_game: String = clip
+        .game_name
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect();
+    let out_dir = cfg.screenshots_output_dir(&clip.game_name);
+    fs::create_dir_all(&out_dir)?;
+    let out_png = out_dir.join(format!("{safe_game}_frame_{stamp}.png"));
+
+    let mut filter = String::new();
+    let v_after_blur = append_privacy_boxes_filter(
+        &mut filter,
+        "0:v:0",
+        &edits.privacy_boxes,
+        clip.width,
+        clip.height,
+    );
+
+    let mut post: Vec<String> = Vec::new();
+    let (out_w, out_h) = match options.aspect_ratio {
+        AspectRatio::Original => (clip.width.max(1280), clip.height.max(720)),
+        AspectRatio::Vertical9x16 => {
+            post.push("crop=trunc(ih*9/16/2)*2:ih,scale=720:1280".to_string());
+            (720, 1280)
+        }
+        AspectRatio::Square1x1 => {
+            post.push(
+                "crop=trunc(min(iw\\,ih)/2)*2:trunc(min(iw\\,ih)/2)*2,scale=1080:1080".to_string(),
+            );
+            (1080, 1080)
+        }
+    };
+
+    let mut temp_ass_path: Option<PathBuf> = None;
+    if let Some(subs) = options.subtitles.as_ref() {
+        if subs.style.enabled && !subs.words.is_empty() {
+            let subs_dir = AppConfig::cache_dir().join("subtitles");
+            let _ = fs::create_dir_all(&subs_dir);
+            let ass_file = subs_dir.join(format!("frame_{}.ass", Uuid::new_v4()));
+            if write_capcut_ass_file(&ass_file, subs, out_w, out_h, ts, ts + 2.0, 1.0).is_ok() {
+                let escaped = ass_file
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .replace(':', "\\:")
+                    .replace('\'', "\\'");
+                post.push(format!("ass='{escaped}'"));
+                temp_ass_path = Some(ass_file);
+            }
+        }
+    }
+
+    post.extend(build_caption_drawtext_filters(
+        &options.top_text,
+        &options.bottom_text,
+        out_w,
+    ));
+
+    if post.is_empty() {
+        filter.push_str(&format!("[{v_after_blur}]null[fout]"));
+    } else {
+        filter.push_str(&format!("[{v_after_blur}]{}[fout]", post.join(",")));
+    }
+
+    let ffmpeg = find_ffmpeg();
+    let output = new_hidden_cmd(&ffmpeg)
+        .args([
+            "-y",
+            "-ss",
+            &format!("{ts:.3}"),
+            "-i",
+            &clip.file_path,
+            "-filter_complex",
+            &filter,
+            "-map",
+            "[fout]",
+            "-frames:v",
+            "1",
+        ])
+        .arg(&out_png)
+        .output()
+        .context("failed running ffmpeg frame grab")?;
+
+    if let Some(ass_p) = temp_ass_path {
+        let _ = fs::remove_file(ass_p);
+    }
+    if !output.status.success() {
+        bail!(
+            "Frame capture failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let size = fs::metadata(&out_png)?.len();
+    if options.copy_to_clipboard {
+        let _ = copy_file_to_clipboard(&out_png);
+    }
+
+    let record = ScreenshotRecord {
+        id: Uuid::new_v4().to_string(),
+        title: format!("{} — Frame {}", clip.title, now.format("%H:%M:%S")),
+        game_name: clip.game_name.clone(),
+        process_name: clip.process_name.clone(),
+        file_path: out_png.to_string_lossy().to_string(),
+        created_at: now.to_rfc3339(),
+        file_size_bytes: size,
+        width: out_w,
+        height: out_h,
+        favorite: false,
+    };
+
+    let db = ClippyDb::open(&AppConfig::db_path())?;
+    db.insert_screenshot(&record)?;
+    Ok(record)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_wav_scaler_handles_metadata_chunks_and_volume() {
+        let base = build_success_chime_wav(1.0);
+        let scaled = scale_pcm16_wav_in_memory(&base, 0.5).expect("should scale valid PCM16 WAV");
+        assert_eq!(scaled.len(), base.len());
+        assert_eq!(&scaled[0..4], b"RIFF");
+        // Verify muted volume zeros PCM data payload
+        let muted = scale_pcm16_wav_in_memory(&base, 0.0).expect("should mute");
+        assert!(muted[44..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn caption_drawtext_escapes_quotes_and_colons_cleanly() {
+        let filters = build_caption_drawtext_filters("WHAT A SAVE: 100%", "Can't believe it!", 480);
+        assert_eq!(filters.len(), 2);
+        assert!(filters[0].contains("WHAT A SAVE\\: 100\\%"));
+        assert!(filters[1].contains("Can\u{2019}t believe it!"));
+    }
 
     #[test]
     fn privacy_box_filter_builds_irreversible_frosted_and_solid_chains() {

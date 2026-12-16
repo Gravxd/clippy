@@ -1,88 +1,10 @@
 use clippy_core::config::ToastPosition;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
-/// Synthesizes a subtle, warm, studio-style double-tap confirmation chime (no harsh beep).
-fn build_success_chime_wav(volume: f32) -> Vec<u8> {
-    const SAMPLE_RATE: u32 = 44_100;
-    const DURATION_SECS: f32 = 0.24;
-    let vol = volume.clamp(0.0, 1.0);
-    let total_samples = (SAMPLE_RATE as f32 * DURATION_SECS) as usize;
-    let mut pcm: Vec<i16> = Vec::with_capacity(total_samples);
-
-    for i in 0..total_samples {
-        let t = i as f32 / SAMPLE_RATE as f32;
-        let mut s = 0.0f32;
-
-        if t < 0.11 {
-            let attack = (t / 0.012).min(1.0);
-            let decay = (-t * 28.0).exp();
-            let tone = (2.0 * std::f32::consts::PI * 392.0 * t).sin();
-            s += tone * attack * decay * 0.22;
-        }
-
-        if t >= 0.055 {
-            let t2 = t - 0.055;
-            let attack = (t2 / 0.014).min(1.0);
-            let decay = (-t2 * 18.0).exp();
-            let tone = (2.0 * std::f32::consts::PI * 587.33 * t2).sin();
-            let warmth = 0.12 * (2.0 * std::f32::consts::PI * 293.66 * t2).sin();
-            s += (tone + warmth) * attack * decay * 0.24;
-        }
-
-        pcm.push(((s * vol).clamp(-1.0, 1.0) * 32767.0) as i16);
-    }
-
-    let data_bytes = (pcm.len() * 2) as u32;
-    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
-    wav.extend_from_slice(b"WAVE");
-    wav.extend_from_slice(b"fmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
-    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
-    wav.extend_from_slice(&2u16.to_le_bytes());
-    wav.extend_from_slice(&16u16.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&data_bytes.to_le_bytes());
-    for sample in pcm {
-        wav.extend_from_slice(&sample.to_le_bytes());
-    }
-    wav
+pub fn play_clip_saved_chime(volume: f32, custom_path: Option<&str>) {
+    clippy_core::media::play_save_sound(volume, custom_path);
 }
-
-// Keeps the latest synthesized WAV buffer alive across SND_ASYNC playback
-static ACTIVE_CHIME_WAV: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
-
-#[cfg(windows)]
-pub fn play_clip_saved_chime(volume: f32) {
-    if volume <= 0.01 {
-        return;
-    }
-    use windows::core::PCWSTR;
-    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
-
-    let cell = ACTIVE_CHIME_WAV.get_or_init(|| Mutex::new(Vec::new()));
-    let mut guard = cell.lock().unwrap();
-    // Stop any previous async sound before replacing buffer memory
-    unsafe {
-        let _ = PlaySoundW(PCWSTR::null(), None, SND_ASYNC);
-    }
-    *guard = build_success_chime_wav(volume);
-    unsafe {
-        let _ = PlaySoundW(
-            PCWSTR(guard.as_ptr() as *const u16),
-            None,
-            SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
-        );
-    }
-}
-
-#[cfg(not(windows))]
-pub fn play_clip_saved_chime(_volume: f32) {}
 
 /// Signed distance function for a rounded rectangle centered at `(cx, cy)` with half-size `(hx, hy)`.
 fn sdf_round_rect(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {

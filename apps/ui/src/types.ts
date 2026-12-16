@@ -16,6 +16,8 @@ export interface CaptureSettings {
   capture_mode: CaptureMode;
   save_sound: boolean;
   save_sound_volume?: number;
+  save_sound_custom_path?: string | null;
+  save_sound_custom_name?: string | null;
   show_clip_notification: boolean;
   toast_position?: ToastPosition;
   show_recording_indicator?: boolean;
@@ -24,6 +26,8 @@ export interface CaptureSettings {
   only_capture_games?: boolean;
   full_session_recording?: boolean;
   full_session_split_mins?: number;
+  voice_clip_enabled?: boolean;
+  voice_clip_phrase?: string;
 }
 
 export interface AudioSettings {
@@ -51,6 +55,7 @@ export type HotkeyTriggerMode = "tap" | "hold";
 
 export interface HotkeySettings {
   save_clip: string;
+  save_clip_extra?: string[];
   toggle_mic_mute: string;
   bookmark_moment: string;
   long_recording: string;
@@ -298,6 +303,27 @@ export interface ExportResult {
   output_path: string;
   file_size_bytes: number;
   copied_to_clipboard: boolean;
+}
+
+export interface GifExportOptions {
+  start_secs: number;
+  duration_secs: number;
+  width: number;
+  fps: number;
+  top_text: string;
+  bottom_text: string;
+  aspect_ratio: AspectRatio;
+  copy_to_clipboard: boolean;
+  output_path: string | null;
+}
+
+export interface GrabFrameOptions {
+  timestamp_secs: number;
+  aspect_ratio: AspectRatio;
+  subtitles?: SubtitleExportPayload | null;
+  top_text: string;
+  bottom_text: string;
+  copy_to_clipboard: boolean;
 }
 
 export type UpdateState =
