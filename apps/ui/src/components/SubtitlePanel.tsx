@@ -256,7 +256,7 @@ export function SubtitlePanel({
 
         <p className="text-xs text-zinc-400 leading-relaxed">
           Experimental local speech-to-text captions. Accuracy can vary with
-          background noise — using your isolated Mic track gives the cleanest
+          background noise, so using your isolated Mic track gives the cleanest
           results.
         </p>
 

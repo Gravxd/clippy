@@ -650,11 +650,17 @@ export function ClipLibrary({
               {onlyFavorites ? "No favorite clips yet" : "No clips found"}
             </h2>
             <p className="text-sm text-zinc-400 mt-1.5 leading-relaxed">
-              {onlyFavorites
-                ? "Star your best moments to keep them safe from automatic cleanup."
-                : query.trim() || selectedTag || selectedGame !== "All"
-                  ? "Try clearing your search or game/tag filters."
-                  : `Jump into a game and press ${saveHotkey} anytime to save a clip—Clippy detects your game automatically.`}
+              {onlyFavorites ? (
+                "Star your best moments to keep them safe from automatic cleanup."
+              ) : query.trim() || selectedTag || selectedGame !== "All" ? (
+                "Try clearing your search or game/tag filters."
+              ) : (
+                <>
+                  Jump into a game and press {saveHotkey} anytime to save a clip.
+                  <br />
+                  Clippy detects your game automatically.
+                </>
+              )}
             </p>
           </div>
         ) : (
@@ -955,7 +961,7 @@ export function ClipLibrary({
             <div className="flex flex-wrap gap-1.5 min-h-[28px]">
               {tagDraftList.length === 0 ? (
                 <span className="text-xs text-zinc-500">
-                  No tags yet — add tags like clutch, funny, ace, or montage.
+                  No tags yet. Add tags like clutch, funny, ace, or montage.
                 </span>
               ) : (
                 tagDraftList.map((tag) => (

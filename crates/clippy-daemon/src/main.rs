@@ -15,7 +15,10 @@ mod voice_trigger;
 
 use anyhow::Result;
 use audio::{start_multi_track_audio, MultiTrackAudioHandle};
-use buffer::{save_snapshot_to_clip, ReplayBuffer};
+use buffer::{
+    collect_crashed_session_dirs, mux_disk_session_to_clip, recover_crashed_sessions,
+    save_snapshot_to_clip, DiskSessionMeta, FinalizedDiskSession, ReplayBuffer,
+};
 use capture::{start_wgc_capture, CaptureSessionHandle};
 use discord_rpc::DiscordRpcHandle;
 use chrono::Local;
@@ -59,30 +62,47 @@ struct AutoSessionState {
     part: u32,
 }
 
-fn spawn_session_part_save(
-    snapshot: buffer::ReplaySnapshot,
+fn build_disk_meta(
+    game_name: &str,
+    process_name: &str,
+    width: u32,
+    height: u32,
+    fps: u32,
+    codec: Codec,
+    title_override: Option<String>,
+) -> DiskSessionMeta {
+    DiskSessionMeta {
+        session_id: Uuid::new_v4().to_string(),
+        game_name: game_name.to_string(),
+        process_name: process_name.to_string(),
+        width,
+        height,
+        fps,
+        codec,
+        tracks: Vec::new(),
+        title_override,
+        started_at: Local::now().to_rfc3339(),
+    }
+}
+
+fn spawn_disk_session_save(
+    mut finalized: FinalizedDiskSession,
     cfg: AppConfig,
-    session: &AutoSessionState,
+    part: Option<u32>,
     is_final: bool,
     shared: Arc<Mutex<SharedState>>,
 ) -> std::thread::JoinHandle<()> {
-    let game = session.game_name.clone();
-    let proc_name = session.process_name.clone();
-    let w = session.width;
-    let h = session.height;
-    let fps = session.fps;
-    let codec = session.codec;
-    let part = session.part;
+    let game = finalized.meta.game_name.clone();
+    let dur = finalized.duration_secs.round() as u32;
 
-    let dur = snapshot.duration_secs.round() as u32;
-    let title_override = if part > 1 || !is_final {
-        Some(format!(
-            "{game} — Part {part} · {}",
-            Local::now().format("%b %d %H:%M")
-        ))
-    } else {
-        None
-    };
+    if let Some(p) = part {
+        if p > 1 || !is_final {
+            finalized.meta.title_override = Some(format!(
+                "{game} — Part {p} · {}",
+                Local::now().format("%b %d %H:%M")
+            ));
+        }
+    }
 
     if is_final {
         if cfg.capture.save_sound {
@@ -97,43 +117,30 @@ fn spawn_session_part_save(
             } else {
                 format!("{dur}s")
             };
-            let detail = if part > 1 {
-                format!("{game} · Part {part} ({dur_label})")
+            let title = if part.is_some() {
+                "Session Saved"
             } else {
-                format!("{game} · {dur_label}")
+                "Recording Saved"
             };
-            show_overlay_toast(
-                "Session Saved".to_string(),
-                detail,
-                cfg.capture.toast_position,
-            );
+            let detail = match part {
+                Some(p) if p > 1 => format!("{game} · Part {p} ({dur_label})"),
+                _ => format!("{game} · {dur_label}"),
+            };
+            show_overlay_toast(title.to_string(), detail, cfg.capture.toast_position);
         }
     }
 
-    std::thread::spawn(move || {
-        match save_snapshot_to_clip(
-            snapshot,
-            &cfg,
-            &game,
-            &proc_name,
-            w,
-            h,
-            fps,
-            codec,
-            "recording",
-            title_override.as_deref(),
-        ) {
-            Ok(rec) => {
-                let mut s = shared.lock();
-                s.status.last_clip_id = Some(rec.id);
-                s.status.last_clip_at = Some(rec.created_at);
-                s.status.last_error = None;
-                info!("saved full-session part {part} for {game}");
-            }
-            Err(e) => {
-                error!("failed saving full-session part {part}: {e}");
-                shared.lock().status.last_error = Some(e.to_string());
-            }
+    std::thread::spawn(move || match mux_disk_session_to_clip(finalized, &cfg, false) {
+        Ok(rec) => {
+            let mut s = shared.lock();
+            s.status.last_clip_id = Some(rec.id);
+            s.status.last_clip_at = Some(rec.created_at);
+            s.status.last_error = None;
+            info!("saved disk recording for {game}");
+        }
+        Err(e) => {
+            error!("failed saving disk recording: {e}");
+            shared.lock().status.last_error = Some(e.to_string());
         }
     })
 }
@@ -248,6 +255,16 @@ fn main() -> Result<()> {
 
     let config = AppConfig::load_or_default()?;
     config.ensure_dirs()?;
+
+    // Snapshot leftover session dirs synchronously BEFORE any new recording starts so
+    // background recovery can never race with an active session created after boot.
+    let crashed_dirs = collect_crashed_session_dirs();
+    if !crashed_dirs.is_empty() {
+        let recovery_cfg = config.clone();
+        std::thread::spawn(move || {
+            recover_crashed_sessions(crashed_dirs, &recovery_cfg);
+        });
+    }
 
     let epoch = Instant::now();
     let buffer = ReplayBuffer::new(config.capture.replay_duration_secs);
@@ -505,72 +522,44 @@ fn main() -> Result<()> {
                         )
                     };
                     let eff_cap = cfg.effective_capture_for_process(&proc_name);
-                    if let Some(snapshot) = buffer.stop_long_recording_snapshot() {
+                    if buffer.is_long_recording().is_some() {
                         auto_session = None;
                         if let Some(ind) = active_rec_indicator.take() {
                             ind.stop();
                         }
-                        let dur = snapshot.duration_secs.round() as u32;
-                        if cfg.capture.save_sound {
-                            play_clip_saved_chime(
-                cfg.capture.save_sound_volume,
-                cfg.capture.save_sound_custom_path.as_deref(),
-            );
+                        if let Some(finalized) = buffer.stop_disk_recording() {
+                            let _ = spawn_disk_session_save(finalized, cfg, None, true, shared.clone());
+                        } else {
+                            info!("stopped short long recording (<0.5s, discarded)");
                         }
-                        if cfg.capture.show_clip_notification {
-                            let dur_label = if dur >= 60 {
-                                format!("{}m {}s", dur / 60, dur % 60)
-                            } else {
-                                format!("{dur}s")
-                            };
-                            show_overlay_toast(
-                                "Recording Saved".to_string(),
-                                format!("{game} · {dur_label}"),
-                                cfg.capture.toast_position,
-                            );
-                        }
-                        let shared_c = shared.clone();
-                        std::thread::spawn(move || {
-                            match save_snapshot_to_clip(
-                                snapshot,
-                                &cfg,
-                                &game,
-                                &proc_name,
-                                w,
-                                h,
-                                eff_cap.fps,
-                                active_codec,
-                                "recording",
-                                None,
-                            ) {
-                                Ok(rec) => {
-                                    let mut s = shared_c.lock();
-                                    s.status.last_clip_id = Some(rec.id);
-                                    s.status.last_clip_at = Some(rec.created_at);
-                                    s.status.last_error = None;
-                                }
-                                Err(e) => {
-                                    error!("failed saving long recording: {e}");
-                                    shared_c.lock().status.last_error = Some(e.to_string());
-                                }
-                            }
-                        });
                     } else {
-                        buffer.start_long_recording(epoch.elapsed().as_micros() as i64);
-                        if cfg.capture.show_recording_indicator {
-                            if let Some(ind) = active_rec_indicator.take() {
-                                ind.stop();
+                        let meta = build_disk_meta(
+                            &game,
+                            &proc_name,
+                            w,
+                            h,
+                            eff_cap.fps,
+                            active_codec,
+                            None,
+                        );
+                        if let Err(e) = buffer.start_disk_recording(meta) {
+                            error!("failed starting disk recording: {e}");
+                        } else {
+                            if cfg.capture.show_recording_indicator {
+                                if let Some(ind) = active_rec_indicator.take() {
+                                    ind.stop();
+                                }
+                                active_rec_indicator =
+                                    Some(spawn_recording_indicator(cfg.capture.toast_position));
                             }
-                            active_rec_indicator =
-                                Some(spawn_recording_indicator(cfg.capture.toast_position));
+                            if cfg.capture.save_sound {
+                                play_clip_saved_chime(
+                                    cfg.capture.save_sound_volume,
+                                    cfg.capture.save_sound_custom_path.as_deref(),
+                                );
+                            }
+                            info!("started crash-safe disk long recording");
                         }
-                        if cfg.capture.save_sound {
-                            play_clip_saved_chime(
-                cfg.capture.save_sound_volume,
-                cfg.capture.save_sound_custom_path.as_deref(),
-            );
-                        }
-                        info!("started long recording");
                     }
                 }
                 DaemonCommand::TogglePause => {
@@ -653,24 +642,7 @@ fn main() -> Result<()> {
                         }
 
                         if hotkeys_changed {
-                            // Flush any active full-session recording completely before exiting
-    if let Some(sess) = auto_session.take() {
-        if let Some(ind) = active_rec_indicator.take() {
-            ind.stop();
-        }
-        if let Some(snap) = buffer.stop_long_recording_snapshot() {
-            if snap.duration_secs >= 2.0 {
-                let cfg_snap = shared.lock().config.clone();
-                let handle = spawn_session_part_save(snap, cfg_snap, &sess, true, shared.clone());
-                let _ = handle.join();
-            }
-        }
-    }
-
-    if let Some(v) = voice_trigger.take() {
-        v.stop();
-    }
-    hk_stop.store(true, Ordering::Relaxed);
+                            hk_stop.store(true, Ordering::Relaxed);
                             let _ = hk_handle.join();
                             let _ = gp_handle.join();
                             hk_stop = Arc::new(AtomicBool::new(false));
@@ -701,22 +673,23 @@ fn main() -> Result<()> {
                         // Only restart GPU capture/audio when capture, audio, or game rules actually changed
                         // (UI-only changes like Accessibility, Startup, or Storage never interrupt recording)
                         if capture_changed || audio_changed || games_changed {
-                            // Flush any active full-session recording cleanly before restarting pipeline
-                            if let Some(sess) = auto_session.take() {
+                            // Flush any active full-session or manual disk recording cleanly before restarting pipeline
+                            let part_opt = auto_session.take().map(|s| s.part);
+                            if let Some(finalized) = buffer.stop_disk_recording() {
                                 if let Some(ind) = active_rec_indicator.take() {
                                     ind.stop();
                                 }
-                                if let Some(snap) = buffer.stop_long_recording_snapshot() {
-                                    if snap.duration_secs >= 2.0 {
-                                        let cfg_snap = shared.lock().config.clone();
-                                        let _ = spawn_session_part_save(
-                                            snap,
-                                            cfg_snap,
-                                            &sess,
-                                            true,
-                                            shared.clone(),
-                                        );
-                                    }
+                                if finalized.duration_secs >= 2.0 {
+                                    let cfg_snap = shared.lock().config.clone();
+                                    let _ = spawn_disk_session_save(
+                                        finalized,
+                                        cfg_snap,
+                                        part_opt,
+                                        true,
+                                        shared.clone(),
+                                    );
+                                } else {
+                                    let _ = std::fs::remove_dir_all(&finalized.dir);
                                 }
                             }
                             if let Some(c) = active_capture.take() {
@@ -780,24 +753,32 @@ fn main() -> Result<()> {
                     || excluded_pids != current_excluded_pids;
 
                 if needs_restart {
-                    // If the game closed or switched while Full Session Recording was active,
-                    // flush the partial/final interval BEFORE clearing the buffer.
+                    // Flush ANY active disk recording (full-session OR manual) BEFORE restarting
+                    // capture/audio so resolution, codec, or track counts never mix inside one file.
                     let target_changed = target_hwnd != current_target_hwnd;
-                    if target_changed {
-                        if let Some(sess) = auto_session.take() {
-                            if let Some(ind) = active_rec_indicator.take() {
-                                ind.stop();
-                            }
-                            if let Some(snap) = buffer.stop_long_recording_snapshot() {
-                                if snap.duration_secs >= 2.0 {
-                                    let _ = spawn_session_part_save(
-                                        snap,
-                                        cfg.clone(),
-                                        &sess,
-                                        true,
-                                        shared.clone(),
-                                    );
-                                }
+                    let mut resume_auto_part: Option<u32> = None;
+                    if buffer.is_long_recording().is_some() {
+                        let prev_auto = auto_session.take();
+                        let part_num = prev_auto.as_ref().map(|s| s.part);
+                        if !target_changed {
+                            // Same game, only audio tracks changed (e.g. Discord opened/closed):
+                            // cleanly split into the next part after restart.
+                            resume_auto_part = part_num.map(|p| p + 1);
+                        }
+                        if let Some(ind) = active_rec_indicator.take() {
+                            ind.stop();
+                        }
+                        if let Some(finalized) = buffer.stop_disk_recording() {
+                            if finalized.duration_secs >= 2.0 {
+                                let _ = spawn_disk_session_save(
+                                    finalized,
+                                    cfg.clone(),
+                                    part_num,
+                                    resume_auto_part.is_none(),
+                                    shared.clone(),
+                                );
+                            } else {
+                                let _ = std::fs::remove_dir_all(&finalized.dir);
                             }
                         }
                     }
@@ -858,30 +839,42 @@ fn main() -> Result<()> {
                             current_comms_pid = comms_pid;
                             current_excluded_pids = excluded_pids;
 
-                            // Auto-start Full Session Recording when a game launches
+                            // Auto-start crash-safe disk Full Session Recording when a game launches
                             if target_hwnd.is_some()
                                 && cfg.capture.full_session_recording
                                 && auto_session.is_none()
                                 && buffer.is_long_recording().is_none()
                             {
-                                buffer.start_long_recording(epoch.elapsed().as_micros() as i64);
-                                if cfg.capture.show_recording_indicator {
-                                    if let Some(ind) = active_rec_indicator.take() {
-                                        ind.stop();
+                                let meta = build_disk_meta(
+                                    &game_name,
+                                    &proc_name,
+                                    out_w,
+                                    out_h,
+                                    eff_cap.fps,
+                                    out_codec,
+                                    None,
+                                );
+                                if let Err(e) = buffer.start_disk_recording(meta) {
+                                    warn!("failed starting full-session disk recording: {e}");
+                                } else {
+                                    if cfg.capture.show_recording_indicator {
+                                        if let Some(ind) = active_rec_indicator.take() {
+                                            ind.stop();
+                                        }
+                                        active_rec_indicator =
+                                            Some(spawn_recording_indicator(cfg.capture.toast_position));
                                     }
-                                    active_rec_indicator =
-                                        Some(spawn_recording_indicator(cfg.capture.toast_position));
+                                    auto_session = Some(AutoSessionState {
+                                        game_name: game_name.clone(),
+                                        process_name: proc_name.clone(),
+                                        width: out_w,
+                                        height: out_h,
+                                        fps: eff_cap.fps,
+                                        codec: out_codec,
+                                        part: resume_auto_part.unwrap_or(1),
+                                    });
+                                    info!("started crash-safe full-session auto-recording for {game_name}");
                                 }
-                                auto_session = Some(AutoSessionState {
-                                    game_name: game_name.clone(),
-                                    process_name: proc_name.clone(),
-                                    width: out_w,
-                                    height: out_h,
-                                    fps: eff_cap.fps,
-                                    codec: out_codec,
-                                    part: 1,
-                                });
-                                info!("started full-session auto-recording for {game_name}");
                             }
                         }
                         Err(e) => {
@@ -896,12 +889,21 @@ fn main() -> Result<()> {
                     let split_secs = (cfg.capture.full_session_split_mins.max(1) as f64) * 60.0;
                     if let Some(elapsed_secs) = buffer.is_long_recording() {
                         if elapsed_secs >= split_secs {
-                            let now_us = epoch.elapsed().as_micros() as i64;
-                            if let Some(snap) = buffer.rotate_long_recording_chunk(now_us) {
-                                let _ = spawn_session_part_save(
-                                    snap,
+                            let next_meta = build_disk_meta(
+                                &sess.game_name,
+                                &sess.process_name,
+                                sess.width,
+                                sess.height,
+                                sess.fps,
+                                sess.codec,
+                                None,
+                            );
+                            if let Some(finalized) = buffer.rotate_disk_recording(next_meta) {
+                                let part_num = sess.part;
+                                let _ = spawn_disk_session_save(
+                                    finalized,
                                     cfg.clone(),
-                                    sess,
+                                    Some(part_num),
                                     false,
                                     shared.clone(),
                                 );
@@ -916,15 +918,17 @@ fn main() -> Result<()> {
                     if let Some(ind) = active_rec_indicator.take() {
                         ind.stop();
                     }
-                    if let Some(snap) = buffer.stop_long_recording_snapshot() {
-                        if snap.duration_secs >= 2.0 {
-                            let _ = spawn_session_part_save(
-                                snap,
+                    if let Some(finalized) = buffer.stop_disk_recording() {
+                        if finalized.duration_secs >= 2.0 {
+                            let _ = spawn_disk_session_save(
+                                finalized,
                                 cfg.clone(),
-                                &sess,
+                                Some(sess.part),
                                 true,
                                 shared.clone(),
                             );
+                        } else {
+                            let _ = std::fs::remove_dir_all(&finalized.dir);
                         }
                     }
                 }
@@ -964,17 +968,18 @@ fn main() -> Result<()> {
         std::thread::sleep(Duration::from_millis(25));
     }
 
-    // Flush any active full-session recording completely before exiting
-    if let Some(sess) = auto_session.take() {
+    // Flush any active full-session or manual disk recording completely before exiting
+    let final_part = auto_session.take().map(|s| s.part);
+    if let Some(finalized) = buffer.stop_disk_recording() {
         if let Some(ind) = active_rec_indicator.take() {
             ind.stop();
         }
-        if let Some(snap) = buffer.stop_long_recording_snapshot() {
-            if snap.duration_secs >= 2.0 {
-                let cfg_snap = shared.lock().config.clone();
-                let handle = spawn_session_part_save(snap, cfg_snap, &sess, true, shared.clone());
-                let _ = handle.join();
-            }
+        if finalized.duration_secs >= 2.0 {
+            let cfg_snap = shared.lock().config.clone();
+            let handle = spawn_disk_session_save(finalized, cfg_snap, final_part, true, shared.clone());
+            let _ = handle.join();
+        } else {
+            let _ = std::fs::remove_dir_all(&finalized.dir);
         }
     }
 

@@ -981,7 +981,7 @@ export function SettingsView({
                       className="w-full clippy-slider"
                     />
                     <p className="text-[11px] text-zinc-500 leading-relaxed">
-                      Presets scale automatically with your resolution and framerate — pick a tier above or fine-tune with the slider.
+                      Presets scale automatically with your resolution and framerate. Pick a tier above or fine-tune with the slider.
                     </p>
                   </div>
 
@@ -1115,7 +1115,7 @@ export function SettingsView({
                     {
                       label: "Auto HDR Tone-Mapping",
                       sub: hwCaps?.hdr_display_active
-                        ? "HDR display active — automatically converts HDR gameplay into accurate, vibrant colors"
+                        ? "HDR display active. Automatically converts HDR gameplay into accurate, vibrant colors."
                         : "Automatically converts HDR gameplay into vibrant colors instead of washed-out footage",
                       val: draft.capture.hdr_tone_mapping ?? true,
                       onChange: (v: boolean) =>
@@ -1299,7 +1299,7 @@ export function SettingsView({
                               {draft.capture.save_sound_custom_name || "Default Clippy Chime"}
                             </div>
                             <div className="text-[11px] text-zinc-500">
-                              Custom audio file (.wav, .mp3, .ogg — up to 5s)
+                              Custom audio file (.wav, .mp3, .ogg, up to 5s)
                             </div>
                           </div>
                         </div>
@@ -1658,7 +1658,7 @@ export function SettingsView({
                           Record Game Audio Only
                         </div>
                         <div className="text-[11px] text-zinc-400 mt-0.5">
-                          Automatically records only the active game — silences
+                          Automatically records only the active game and silences
                           YouTube Music, Spotify, browsers, and Windows alerts.
                         </div>
                       </div>
@@ -2446,7 +2446,7 @@ export function SettingsView({
                     {draft.games.custom_game_executables.length === 0 ? (
                       <span className="text-xs text-zinc-400">
                         Steam, Epic, Riot, FiveM, and fullscreen games are
-                        detected automatically—even when you alt-tab.
+                        detected automatically, even when you alt-tab.
                       </span>
                     ) : (
                       draft.games.custom_game_executables.map((exe) => (

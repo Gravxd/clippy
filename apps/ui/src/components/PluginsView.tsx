@@ -137,7 +137,7 @@ export function PluginsView({ onNotify }: PluginsViewProps) {
                   <p className="text-xs text-zinc-400 mt-1.5 leading-relaxed max-w-xl">
                     Save instant clips, toggle long recordings, take screenshots,
                     and drop timeline bookmarks directly from physical Stream Deck
-                    keys — with live recording status and timer feedback.
+                    keys with live recording status and timer feedback.
                   </p>
                 </div>
               </div>
