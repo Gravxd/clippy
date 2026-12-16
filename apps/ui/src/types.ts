@@ -176,6 +176,7 @@ export interface ClipEdits {
   track_volumes: Record<string, number>;
   track_mutes: Record<string, boolean>;
   cut_ranges?: CutRange[];
+  subtitles?: SubtitleExportPayload | null;
 }
 
 export interface ClipRecord {

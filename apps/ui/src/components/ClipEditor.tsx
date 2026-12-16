@@ -64,7 +64,12 @@ interface ClipEditorProps {
   saveActionRef?: MutableRefObject<(() => Promise<boolean>) | null>;
 }
 
-function serializeEditsState(e: ClipEdits, clipTitle: string): string {
+function serializeEditsState(
+  e: ClipEdits,
+  clipTitle: string,
+  subWords: SubtitleWord[],
+  subStyle: SubtitleStyle
+): string {
   const vols = Object.entries(e.track_volumes)
     .filter(([, v]) => Math.abs(v - 1) > 0.001)
     .sort(([a], [b]) => a.localeCompare(b))
@@ -77,6 +82,17 @@ function serializeEditsState(e: ClipEdits, clipTitle: string): string {
     Number(c.start.toFixed(2)),
     Number(c.end.toFixed(2)),
   ]);
+  const subs =
+    subWords.length > 0
+      ? {
+          w: subWords.map((w) => [
+            w.text,
+            Number(w.start_secs.toFixed(2)),
+            Number(w.end_secs.toFixed(2)),
+          ]),
+          st: subStyle,
+        }
+      : null;
   return JSON.stringify({
     t: clipTitle.trim(),
     s: Number((e.trim_start ?? 0).toFixed(2)),
@@ -84,6 +100,7 @@ function serializeEditsState(e: ClipEdits, clipTitle: string): string {
     v: vols,
     m: mutes,
     c: cuts,
+    sub: subs,
   });
 }
 
@@ -177,7 +194,15 @@ export function ClipEditor({
     track_volumes: { ...clip.edits.track_volumes },
     track_mutes: { ...clip.edits.track_mutes },
     cut_ranges: [...(clip.edits.cut_ranges ?? [])],
+    subtitles: clip.edits.subtitles ?? null,
   }));
+
+  const [subtitleWords, setSubtitleWords] = useState<SubtitleWord[]>(
+    () => clip.edits.subtitles?.words ?? []
+  );
+  const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyle>(
+    () => clip.edits.subtitles?.style ?? DEFAULT_SUBTITLE_STYLE
+  );
 
   const [savedSnapshot, setSavedSnapshot] = useState<string>(() =>
     serializeEditsState(
@@ -188,7 +213,9 @@ export function ClipEditor({
         track_mutes: { ...clip.edits.track_mutes },
         cut_ranges: [...(clip.edits.cut_ranges ?? [])],
       },
-      clip.title
+      clip.title,
+      clip.edits.subtitles?.words ?? [],
+      clip.edits.subtitles?.style ?? DEFAULT_SUBTITLE_STYLE
     )
   );
   const [confirmUnsavedOpen, setConfirmUnsavedOpen] = useState(false);
@@ -199,10 +226,6 @@ export function ClipEditor({
   const [speed, setSpeed] = useState<number>(1);
   const [audioFade, setAudioFade] = useState<boolean>(false);
   const [rightTab, setRightTab] = useState<"audio" | "subtitles">("audio");
-  const [subtitleWords, setSubtitleWords] = useState<SubtitleWord[]>([]);
-  const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyle>(
-    DEFAULT_SUBTITLE_STYLE
-  );
   const [undoStack, setUndoStack] = useState<ClipEdits[]>([]);
   const [redoStack, setRedoStack] = useState<ClipEdits[]>([]);
   const [saving, setSaving] = useState(false);
@@ -222,9 +245,16 @@ export function ClipEditor({
       track_volumes: { ...clip.edits.track_volumes },
       track_mutes: { ...clip.edits.track_mutes },
       cut_ranges: [...(clip.edits.cut_ranges ?? [])],
+      subtitles: clip.edits.subtitles ?? null,
     };
+    const initWords = clip.edits.subtitles?.words ?? [];
+    const initStyle = clip.edits.subtitles?.style ?? DEFAULT_SUBTITLE_STYLE;
     setEdits(initialEdits);
-    setSavedSnapshot(serializeEditsState(initialEdits, clip.title));
+    setSubtitleWords(initWords);
+    setSubtitleStyle(initStyle);
+    setSavedSnapshot(
+      serializeEditsState(initialEdits, clip.title, initWords, initStyle)
+    );
     setUndoStack([]);
     setRedoStack([]);
     setSplitPoints([]);
@@ -660,7 +690,9 @@ export function ClipEditor({
     });
   };
 
-  const isDirty = serializeEditsState(edits, title) !== savedSnapshot;
+  const isDirty =
+    serializeEditsState(edits, title, subtitleWords, subtitleStyle) !==
+    savedSnapshot;
 
   useEffect(() => {
     onDirtyChange?.(isDirty);
@@ -670,8 +702,23 @@ export function ClipEditor({
     setSaving(true);
     try {
       await commitTitle();
-      await api.saveClipEdits(clip.id, edits);
-      setSavedSnapshot(serializeEditsState(edits, title.trim() || clip.title));
+      const payload: ClipEdits = {
+        ...edits,
+        subtitles:
+          subtitleWords.length > 0
+            ? { words: subtitleWords, style: subtitleStyle }
+            : null,
+      };
+      await api.saveClipEdits(clip.id, payload);
+      setEdits(payload);
+      setSavedSnapshot(
+        serializeEditsState(
+          payload,
+          title.trim() || clip.title,
+          subtitleWords,
+          subtitleStyle
+        )
+      );
       onUpdated();
       onNotify("Edits saved");
       return true;
@@ -983,8 +1030,19 @@ export function ClipEditor({
                       if (nextEnd !== prev.trim_end) {
                         const updated = { ...prev, trim_end: nextEnd };
                         setSavedSnapshot((snap) =>
-                          snap === serializeEditsState(prev, title)
-                            ? serializeEditsState(updated, title)
+                          snap ===
+                          serializeEditsState(
+                            prev,
+                            title,
+                            subtitleWords,
+                            subtitleStyle
+                          )
+                            ? serializeEditsState(
+                                updated,
+                                title,
+                                subtitleWords,
+                                subtitleStyle
+                              )
                             : snap
                         );
                         return updated;

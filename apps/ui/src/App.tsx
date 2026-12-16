@@ -562,7 +562,7 @@ export function App() {
                   editorDirtyRef.current = false;
                   if (action.type === "close") {
                     bypassCloseRef.current = true;
-                    await getCurrentWindow().close();
+                    await getCurrentWindow().destroy();
                   } else {
                     setSelectedClip(null);
                     setEditorMode(false);
@@ -586,7 +586,7 @@ export function App() {
                   editorDirtyRef.current = false;
                   if (action.type === "close") {
                     bypassCloseRef.current = true;
-                    await getCurrentWindow().close();
+                    await getCurrentWindow().destroy();
                   } else {
                     setSelectedClip(null);
                     setEditorMode(false);

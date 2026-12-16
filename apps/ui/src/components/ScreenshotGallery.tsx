@@ -275,56 +275,60 @@ export function ScreenshotGallery({
                     </div>
                   </div>
 
-                  <div className="px-3.5 py-3 flex items-center justify-between gap-2">
-                    <div className="min-w-0 flex-1">
-                      {isRenaming ? (
-                        <input
-                          ref={renameRef}
-                          type="text"
-                          value={renameDraft}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={(e) => setRenameDraft(e.target.value)}
-                          onBlur={() => commitRename(shot)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") {
-                              e.preventDefault();
-                              commitRename(shot);
-                            } else if (e.key === "Escape") {
-                              setRenamingId(null);
-                            }
-                          }}
-                          className="w-full bg-surface-0 border border-accent rounded-lg px-2 py-1 text-sm font-semibold text-white focus:outline-none"
-                        />
-                      ) : (
-                        <div className="text-sm font-semibold text-zinc-100 truncate">
-                          {shot.title}
-                        </div>
-                      )}
-                      <div className="text-xs text-zinc-500 mt-0.5">
+                  <div className="px-3.5 py-2.5 space-y-1">
+                    {isRenaming ? (
+                      <input
+                        ref={renameRef}
+                        type="text"
+                        value={renameDraft}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => setRenameDraft(e.target.value)}
+                        onBlur={() => commitRename(shot)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            commitRename(shot);
+                          } else if (e.key === "Escape") {
+                            setRenamingId(null);
+                          }
+                        }}
+                        className="w-full bg-surface-0 border border-accent rounded-lg px-2 py-1 text-sm font-semibold text-white focus:outline-none"
+                      />
+                    ) : (
+                      <div
+                        title={shot.title}
+                        className="text-sm font-semibold text-zinc-100 truncate"
+                      >
+                        {shot.title}
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs text-zinc-500 truncate">
                         {new Date(shot.created_at).toLocaleString()}
                       </div>
-                    </div>
 
-                    <div
-                      className="flex items-center gap-1 shrink-0"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <button
-                        type="button"
-                        title="Copy screenshot file"
-                        onClick={() => onCopy(shot)}
-                        className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-surface-2"
+                      <div
+                        className="flex items-center gap-1 shrink-0 -mr-1"
+                        onClick={(e) => e.stopPropagation()}
                       >
-                        <Copy className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        title="Delete screenshot"
-                        onClick={() => onDelete(shot)}
-                        className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                        <button
+                          type="button"
+                          title="Copy screenshot file"
+                          onClick={() => onCopy(shot)}
+                          className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-surface-2"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          title="Delete screenshot"
+                          onClick={() => onDelete(shot)}
+                          className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>

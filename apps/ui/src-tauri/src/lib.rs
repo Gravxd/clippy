@@ -541,7 +541,9 @@ pub fn run() {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.unminimize();
                 let _ = win.show();
+                let _ = win.set_always_on_top(true);
                 let _ = win.set_focus();
+                let _ = win.set_always_on_top(false);
             }
         }))
         .plugin(tauri_plugin_dialog::init())
@@ -558,7 +560,11 @@ pub fn run() {
                     let _ = win.set_size(LogicalSize::new(target_w, target_h));
                     let _ = win.center();
                 }
+                let _ = win.unminimize();
                 let _ = win.show();
+                let _ = win.set_always_on_top(true);
+                let _ = win.set_focus();
+                let _ = win.set_always_on_top(false);
             }
 
             // Graceful startup update check + 15-minute background poll

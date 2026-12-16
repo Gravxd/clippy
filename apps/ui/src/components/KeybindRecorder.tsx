@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Keyboard, X } from "lucide-react";
 
 interface KeybindRecorderProps {
@@ -9,22 +9,73 @@ interface KeybindRecorderProps {
   onChange: (next: string) => void;
 }
 
-function formatKeyEvent(e: KeyboardEvent): string | null {
-  const ignoreOnly = ["Control", "Shift", "Alt", "Meta"];
-  if (ignoreOnly.includes(e.key)) return null;
+const MODIFIER_KEYS = new Set(["Control", "Shift", "Alt", "Meta", "OS", "AltGraph"]);
+
+function normalizeKey(e: KeyboardEvent): string {
+  // Prefer physical key code for letters, digits, numpad & punctuation so Shift/Alt
+  // combinations (e.g. Win+Shift+1 or Win+Alt+S) never record shifted symbols.
+  if (/^Key([A-Z])$/.test(e.code)) return e.code.slice(3);
+  if (/^Digit([0-9])$/.test(e.code)) return e.code.slice(5);
+  if (/^Numpad([0-9])$/.test(e.code)) return e.code;
+  if (/^F([1-9]|1[0-2])$/.test(e.code)) return e.code;
+
+  const codeMap: Record<string, string> = {
+    Space: "Space",
+    Backquote: "Backquote",
+    Minus: "-",
+    Equal: "=",
+    BracketLeft: "[",
+    BracketRight: "]",
+    Backslash: "\\",
+    Semicolon: ";",
+    Quote: "'",
+    Comma: ",",
+    Period: ".",
+    Slash: "/",
+    PrintScreen: "PrintScreen",
+    Insert: "Insert",
+    Delete: "Delete",
+    Home: "Home",
+    End: "End",
+    PageUp: "PageUp",
+    PageDown: "PageDown",
+    Pause: "Pause",
+    Tab: "Tab",
+    Enter: "Enter",
+    Backspace: "Backspace",
+  };
+  if (codeMap[e.code]) return codeMap[e.code];
+
+  const key = e.key;
+  if (key === " ") return "Space";
+  if (key === "`" || key === "~") return "Backquote";
+  if (key.length === 1) return key.toUpperCase();
+  if (/^F\d{1,2}$/i.test(key)) return key.toUpperCase();
+  return key;
+}
+
+function formatKeyEvent(e: KeyboardEvent, winHeld: boolean): string | null {
+  if (
+    MODIFIER_KEYS.has(e.key) ||
+    e.code === "MetaLeft" ||
+    e.code === "MetaRight"
+  ) {
+    return null;
+  }
+
+  const hasWin =
+    winHeld ||
+    e.metaKey ||
+    e.getModifierState("Meta") ||
+    e.getModifierState("OS");
 
   const parts: string[] = [];
+  if (hasWin) parts.push("Win");
   if (e.ctrlKey) parts.push("Ctrl");
   if (e.altKey) parts.push("Alt");
   if (e.shiftKey) parts.push("Shift");
 
-  let key = e.key;
-  if (key === " ") key = "Space";
-  else if (key === "`" || key === "~") key = "Backquote";
-  else if (key.length === 1) key = key.toUpperCase();
-  else if (/^F\d{1,2}$/i.test(key)) key = key.toUpperCase();
-
-  parts.push(key);
+  parts.push(normalizeKey(e));
   return parts.join("+");
 }
 
@@ -36,13 +87,29 @@ export function KeybindRecorder({
   onChange,
 }: KeybindRecorderProps) {
   const [recording, setRecording] = useState(false);
+  const winHeldRef = useRef(false);
 
   useEffect(() => {
-    if (!recording) return;
+    if (!recording) {
+      winHeldRef.current = false;
+      return;
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
+
+      if (
+        e.key === "Meta" ||
+        e.key === "OS" ||
+        e.code === "MetaLeft" ||
+        e.code === "MetaRight"
+      ) {
+        winHeldRef.current = true;
+        return;
+      }
+
       if (e.key === "Escape") {
+        winHeldRef.current = false;
         setRecording(false);
         return;
       }
@@ -51,20 +118,46 @@ export function KeybindRecorder({
         (e.key === "Backspace" || e.key === "Delete") &&
         !e.ctrlKey &&
         !e.altKey &&
-        !e.shiftKey
+        !e.shiftKey &&
+        !e.metaKey &&
+        !winHeldRef.current
       ) {
         onChange("");
+        winHeldRef.current = false;
         setRecording(false);
         return;
       }
-      const formatted = formatKeyEvent(e);
+      const formatted = formatKeyEvent(e, winHeldRef.current);
       if (formatted) {
         onChange(formatted);
+        winHeldRef.current = false;
         setRecording(false);
       }
     };
+    const onKeyUp = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (
+        e.key === "Meta" ||
+        e.key === "OS" ||
+        e.code === "MetaLeft" ||
+        e.code === "MetaRight"
+      ) {
+        winHeldRef.current = false;
+      }
+    };
+    const onBlur = () => {
+      winHeldRef.current = false;
+    };
+
     window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keyup", onKeyUp, true);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp, true);
+      window.removeEventListener("blur", onBlur);
+    };
   }, [recording, allowClear, onChange]);
 
   const hasValue = value.trim().length > 0;

@@ -780,42 +780,44 @@ export function ClipLibrary({
                   </div>
 
                   {/* Card footer */}
-                  <div className="px-3.5 py-3 space-y-1.5">
+                  <div className="px-3.5 py-2.5 space-y-1">
+                    {isRenaming ? (
+                      <input
+                        ref={renameInputRef}
+                        type="text"
+                        value={renameDraft}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => setRenameDraft(e.target.value)}
+                        onBlur={() => commitRename(clip)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            commitRename(clip);
+                          } else if (e.key === "Escape") {
+                            setRenamingId(null);
+                          }
+                        }}
+                        className="w-full bg-surface-0 border border-accent rounded-lg px-2 py-1 text-sm font-semibold text-white focus:outline-none"
+                      />
+                    ) : (
+                      <div
+                        title={clip.title}
+                        className="text-sm font-semibold text-zinc-100 truncate"
+                      >
+                        {clip.title}
+                      </div>
+                    )}
+
                     <div className="flex items-center justify-between gap-2">
-                      <div className="min-w-0 flex-1">
-                        {isRenaming ? (
-                          <input
-                            ref={renameInputRef}
-                            type="text"
-                            value={renameDraft}
-                            onClick={(e) => e.stopPropagation()}
-                            onChange={(e) => setRenameDraft(e.target.value)}
-                            onBlur={() => commitRename(clip)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") {
-                                e.preventDefault();
-                                commitRename(clip);
-                              } else if (e.key === "Escape") {
-                                setRenamingId(null);
-                              }
-                            }}
-                            className="w-full bg-surface-0 border border-accent rounded-lg px-2 py-1 text-sm font-semibold text-white focus:outline-none"
-                          />
-                        ) : (
-                          <div className="text-sm font-semibold text-zinc-100 truncate">
-                            {clip.title}
-                          </div>
-                        )}
-                        <div
-                          title={fullTimestamp}
-                          className="text-xs text-zinc-500 mt-0.5 inline-block cursor-default"
-                        >
-                          {relativeTime}
-                        </div>
+                      <div
+                        title={fullTimestamp}
+                        className="text-xs text-zinc-500 cursor-default truncate"
+                      >
+                        {relativeTime}
                       </div>
 
                       <div
-                        className="flex items-center gap-1 shrink-0"
+                        className="flex items-center gap-1 shrink-0 -mr-1"
                         onClick={(e) => e.stopPropagation()}
                       >
                         <button

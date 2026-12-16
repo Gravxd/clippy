@@ -14,8 +14,39 @@ export interface ReleaseNotes {
 
 export const CHANGELOG: ReleaseNotes[] = [
   {
-    version: "0.1.6",
+    version: "0.1.7",
     date: "Latest",
+    headline: "Window Close & Focus Fixes, Persistent Subtitles & Win Keybinds",
+    changes: [
+      {
+        kind: "fixed",
+        text: "Fixed the window close (X) button after adding the unsaved-changes guard.",
+      },
+      {
+        kind: "fixed",
+        text: "Clippy now reliably raises and focuses its window after finishing an auto-update or waking from a single-instance launch.",
+      },
+      {
+        kind: "fixed",
+        text: "Generated subtitles and styling now save with your clip and trigger the unsaved-changes prompt if you navigate away.",
+      },
+      {
+        kind: "added",
+        text: "Windows key (Win) modifier support in keybind recording (e.g. Win+Alt+S).",
+      },
+      {
+        kind: "improved",
+        text: "Moved Copy and Delete buttons onto the timestamp row on library cards so clip titles never get cut off early.",
+      },
+      {
+        kind: "improved",
+        text: "Resized Stream Deck action list icons to match Elgato's native full-size transparent style (update plugin in the Plugins tab).",
+      },
+    ],
+  },
+  {
+    version: "0.1.6",
+    date: "Previous",
     headline: "Stream Deck Screenshot & Bookmark Keys + Lower Memory Usage",
     changes: [
       {

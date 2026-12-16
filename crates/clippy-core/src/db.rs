@@ -1,3 +1,4 @@
+use crate::subtitles::SubtitleExportPayload;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -38,6 +39,8 @@ pub struct ClipEdits {
     pub track_mutes: HashMap<String, bool>,
     #[serde(default)]
     pub cut_ranges: Vec<CutRange>,
+    #[serde(default)]
+    pub subtitles: Option<SubtitleExportPayload>,
 }
 
 fn default_clip_type() -> String {
