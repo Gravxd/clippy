@@ -1,6 +1,7 @@
 import { useEffect } from "react";
-import { ArrowRight, Sparkles, X } from "lucide-react";
+import { ArrowRight, Sparkles, Star, X } from "lucide-react";
 import { CHANGELOG, compareVersions, type ChangeKind } from "../changelog";
+import { api } from "../api";
 import { ClippyLogo } from "./ClippyLogo";
 
 interface ChangelogModalProps {
@@ -141,7 +142,17 @@ export function ChangelogModal({
         </div>
 
         {/* Footer */}
-        <div className="px-6 py-3.5 border-t border-zinc-800/90 bg-surface-0/40 flex items-center justify-end">
+        <div className="px-6 py-3.5 border-t border-zinc-800/90 bg-surface-0/40 flex items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={() =>
+              api.openExternalUrl("https://github.com/Gravxd/clippy").catch(() => {})
+            }
+            className="text-xs font-medium text-zinc-400 hover:text-amber-300 flex items-center gap-1.5 transition-colors"
+          >
+            <Star className="w-3.5 h-3.5 text-amber-400" />
+            Enjoying Clippy? Star on GitHub
+          </button>
           <button
             type="button"
             onClick={onClose}

@@ -13,6 +13,7 @@ import { Sidebar, type NavTab } from "./components/Sidebar";
 import { ClipLibrary } from "./components/ClipLibrary";
 import { ScreenshotGallery } from "./components/ScreenshotGallery";
 import { ClipEditor } from "./components/ClipEditor";
+import { PluginsView } from "./components/PluginsView";
 import { SettingsView } from "./components/SettingsView";
 import { ConfirmModal } from "./components/ConfirmModal";
 import { ChangelogModal } from "./components/ChangelogModal";
@@ -318,6 +319,8 @@ export function App() {
             onNotify={notify}
             onRequestDelete={(clip) => setPendingDelete(clip)}
           />
+        ) : activeTab === "plugins" ? (
+          <PluginsView onNotify={notify} />
         ) : activeTab === "settings" ? (
           <SettingsView
             config={config}

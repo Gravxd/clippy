@@ -20,6 +20,10 @@ export const CHANGELOG: ReleaseNotes[] = [
     changes: [
       {
         kind: "added",
+        text: "New Plugins tab with 1-click Elgato Stream Deck plugin — includes Take Clip and Record Toggle (with live recording timer on the key).",
+      },
+      {
+        kind: "added",
         text: "Premiere-style Editor Mode — expand any clip into stacked Video + individual Audio tracks with per-track waveforms, live playback meters, middle-section split & cut, and clickable timeline bookmarks.",
       },
       {

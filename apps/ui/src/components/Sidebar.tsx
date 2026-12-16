@@ -3,12 +3,18 @@ import {
   Camera,
   Film,
   Loader2,
+  Puzzle,
   Settings,
   Star,
 } from "lucide-react";
 import type { UpdateState } from "../types";
 
-export type NavTab = "clips" | "screenshots" | "favorites" | "settings";
+export type NavTab =
+  | "clips"
+  | "screenshots"
+  | "favorites"
+  | "plugins"
+  | "settings";
 
 interface SidebarProps {
   activeTab: NavTab;
@@ -45,6 +51,7 @@ export function Sidebar({
     { id: "favorites", label: "Favorites", icon: Star, count: favoriteCount },
   ];
 
+  const pluginsActive = activeTab === "plugins";
   const settingsActive = activeTab === "settings";
 
   return (
@@ -85,6 +92,28 @@ export function Sidebar({
             );
           })}
         </nav>
+
+        <div className="pt-3 space-y-1">
+          <div className="px-3 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+            Integrations
+          </div>
+          <button
+            type="button"
+            onClick={() => onSelectTab("plugins")}
+            className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium transition-all ${
+              pluginsActive
+                ? "bg-accent-soft text-white font-semibold border border-accent/30"
+                : "text-zinc-400 hover:text-zinc-100 hover:bg-surface-2 border border-transparent"
+            }`}
+          >
+            <span className="flex items-center gap-2.5">
+              <Puzzle
+                className={`w-4 h-4 ${pluginsActive ? "text-accent" : "text-zinc-500"}`}
+              />
+              Plugins
+            </span>
+          </button>
+        </div>
       </div>
 
       {/* Bottom: Update status + Settings pinned cleanly */}

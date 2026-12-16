@@ -1,6 +1,6 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import type {
   AppConfig,
   AudioDevice,
@@ -17,6 +17,7 @@ import type {
   RunningApp,
   ScreenshotRecord,
   StorageOverview,
+  StreamDeckStatus,
   SubtitleWord,
   WhisperStatus,
 } from "./types";
@@ -102,6 +103,12 @@ export const api = {
   startDaemon: () => invoke<boolean>("start_daemon"),
   getAppVersion: () => invoke<string>("get_app_version"),
   openLogsFolder: () => invoke<string>("open_logs_folder"),
+  getStreamDeckStatus: () => invoke<StreamDeckStatus>("get_stream_deck_status"),
+  installStreamDeckPlugin: () =>
+    invoke<StreamDeckStatus>("install_stream_deck_plugin"),
+  uninstallStreamDeckPlugin: () =>
+    invoke<StreamDeckStatus>("uninstall_stream_deck_plugin"),
+  restartStreamDeck: () => invoke<boolean>("restart_stream_deck"),
   getUpdateState: () => invoke<import("./types").UpdateState>("get_update_state"),
   checkForUpdates: () => invoke<void>("check_for_updates"),
   installUpdate: () => invoke<void>("install_update"),
@@ -126,6 +133,8 @@ export const api = {
   },
 
   revealInExplorer: (path: string) => revealItemInDir(path),
+
+  openExternalUrl: (url: string) => openUrl(url),
 
   mediaUrl: (filePath: string) => convertFileSrc(filePath),
 };

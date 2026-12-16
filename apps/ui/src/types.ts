@@ -256,6 +256,14 @@ export interface WhisperStatus {
   model_ready: boolean;
 }
 
+export interface StreamDeckStatus {
+  stream_deck_installed: boolean;
+  plugin_installed: boolean;
+  installed_version: string | null;
+  bundled_version: string;
+  plugin_dir: string;
+}
+
 export interface ExportOptions {
   target_size: ExportTargetSize;
   aspect_ratio: AspectRatio;

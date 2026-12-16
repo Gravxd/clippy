@@ -16,6 +16,7 @@ import {
   RotateCcw,
   Search,
   Sparkles,
+  Star,
   Trash2,
   Video,
 } from "lucide-react";
@@ -2130,6 +2131,18 @@ export function SettingsView({
                             What&apos;s New
                           </button>
                         )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            api
+                              .openExternalUrl("https://github.com/Gravxd/clippy")
+                              .catch(() => {})
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-surface-0 hover:bg-amber-400/10 border border-zinc-800 hover:border-amber-400/35 text-[11px] font-medium text-zinc-300 hover:text-amber-300 transition-colors"
+                        >
+                          <Star className="w-3 h-3 text-amber-400" />
+                          Star on GitHub
+                        </button>
                         <span className="text-xs text-zinc-500">
                           · Published by Grav
                         </span>

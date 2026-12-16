@@ -1,3 +1,4 @@
+mod stream_deck;
 mod updater;
 
 use clippy_core::audio_devices::{
@@ -470,6 +471,28 @@ fn start_daemon() -> Result<bool, String> {
 }
 
 #[tauri::command]
+fn get_stream_deck_status() -> stream_deck::StreamDeckStatus {
+    stream_deck::get_status()
+}
+
+#[tauri::command]
+fn install_stream_deck_plugin() -> Result<stream_deck::StreamDeckStatus, String> {
+    stream_deck::install_plugin()
+}
+
+#[tauri::command]
+fn uninstall_stream_deck_plugin() -> Result<stream_deck::StreamDeckStatus, String> {
+    stream_deck::uninstall_plugin()
+}
+
+#[tauri::command]
+async fn restart_stream_deck() -> Result<bool, String> {
+    tokio::task::spawn_blocking(stream_deck::restart_stream_deck_app)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn get_app_version() -> String {
     CURRENT_VERSION.to_string()
 }
@@ -592,6 +615,10 @@ pub fn run() {
             start_daemon,
             get_app_version,
             open_logs_folder,
+            get_stream_deck_status,
+            install_stream_deck_plugin,
+            uninstall_stream_deck_plugin,
+            restart_stream_deck,
             get_update_state,
             check_for_updates,
             install_update,
