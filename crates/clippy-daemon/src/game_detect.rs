@@ -130,6 +130,15 @@ fn inspect_hwnd(hwnd: windows::Win32::Foundation::HWND, config: &AppConfig) -> O
         }
 
         let full_path = String::from_utf16_lossy(&path_buf[..size as usize]);
+        let lower_path = full_path.to_lowercase();
+        // Never treat Windows OS / SystemApps / overlays (e.g. TextInputHost / Windows Input Experience) as games
+        if lower_path.starts_with("c:\\windows\\")
+            || lower_path.contains("\\systemapps\\")
+            || lower_path.contains("\\nvidia corporation\\")
+        {
+            return None;
+        }
+
         let process_name = Path::new(&full_path)
             .file_name()
             .and_then(|n| n.to_str())
@@ -137,6 +146,30 @@ fn inspect_hwnd(hwnd: windows::Win32::Foundation::HWND, config: &AppConfig) -> O
             .to_string();
 
         let lower = process_name.to_lowercase();
+        const ALWAYS_IGNORE: &[&str] = &[
+            "textinputhost.exe",
+            "shellexperiencehost.exe",
+            "startmenuexperiencehost.exe",
+            "searchhost.exe",
+            "applicationframehost.exe",
+            "lockapp.exe",
+            "gamebar.exe",
+            "nvidia overlay.exe",
+            "clippy-ui.exe",
+            "clippy-background.exe",
+            "clippy-daemon.exe",
+            "medal.exe",
+            "medalencoder.exe",
+            "discord.exe",
+            "t3 code.exe",
+            "t3 code (beta).exe",
+            "t3-code.exe",
+            "explorer.exe",
+        ];
+        if ALWAYS_IGNORE.contains(&lower.as_str()) {
+            return None;
+        }
+
         let is_ignored = config
             .games
             .ignored_executables

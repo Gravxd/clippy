@@ -4,6 +4,74 @@ use std::fs;
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisplayInfo {
+    pub id: String,
+    pub name: String,
+    pub width: i32,
+    pub height: i32,
+    pub is_primary: bool,
+}
+
+#[cfg(windows)]
+pub fn list_displays() -> Result<Vec<DisplayInfo>> {
+    use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    };
+
+    const MONITORINFOF_PRIMARY: u32 = 1;
+
+    unsafe extern "system" fn cb(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let list = &mut *(lparam.0 as *mut Vec<DisplayInfo>);
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _).as_bool() {
+            let nul = info
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.szDevice.len());
+            let device = String::from_utf16_lossy(&info.szDevice[..nul]);
+            let r = info.monitorInfo.rcMonitor;
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
+            let idx = list.len() + 1;
+            list.push(DisplayInfo {
+                id: device,
+                name: format!("Display {idx} · {w}×{h}"),
+                width: w,
+                height: h,
+                is_primary,
+            });
+        }
+        BOOL(1)
+    }
+
+    let mut displays: Vec<DisplayInfo> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(cb),
+            LPARAM(&mut displays as *mut _ as isize),
+        );
+    }
+    displays.sort_by(|a, b| b.is_primary.cmp(&a.is_primary).then(a.name.cmp(&b.name)));
+    Ok(displays)
+}
+
+#[cfg(not(windows))]
+pub fn list_displays() -> Result<Vec<DisplayInfo>> {
+    Ok(Vec::new())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriveInfo {
     pub letter: String,
     pub label: String,

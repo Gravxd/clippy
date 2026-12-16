@@ -18,7 +18,9 @@ import {
 import type {
   AppConfig,
   AudioDevice,
+  DisplayInfo,
   DriveInfo,
+  GameOverride,
   ResourceEstimate,
   RunningApp,
   StorageOverview,
@@ -101,9 +103,14 @@ export function SettingsView({
   const [draft, setDraft] = useState<AppConfig>(initial);
   const [estimate, setEstimate] = useState<ResourceEstimate | null>(null);
   const [storage, setStorage] = useState<StorageOverview | null>(null);
+  const [displays, setDisplays] = useState<DisplayInfo[]>([]);
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [runningApps, setRunningApps] = useState<RunningApp[]>([]);
   const [newGameApp, setNewGameApp] = useState("");
+  const [ovExe, setOvExe] = useState("");
+  const [ovRes, setOvRes] = useState<AppConfig["capture"]["resolution"]>("p1080");
+  const [ovFps, setOvFps] = useState<number>(60);
+  const [ovDur, setOvDur] = useState<number>(60);
   const [savedVisible, setSavedVisible] = useState(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -123,6 +130,7 @@ export function SettingsView({
   }, [draft.storage.clips_dir]);
 
   useEffect(() => {
+    api.getDisplays().then(setDisplays).catch(() => {});
     api.getAudioDevices().then(setDevices).catch(() => {});
     api.getRunningApps().then(setRunningApps).catch(() => {});
   }, []);
@@ -226,7 +234,7 @@ export function SettingsView({
           {/* CAPTURE */}
           {showSection("capture") &&
             matchesSearch(
-              "capture quality resolution fps bitrate format 720p 1080p duration length cursor sound notification alert"
+              "capture quality resolution fps bitrate format 720p 1080p duration length cursor sound notification alert display monitor desktop screen"
             ) && (
               <section className="space-y-5">
                 <div className="text-center pb-2">
@@ -444,6 +452,37 @@ export function SettingsView({
                   )}
                 </div>
 
+                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 flex items-center justify-between gap-4">
+                  <div>
+                    <div className="text-xs font-semibold text-zinc-100">
+                      Desktop Capture Display
+                    </div>
+                    <div className="text-xs text-zinc-400 mt-0.5">
+                      Used when no game is running (falls back to Desktop automatically).
+                    </div>
+                  </div>
+                  <Select
+                    className="w-64"
+                    value={draft.capture.display_id ?? ""}
+                    onChange={(val) =>
+                      persist({
+                        ...draft,
+                        capture: {
+                          ...draft.capture,
+                          display_id: val ? val : null,
+                        },
+                      })
+                    }
+                    options={[
+                      { value: "", label: "Windows Primary Display (Default)" },
+                      ...displays.map((d) => ({
+                        value: d.id,
+                        label: d.is_primary ? `${d.name} (Primary)` : d.name,
+                      })),
+                    ]}
+                  />
+                </div>
+
                 <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 divide-y divide-zinc-800/70">
                   {[
                     {
@@ -587,7 +626,7 @@ export function SettingsView({
 
           {/* HOTKEYS */}
           {showSection("hotkeys") &&
-            matchesSearch("hotkey keybind shortcut save clip bookmark long recording hold tap") && (
+            matchesSearch("hotkey keybind shortcut save clip bookmark long recording hold tap screenshot controller gamepad xbox") && (
               <section className="space-y-4">
                 <div className="text-center pb-2">
                   <div className="w-11 h-11 rounded-2xl bg-accent-soft border border-accent/25 text-accent flex items-center justify-center mx-auto mb-3">
@@ -653,6 +692,18 @@ export function SettingsView({
                 </div>
 
                 <KeybindRecorder
+                  label="Take Screenshot"
+                  description="Captures a full-resolution lossless PNG into your Screenshots tab (unset by default)"
+                  value={draft.hotkeys.take_screenshot ?? ""}
+                  onChange={(take_screenshot) =>
+                    persist({
+                      ...draft,
+                      hotkeys: { ...draft.hotkeys, take_screenshot },
+                    })
+                  }
+                />
+
+                <KeybindRecorder
                   label="Bookmark Moment"
                   description="Drops a marker on your clip timeline"
                   value={draft.hotkeys.bookmark_moment}
@@ -663,6 +714,37 @@ export function SettingsView({
                     })
                   }
                 />
+
+                {/* Controller / Gamepad Shortcut (XInput — unset by default) */}
+                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 flex items-center justify-between gap-4">
+                  <div>
+                    <div className="text-sm font-semibold text-zinc-100">
+                      Controller Clip Shortcut
+                    </div>
+                    <div className="text-xs text-zinc-400 mt-0.5">
+                      Save a clip directly from your Xbox / XInput controller (unset by default)
+                    </div>
+                  </div>
+                  <Select
+                    className="w-52"
+                    value={draft.hotkeys.controller_save_clip ?? ""}
+                    onChange={(controller_save_clip) =>
+                      persist({
+                        ...draft,
+                        hotkeys: { ...draft.hotkeys, controller_save_clip },
+                      })
+                    }
+                    options={[
+                      { value: "", label: "Not set (Disabled)" },
+                      { value: "LB+RB+Back", label: "LB + RB + Back" },
+                      { value: "LB+RB+Start", label: "LB + RB + Start" },
+                      { value: "LT+RT+Back", label: "LT + RT + Back" },
+                      { value: "Back+Y", label: "Back + Y" },
+                      { value: "Back+X", label: "Back + X" },
+                      { value: "LB+Back", label: "LB + Back" },
+                    ]}
+                  />
+                </div>
               </section>
             )}
 
@@ -790,7 +872,7 @@ export function SettingsView({
 
           {/* GAMES */}
           {showSection("games") &&
-            matchesSearch("games apps auto detect custom exe") && (
+            matchesSearch("games apps auto detect custom exe override quality resolution fps duration") && (
               <section className="space-y-4">
                 <h2 className="font-brand-black text-lg text-white">
                   Game Detection
@@ -871,6 +953,129 @@ export function SettingsView({
                         });
                       }}
                       className="px-3.5 py-2 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-700 text-xs font-semibold text-white flex items-center gap-1"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> Add
+                    </button>
+                  </div>
+                </div>
+
+                {/* Per-Game Quality & Duration Overrides */}
+                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-4">
+                  <div>
+                    <div className="text-sm font-semibold text-zinc-100">
+                      Per-Game Quality Overrides
+                    </div>
+                    <div className="text-xs text-zinc-400 mt-0.5">
+                      Override resolution, framerate, or clip length for specific games while keeping your global default for everything else.
+                    </div>
+                  </div>
+
+                  {(draft.games.overrides ?? []).length > 0 && (
+                    <div className="space-y-2">
+                      {(draft.games.overrides ?? []).map((ov: GameOverride) => (
+                        <div
+                          key={ov.process_name}
+                          className="flex items-center justify-between gap-3 rounded-xl bg-surface-0/80 border border-zinc-800 px-3.5 py-2.5"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-zinc-100 truncate">
+                              {ov.display_name}
+                            </div>
+                            <div className="text-[11px] text-zinc-400">
+                              {ov.process_name} ·{" "}
+                              {ov.resolution === "native"
+                                ? "Native"
+                                : `${ov.resolution.replace("p", "")}p`}{" "}
+                              · {ov.fps}fps ·{" "}
+                              {formatLengthLabel(ov.replay_duration_secs)}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              persist({
+                                ...draft,
+                                games: {
+                                  ...draft.games,
+                                  overrides: (
+                                    draft.games.overrides ?? []
+                                  ).filter(
+                                    (x) => x.process_name !== ov.process_name
+                                  ),
+                                },
+                              })
+                            }
+                            className="p-1.5 rounded-lg text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 md:grid-cols-[1.5fr_1fr_1fr_1fr_auto] gap-2 items-center">
+                    <input
+                      list="running-apps-list"
+                      placeholder="Game exe (e.g. RocketLeague.exe)"
+                      value={ovExe}
+                      onChange={(e) => setOvExe(e.target.value)}
+                      className="bg-surface-0 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-accent"
+                    />
+                    <Select
+                      value={ovRes}
+                      onChange={setOvRes}
+                      options={[
+                        { value: "p720", label: "720p" },
+                        { value: "p1080", label: "1080p" },
+                        { value: "p1440", label: "1440p" },
+                        { value: "native", label: "Native" },
+                      ]}
+                    />
+                    <Select
+                      value={ovFps}
+                      onChange={setOvFps}
+                      options={[
+                        { value: 30, label: "30 fps" },
+                        { value: 60, label: "60 fps" },
+                        { value: 120, label: "120 fps" },
+                      ]}
+                    />
+                    <Select
+                      value={ovDur}
+                      onChange={setOvDur}
+                      options={DURATIONS.map((d) => ({
+                        value: d.secs,
+                        label: d.label,
+                      }))}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const clean = ovExe.trim();
+                        if (!clean) return;
+                        const nextOv: GameOverride = {
+                          process_name: clean,
+                          display_name: clean.replace(/\.exe$/i, ""),
+                          resolution: ovRes,
+                          fps: ovFps,
+                          replay_duration_secs: ovDur,
+                          bitrate_kbps: recommendedBitrateKbps(ovRes, ovFps),
+                        };
+                        const existing = (draft.games.overrides ?? []).filter(
+                          (x) =>
+                            x.process_name.toLowerCase() !== clean.toLowerCase()
+                        );
+                        setOvExe("");
+                        persist({
+                          ...draft,
+                          games: {
+                            ...draft.games,
+                            overrides: [...existing, nextOv],
+                          },
+                        });
+                      }}
+                      className="px-3.5 py-2.5 rounded-xl bg-accent hover:bg-accent-hover text-xs font-semibold text-white flex items-center justify-center gap-1"
                     >
                       <Plus className="w-3.5 h-3.5" /> Add
                     </button>

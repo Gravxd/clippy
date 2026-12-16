@@ -1,10 +1,13 @@
 use crate::config::AppConfig;
-use crate::db::{AudioTrackKind, ClipEdits, ClipRecord};
+use crate::db::{AudioTrackKind, AudioTrackMeta, ClipEdits, ClipRecord, ClippyDb};
 use anyhow::{bail, Context, Result};
+use chrono::Local;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, File};
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use uuid::Uuid;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -21,9 +24,20 @@ pub enum ExportTargetSize {
     Discord50Mb,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AspectRatio {
+    #[default]
+    Original,
+    Vertical9x16,
+    Square1x1,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportOptions {
     pub target_size: ExportTargetSize,
+    #[serde(default)]
+    pub aspect_ratio: AspectRatio,
     pub copy_to_clipboard: bool,
     pub output_path: Option<PathBuf>,
 }
@@ -333,10 +347,19 @@ pub fn export_edited_clip(
     }
 
     let is_trimmed = start > 0.05 || (clip.duration_secs - end) > 0.05;
+    let crop_vf: Option<&str> = match options.aspect_ratio {
+        AspectRatio::Original => None,
+        AspectRatio::Vertical9x16 => Some("crop=trunc(ih*9/16/2)*2:ih,scale=720:1280"),
+        AspectRatio::Square1x1 => Some("crop=trunc(min(iw\\,ih)/2)*2:trunc(min(iw\\,ih)/2)*2,scale=1080:1080"),
+    };
     let audio_kbps = if has_audio { 128u32 } else { 0u32 };
 
+    if let Some(vf) = crop_vf {
+        cmd.args(["-vf", vf]);
+    }
+
     match options.target_size {
-        ExportTargetSize::Original if !is_trimmed => {
+        ExportTargetSize::Original if !is_trimmed && crop_vf.is_none() => {
             // Fast path: video stream-copy (instant, zero quality loss)
             cmd.args(["-c:v", "copy"]);
         }
@@ -405,6 +428,169 @@ pub fn export_edited_clip(
         file_size_bytes: size,
         copied_to_clipboard: copied,
     })
+}
+
+/// Encodes a tight-packed BGRA8 frame directly to a lossless PNG file in pure Rust.
+pub fn save_bgra_png(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let expected = (width as usize) * (height as usize) * 4;
+    if bgra.len() < expected {
+        bail!("BGRA buffer too small for {}x{}", width, height);
+    }
+
+    let mut rgba = Vec::with_capacity(expected);
+    for px in bgra[..expected].chunks_exact(4) {
+        rgba.push(px[2]); // R
+        rgba.push(px[1]); // G
+        rgba.push(px[0]); // B
+        rgba.push(255);   // opaque A
+    }
+
+    let file = File::create(path)?;
+    let w = BufWriter::new(file);
+    let mut encoder = png::Encoder::new(w, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&rgba)?;
+    Ok(())
+}
+
+/// Stitches 2 or more clips into a single seamless MP4 montage and registers it in SQLite.
+pub fn stitch_clips(clips: &[ClipRecord], title: &str, config: &AppConfig) -> Result<ClipRecord> {
+    if clips.len() < 2 {
+        bail!("select at least 2 clips to stitch");
+    }
+
+    let first = &clips[0];
+    let target_w = first.width.max(1280);
+    let target_h = first.height.max(720);
+    let target_fps = first.fps.max(30);
+
+    let now = Local::now();
+    let stamp = now.format("%Y-%m-%d_%H-%M-%S").to_string();
+    let clean_title = if title.trim().is_empty() {
+        format!("Montage — {}", now.format("%b %d %H:%M"))
+    } else {
+        title.trim().to_string()
+    };
+
+    let out_dir = config.clip_output_dir("Montages");
+    fs::create_dir_all(&out_dir)?;
+    let out_mp4 = out_dir.join(format!("Montage_{stamp}.mp4"));
+
+    let ffmpeg = find_ffmpeg();
+    let mut cmd = new_hidden_cmd(&ffmpeg);
+    cmd.arg("-y");
+
+    for c in clips {
+        let s = c.edits.trim_start.max(0.0);
+        let e = c
+            .edits
+            .trim_end
+            .unwrap_or(c.duration_secs)
+            .min(c.duration_secs)
+            .max(s + 0.1);
+        cmd.args(["-ss", &format!("{s:.3}"), "-to", &format!("{e:.3}"), "-i", &c.file_path]);
+    }
+
+    let mut filter = String::new();
+    let mut concat_inputs = String::new();
+    let mut total_dur = 0.0f64;
+
+    for (i, c) in clips.iter().enumerate() {
+        let s = c.edits.trim_start.max(0.0);
+        let e = c
+            .edits
+            .trim_end
+            .unwrap_or(c.duration_secs)
+            .min(c.duration_secs)
+            .max(s + 0.1);
+        total_dur += e - s;
+        filter.push_str(&format!(
+            "[{i}:v:0]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,fps={target_fps},setsar=1[v{i}];[{i}:a:0]aformat=sample_rates=48000:channel_layouts=stereo[a{i}];"
+        ));
+        concat_inputs.push_str(&format!("[v{i}][a{i}]"));
+    }
+    filter.push_str(&format!(
+        "{concat_inputs}concat=n={}:v=1:a=1[vout][aout]",
+        clips.len()
+    ));
+
+    cmd.args([
+        "-filter_complex",
+        &filter,
+        "-map",
+        "[vout]",
+        "-map",
+        "[aout]",
+        "-c:v",
+        "h264_nvenc",
+        "-preset",
+        "p4",
+        "-cq",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "160k",
+        "-movflags",
+        "+faststart",
+    ]);
+    cmd.arg(&out_mp4);
+
+    let output = cmd.output().context("failed running ffmpeg stitch")?;
+    if !output.status.success() {
+        bail!(
+            "ffmpeg stitch failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let clip_id = Uuid::new_v4().to_string();
+    let size = fs::metadata(&out_mp4)?.len();
+    let thumb_path = AppConfig::cache_dir()
+        .join("thumbs")
+        .join(format!("{clip_id}.jpg"));
+    let thumbnail_path = generate_thumbnail(&out_mp4, &thumb_path)
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+
+    let record = ClipRecord {
+        id: clip_id,
+        title: clean_title,
+        game_name: first.game_name.clone(),
+        process_name: first.process_name.clone(),
+        file_path: out_mp4.to_string_lossy().to_string(),
+        thumbnail_path,
+        created_at: now.to_rfc3339(),
+        duration_secs: (total_dur * 10.0).round() / 10.0,
+        file_size_bytes: size,
+        width: target_w,
+        height: target_h,
+        fps: target_fps,
+        codec: "h264".to_string(),
+        favorite: false,
+        tags: vec!["montage".to_string()],
+        tracks: vec![AudioTrackMeta {
+            id: "mix".to_string(),
+            stream_index: 0,
+            label: "Full Mix".to_string(),
+            kind: AudioTrackKind::Mix,
+            process_name: None,
+        }],
+        edits: ClipEdits::default(),
+        bookmarks: Vec::new(),
+    };
+
+    let db = ClippyDb::open(&AppConfig::db_path())?;
+    db.insert_clip(&record)?;
+    Ok(record)
 }
 
 #[cfg(windows)]

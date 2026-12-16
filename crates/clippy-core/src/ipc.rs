@@ -20,6 +20,8 @@ pub struct DaemonStatus {
     pub encoder_name: String,
     pub last_clip_id: Option<String>,
     pub last_clip_at: Option<String>,
+    #[serde(default)]
+    pub last_screenshot_id: Option<String>,
     pub last_error: Option<String>,
 }
 
@@ -40,6 +42,7 @@ impl Default for DaemonStatus {
             encoder_name: "Offline".to_string(),
             last_clip_id: None,
             last_clip_at: None,
+            last_screenshot_id: None,
             last_error: None,
         }
     }
@@ -49,6 +52,7 @@ impl Default for DaemonStatus {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonCommand {
     SaveClip,
+    TakeScreenshot,
     ToggleLongRecording,
     TogglePause,
     ToggleMicMute,

@@ -7,11 +7,13 @@ import type {
   ClipEdits,
   ClipRecord,
   DaemonStatus,
+  DisplayInfo,
   ExportOptions,
   ExportResult,
   ExtractedTrackFile,
   ResourceEstimate,
   RunningApp,
+  ScreenshotRecord,
   StorageOverview,
 } from "./types";
 
@@ -22,6 +24,7 @@ export const api = {
     invoke<ResourceEstimate>("estimate_resources", { config }),
   getStorageOverview: (clipsDir?: string) =>
     invoke<StorageOverview>("get_storage_overview", { clipsDir: clipsDir ?? null }),
+  getDisplays: () => invoke<DisplayInfo[]>("get_displays"),
   getAudioDevices: () => invoke<AudioDevice[]>("get_audio_devices"),
   getRunningApps: () => invoke<RunningApp[]>("get_running_apps"),
   listClips: () => invoke<ClipRecord[]>("list_clips"),
@@ -38,6 +41,14 @@ export const api = {
     invoke<ExtractedTrackFile[]>("prepare_clip_audio_tracks", { clipId }),
   exportClip: (clipId: string, edits: ClipEdits, options: ExportOptions) =>
     invoke<ExportResult>("export_clip", { clipId, edits, options }),
+  listScreenshots: () => invoke<ScreenshotRecord[]>("list_screenshots"),
+  renameScreenshot: (id: string, title: string) =>
+    invoke<void>("rename_screenshot", { id, title }),
+  toggleScreenshotFavorite: (id: string, favorite: boolean) =>
+    invoke<void>("toggle_screenshot_favorite", { id, favorite }),
+  deleteScreenshot: (id: string) => invoke<boolean>("delete_screenshot", { id }),
+  stitchSelectedClips: (clipIds: string[], title: string) =>
+    invoke<ClipRecord>("stitch_selected_clips", { clipIds, title }),
   copyClipToClipboard: (filePath: string) =>
     invoke<void>("copy_clip_to_clipboard", { filePath }),
   getDaemonStatus: () => invoke<DaemonStatus>("get_daemon_status"),

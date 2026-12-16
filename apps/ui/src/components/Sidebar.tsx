@@ -1,5 +1,6 @@
 import {
   ArrowDownCircle,
+  Camera,
   Film,
   Gamepad2,
   Loader2,
@@ -13,7 +14,7 @@ import {
 import type { DaemonStatus, UpdateState } from "../types";
 import { ClippyLogo } from "./ClippyLogo";
 
-export type NavTab = "clips" | "favorites" | "settings";
+export type NavTab = "clips" | "screenshots" | "favorites" | "settings";
 
 interface SidebarProps {
   activeTab: NavTab;
@@ -26,6 +27,7 @@ interface SidebarProps {
   onStartDaemon: () => void;
   onInstallUpdate: () => void;
   clipCount: number;
+  screenshotCount: number;
   favoriteCount: number;
 }
 
@@ -40,6 +42,7 @@ export function Sidebar({
   onStartDaemon,
   onInstallUpdate,
   clipCount,
+  screenshotCount,
   favoriteCount,
 }: SidebarProps) {
   const navItems: {
@@ -49,6 +52,12 @@ export function Sidebar({
     count?: number;
   }[] = [
     { id: "clips", label: "All Clips", icon: Film, count: clipCount },
+    {
+      id: "screenshots",
+      label: "Screenshots",
+      icon: Camera,
+      count: screenshotCount,
+    },
     { id: "favorites", label: "Favorites", icon: Star, count: favoriteCount },
     { id: "settings", label: "Settings", icon: Settings },
   ];

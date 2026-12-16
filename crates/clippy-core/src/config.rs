@@ -72,6 +72,8 @@ pub struct CaptureSettings {
     pub save_sound: bool,
     #[serde(default = "default_true")]
     pub show_clip_notification: bool,
+    #[serde(default)]
+    pub display_id: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -92,6 +94,7 @@ impl Default for CaptureSettings {
             capture_mode: CaptureMode::ActiveGame,
             save_sound: true,
             show_clip_notification: true,
+            display_id: None,
         }
     }
 }
@@ -158,6 +161,10 @@ pub struct HotkeySettings {
     pub long_recording: String,
     #[serde(default)]
     pub long_recording_mode: HotkeyTriggerMode,
+    #[serde(default)]
+    pub take_screenshot: String,
+    #[serde(default)]
+    pub controller_save_clip: String,
 }
 
 impl Default for HotkeySettings {
@@ -168,6 +175,8 @@ impl Default for HotkeySettings {
             bookmark_moment: "F9".to_string(),
             long_recording: String::new(),
             long_recording_mode: HotkeyTriggerMode::Hold,
+            take_screenshot: String::new(),
+            controller_save_clip: String::new(),
         }
     }
 }
@@ -193,9 +202,21 @@ impl Default for StorageSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameOverride {
+    pub process_name: String,
+    pub display_name: String,
+    pub resolution: Resolution,
+    pub fps: u32,
+    pub replay_duration_secs: u32,
+    pub bitrate_kbps: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameSettings {
     pub ignored_executables: Vec<String>,
     pub custom_game_executables: Vec<String>,
+    #[serde(default)]
+    pub overrides: Vec<GameOverride>,
 }
 
 impl Default for GameSettings {
@@ -235,6 +256,7 @@ impl Default for GameSettings {
                 "Medal.exe".to_string(),
             ],
             custom_game_executables: Vec::new(),
+            overrides: Vec::new(),
         }
     }
 }
@@ -388,6 +410,40 @@ impl AppConfig {
             self.storage.clips_dir.join(safe.trim())
         } else {
             self.storage.clips_dir.clone()
+        }
+    }
+
+    pub fn screenshots_output_dir(&self, game_name: &str) -> PathBuf {
+        let base = self.storage.clips_dir.join("Screenshots");
+        if self.storage.organize_by_game && !game_name.trim().is_empty() {
+            let safe: String = game_name
+                .chars()
+                .map(|c| match c {
+                    '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+                    _ => c,
+                })
+                .collect();
+            base.join(safe.trim())
+        } else {
+            base
+        }
+    }
+
+    pub fn effective_capture_for_process(&self, process_name: &str) -> CaptureSettings {
+        if let Some(ov) = self
+            .games
+            .overrides
+            .iter()
+            .find(|o| o.process_name.eq_ignore_ascii_case(process_name))
+        {
+            let mut c = self.capture.clone();
+            c.resolution = ov.resolution;
+            c.fps = ov.fps;
+            c.replay_duration_secs = ov.replay_duration_secs;
+            c.bitrate_kbps = ov.bitrate_kbps;
+            c
+        } else {
+            self.capture.clone()
         }
     }
 }

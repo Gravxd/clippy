@@ -15,6 +15,7 @@ export interface CaptureSettings {
   capture_mode: CaptureMode;
   save_sound: boolean;
   show_clip_notification: boolean;
+  display_id: string | null;
 }
 
 export interface AudioSettings {
@@ -41,6 +42,17 @@ export interface HotkeySettings {
   bookmark_moment: string;
   long_recording: string;
   long_recording_mode: HotkeyTriggerMode;
+  take_screenshot: string;
+  controller_save_clip: string;
+}
+
+export interface GameOverride {
+  process_name: string;
+  display_name: string;
+  resolution: Resolution;
+  fps: number;
+  replay_duration_secs: number;
+  bitrate_kbps: number;
 }
 
 export interface StorageSettings {
@@ -52,6 +64,7 @@ export interface StorageSettings {
 export interface GameSettings {
   ignored_executables: string[];
   custom_game_executables: string[];
+  overrides: GameOverride[];
 }
 
 export interface AccessibilitySettings {
@@ -77,6 +90,14 @@ export interface ResourceEstimate {
   ram_buffer_mb: number;
   clip_file_mb: number;
   audio_tracks: number;
+}
+
+export interface DisplayInfo {
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  is_primary: boolean;
 }
 
 export interface DriveInfo {
@@ -154,6 +175,21 @@ export interface ExtractedTrackFile {
   file_path: string;
 }
 
+export interface ScreenshotRecord {
+  id: string;
+  title: string;
+  game_name: string;
+  process_name: string;
+  file_path: string;
+  created_at: string;
+  file_size_bytes: number;
+  width: number;
+  height: number;
+  favorite: boolean;
+}
+
+export type AspectRatio = "original" | "vertical9x16" | "square1x1";
+
 export type ExportTargetSize =
   | "original"
   | "discord10_mb"
@@ -162,6 +198,7 @@ export type ExportTargetSize =
 
 export interface ExportOptions {
   target_size: ExportTargetSize;
+  aspect_ratio: AspectRatio;
   copy_to_clipboard: boolean;
   output_path: string | null;
 }
@@ -201,5 +238,6 @@ export interface DaemonStatus {
   encoder_name: string;
   last_clip_id: string | null;
   last_clip_at: string | null;
+  last_screenshot_id: string | null;
   last_error: string | null;
 }

@@ -7,10 +7,11 @@ pub mod storage;
 
 pub use audio_devices::{AudioDevice, AudioDeviceKind, RunningApp};
 pub use config::{
-    AppConfig, AudioSettings, CaptureMode, CaptureSettings, Codec, HotkeySettings,
-    HotkeyTriggerMode, QualityPreset, Resolution, ResourceEstimate, StorageSettings,
+    AccessibilitySettings, AppConfig, AudioSettings, CaptureMode, CaptureSettings, Codec,
+    GameOverride, HotkeySettings, HotkeyTriggerMode, QualityPreset, Resolution, ResourceEstimate,
+    StorageSettings,
 };
-pub use db::{AudioTrackKind, AudioTrackMeta, ClipEdits, ClipRecord, ClippyDb};
+pub use db::{AudioTrackKind, AudioTrackMeta, ClipEdits, ClipRecord, ClippyDb, ScreenshotRecord};
 pub use ipc::{DaemonCommand, DaemonStatus, DAEMON_IPC_ADDR};
-pub use media::{ExportOptions, ExportResult, ExportTargetSize};
-pub use storage::DriveInfo;
+pub use media::{AspectRatio, ExportOptions, ExportResult, ExportTargetSize};
+pub use storage::{list_displays, DisplayInfo, DriveInfo};

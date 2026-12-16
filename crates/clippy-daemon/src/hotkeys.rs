@@ -8,6 +8,7 @@ use tracing::{info, warn};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyAction {
     SaveClip,
+    TakeScreenshot,
     ToggleLongRecording,
     BookmarkMoment,
 }
@@ -167,6 +168,17 @@ pub fn spawn_hotkey_thread(
             info!(
                 "listening for global keybind [long_recording] = {} ({:?})",
                 hotkeys.long_recording, hotkeys.long_recording_mode
+            );
+            bindings.push(b);
+        }
+        if let Some(b) = parse_hotkey(
+            &hotkeys.take_screenshot,
+            HotkeyTriggerMode::Tap,
+            HotkeyAction::TakeScreenshot,
+        ) {
+            info!(
+                "listening for global keybind [take_screenshot] = {}",
+                hotkeys.take_screenshot
             );
             bindings.push(b);
         }

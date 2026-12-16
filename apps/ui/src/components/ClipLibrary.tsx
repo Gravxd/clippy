@@ -2,16 +2,20 @@ import { useMemo, useRef, useState } from "react";
 import {
   Bell,
   BellOff,
+  Check,
   Copy,
   Film,
   FolderOpen,
   Gamepad2,
+  Layers,
+  Loader2,
   Pencil,
   Play,
   Search,
   Star,
   Trash2,
   Volume2,
+  X,
 } from "lucide-react";
 import type { ClipRecord } from "../types";
 import { api, formatBytes, formatDuration } from "../api";
@@ -28,6 +32,7 @@ interface ClipLibraryProps {
   onToggleFavorite: (clip: ClipRecord) => void;
   onDeleteClip: (clip: ClipRecord) => void;
   onCopyClip: (clip: ClipRecord) => void;
+  onStitchClips: (clipIds: string[]) => Promise<void>;
 }
 
 export function ClipLibrary({
@@ -41,9 +46,13 @@ export function ClipLibrary({
   onToggleFavorite,
   onDeleteClip,
   onCopyClip,
+  onStitchClips,
 }: ClipLibraryProps) {
   const [query, setQuery] = useState("");
   const [selectedGame, setSelectedGame] = useState<string>("All");
+  const [stitchMode, setStitchMode] = useState(false);
+  const [stitchIds, setStitchIds] = useState<string[]>([]);
+  const [stitching, setStitching] = useState(false);
   const [menu, setMenu] = useState<{
     x: number;
     y: number;
@@ -175,6 +184,31 @@ export function ClipLibrary({
             />
           </div>
 
+          {clips.length >= 2 && (
+            <button
+              type="button"
+              onClick={() => {
+                setStitchMode((m) => !m);
+                setStitchIds([]);
+              }}
+              className={`px-3 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition-all ${
+                stitchMode
+                  ? "bg-accent text-white border-accent"
+                  : "bg-surface-1 border-zinc-800 text-zinc-300 hover:text-white hover:border-zinc-700"
+              }`}
+            >
+              {stitchMode ? (
+                <>
+                  <X className="w-3.5 h-3.5" /> Cancel Stitch
+                </>
+              ) : (
+                <>
+                  <Layers className="w-3.5 h-3.5 text-accent" /> Stitch Clips
+                </>
+              )}
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onToggleNotifications}
@@ -243,6 +277,38 @@ export function ClipLibrary({
         </div>
       )}
 
+      {/* Stitch Selection Banner */}
+      {stitchMode && (
+        <div className="px-7 py-3 bg-accent-soft border-b border-accent/30 flex items-center justify-between gap-4 shrink-0">
+          <div className="text-xs text-zinc-200">
+            <strong>Stitch Montage Mode:</strong> Click 2 or more clips in the
+            order you want to combine them ({stitchIds.length} selected).
+          </div>
+          <button
+            type="button"
+            disabled={stitchIds.length < 2 || stitching}
+            onClick={async () => {
+              setStitching(true);
+              try {
+                await onStitchClips(stitchIds);
+                setStitchMode(false);
+                setStitchIds([]);
+              } finally {
+                setStitching(false);
+              }
+            }}
+            className="px-4 py-1.5 rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5"
+          >
+            {stitching ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Check className="w-3.5 h-3.5" />
+            )}
+            {stitching ? "Creating Montage..." : `Stitch ${stitchIds.length} Clips`}
+          </button>
+        </div>
+      )}
+
       {/* Grid */}
       <div className="flex-1 overflow-y-auto p-7">
         {filtered.length === 0 ? (
@@ -266,16 +332,33 @@ export function ClipLibrary({
                 (t) => t.kind !== "mix"
               ).length;
               const isRenaming = renamingId === clip.id;
+              const stitchOrder = stitchIds.indexOf(clip.id);
+              const isSelectedForStitch = stitchOrder >= 0;
 
               return (
                 <div
                   key={clip.id}
-                  onClick={() => !isRenaming && onOpenClip(clip)}
+                  onClick={() => {
+                    if (isRenaming) return;
+                    if (stitchMode) {
+                      setStitchIds((prev) =>
+                        prev.includes(clip.id)
+                          ? prev.filter((id) => id !== clip.id)
+                          : [...prev, clip.id]
+                      );
+                    } else {
+                      onOpenClip(clip);
+                    }
+                  }}
                   onContextMenu={(e) => {
                     e.preventDefault();
                     setMenu({ x: e.clientX, y: e.clientY, clip });
                   }}
-                  className="group rounded-2xl bg-surface-1 border border-zinc-800/90 hover:border-accent/60 overflow-hidden cursor-pointer transition-all hover:-translate-y-0.5 hover:shadow-xl hover:shadow-black/40"
+                  className={`group rounded-2xl bg-surface-1 border overflow-hidden cursor-pointer transition-all hover:-translate-y-0.5 hover:shadow-xl hover:shadow-black/40 ${
+                    isSelectedForStitch
+                      ? "border-accent ring-2 ring-accent/40"
+                      : "border-zinc-800/90 hover:border-accent/60"
+                  }`}
                 >
                   {/* Thumbnail */}
                   <div className="relative aspect-video bg-surface-0 overflow-hidden">
@@ -300,6 +383,11 @@ export function ClipLibrary({
                     </div>
 
                     <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5">
+                      {stitchMode && isSelectedForStitch && (
+                        <span className="w-6 h-6 rounded-full bg-accent text-white text-xs font-bold flex items-center justify-center shadow-lg">
+                          {stitchOrder + 1}
+                        </span>
+                      )}
                       <span className="px-2 py-0.5 rounded-md bg-black/70 backdrop-blur text-xs font-semibold text-zinc-100">
                         {clip.game_name}
                       </span>

@@ -5,6 +5,7 @@ mod buffer;
 mod capture;
 mod encoder;
 mod game_detect;
+mod gamepad;
 mod hotkeys;
 mod notify;
 mod tray;
@@ -13,12 +14,17 @@ use anyhow::Result;
 use audio::{start_multi_track_audio, MultiTrackAudioHandle};
 use buffer::{save_snapshot_to_clip, ReplayBuffer};
 use capture::{start_wgc_capture, CaptureSessionHandle};
+use chrono::Local;
 use clippy_core::config::{AppConfig, CaptureMode};
+use clippy_core::db::{ClippyDb, ScreenshotRecord};
 use clippy_core::ipc::{DaemonCommand, DaemonStatus, DAEMON_IPC_ADDR};
+use clippy_core::media::save_bgra_png;
 use crossbeam_channel::unbounded;
 use game_detect::{detect_best_game_target, find_comms_root_pid};
+use gamepad::spawn_gamepad_thread;
 use hotkeys::{spawn_hotkey_thread, HotkeyAction};
-use notify::{play_clip_saved_chime, show_clip_saved_toast};
+use notify::{play_clip_saved_chime, show_clip_saved_toast, show_overlay_toast};
+use uuid::Uuid;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -175,6 +181,11 @@ fn main() -> Result<()> {
 
     let mut hk_stop = Arc::new(AtomicBool::new(false));
     let mut hk_handle = spawn_hotkey_thread(config.hotkeys.clone(), hk_tx.clone(), hk_stop.clone());
+    let mut gp_handle = spawn_gamepad_thread(
+        config.hotkeys.controller_save_clip.clone(),
+        hk_tx.clone(),
+        hk_stop.clone(),
+    );
     let _tray = create_tray(tray_tx);
 
     let mut active_capture: Option<CaptureSessionHandle> = None;
@@ -204,6 +215,7 @@ fn main() -> Result<()> {
         while let Ok(action) = hk_rx.try_recv() {
             let cmd = match action {
                 HotkeyAction::SaveClip => DaemonCommand::SaveClip,
+                HotkeyAction::TakeScreenshot => DaemonCommand::TakeScreenshot,
                 HotkeyAction::ToggleLongRecording => DaemonCommand::ToggleLongRecording,
                 HotkeyAction::BookmarkMoment => DaemonCommand::AddBookmark,
             };
@@ -244,12 +256,13 @@ fn main() -> Result<()> {
                             s.output_height,
                         )
                     };
-                    if let Some(snapshot) = buffer.snapshot(cfg.capture.replay_duration_secs) {
+                    let eff_cap = cfg.effective_capture_for_process(&proc_name);
+                    if let Some(snapshot) = buffer.snapshot(eff_cap.replay_duration_secs) {
                         if cfg.capture.save_sound {
                             play_clip_saved_chime();
                         }
                         if cfg.capture.show_clip_notification {
-                            show_clip_saved_toast(game.clone(), cfg.capture.replay_duration_secs);
+                            show_clip_saved_toast(game.clone(), eff_cap.replay_duration_secs);
                         }
                         let shared_c = shared.clone();
                         std::thread::spawn(move || {
@@ -260,8 +273,8 @@ fn main() -> Result<()> {
                                 &proc_name,
                                 w,
                                 h,
-                                cfg.capture.fps,
-                                cfg.capture.codec,
+                                eff_cap.fps,
+                                eff_cap.codec,
                             ) {
                                 Ok(rec) => {
                                     let mut s = shared_c.lock();
@@ -277,6 +290,75 @@ fn main() -> Result<()> {
                         });
                     } else {
                         warn!("SaveClip requested, but replay buffer has no keyframe yet");
+                    }
+                }
+                DaemonCommand::TakeScreenshot => {
+                    if let Some(cap) = active_capture.as_ref() {
+                        let (cfg, game, proc_name) = {
+                            let s = shared.lock();
+                            (
+                                s.config.clone(),
+                                s.status
+                                    .active_game
+                                    .clone()
+                                    .unwrap_or_else(|| "Desktop".to_string()),
+                                s.status
+                                    .active_process
+                                    .clone()
+                                    .unwrap_or_else(|| "desktop".to_string()),
+                            )
+                        };
+                        match cap.grab_screenshot() {
+                            Ok(frame) => {
+                                if cfg.capture.save_sound {
+                                    play_clip_saved_chime();
+                                }
+                                if cfg.capture.show_clip_notification {
+                                    show_overlay_toast(
+                                        "Screenshot Saved".to_string(),
+                                        game.clone(),
+                                    );
+                                }
+                                let shared_c = shared.clone();
+                                std::thread::spawn(move || {
+                                    let now = Local::now();
+                                    let stamp = now.format("%Y-%m-%d_%H-%M-%S").to_string();
+                                    let safe: String = game
+                                        .chars()
+                                        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+                                        .collect();
+                                    let out_dir = cfg.screenshots_output_dir(&game);
+                                    let out_png = out_dir.join(format!("{safe}_{stamp}.png"));
+                                    if let Err(e) =
+                                        save_bgra_png(&out_png, frame.width, frame.height, &frame.bgra)
+                                    {
+                                        error!("failed writing screenshot PNG: {e}");
+                                        return;
+                                    }
+                                    let size = std::fs::metadata(&out_png)
+                                        .map(|m| m.len())
+                                        .unwrap_or(0);
+                                    let shot_id = Uuid::new_v4().to_string();
+                                    let record = ScreenshotRecord {
+                                        id: shot_id.clone(),
+                                        title: format!("{game} — {}", now.format("%b %d %H:%M")),
+                                        game_name: game,
+                                        process_name: proc_name,
+                                        file_path: out_png.to_string_lossy().to_string(),
+                                        created_at: now.to_rfc3339(),
+                                        file_size_bytes: size,
+                                        width: frame.width,
+                                        height: frame.height,
+                                        favorite: false,
+                                    };
+                                    if let Ok(db) = ClippyDb::open(&AppConfig::db_path()) {
+                                        let _ = db.insert_screenshot(&record);
+                                    }
+                                    shared_c.lock().status.last_screenshot_id = Some(shot_id);
+                                });
+                            }
+                            Err(e) => warn!("screenshot capture failed: {e}"),
+                        }
                     }
                 }
                 DaemonCommand::ToggleLongRecording => {
@@ -358,12 +440,18 @@ fn main() -> Result<()> {
                         buffer.set_duration_secs(new_cfg.capture.replay_duration_secs);
                         mic_muted.store(new_cfg.audio.mic_muted, Ordering::Relaxed);
 
-                        // Re-register hotkeys
+                        // Re-register hotkeys & controller combo
                         hk_stop.store(true, Ordering::Relaxed);
                         let _ = hk_handle.join();
+                        let _ = gp_handle.join();
                         hk_stop = Arc::new(AtomicBool::new(false));
                         hk_handle = spawn_hotkey_thread(
                             new_cfg.hotkeys.clone(),
+                            hk_tx.clone(),
+                            hk_stop.clone(),
+                        );
+                        gp_handle = spawn_gamepad_thread(
+                            new_cfg.hotkeys.controller_save_clip.clone(),
                             hk_tx.clone(),
                             hk_stop.clone(),
                         );
@@ -423,9 +511,12 @@ fn main() -> Result<()> {
                     }
                     buffer.clear();
 
+                    let eff_cap = cfg.effective_capture_for_process(&proc_name);
+                    buffer.set_duration_secs(eff_cap.replay_duration_secs);
+
                     match start_wgc_capture(
                         target_hwnd,
-                        cfg.capture.clone(),
+                        eff_cap,
                         buffer.clone(),
                         epoch,
                         paused.clone(),
@@ -469,6 +560,7 @@ fn main() -> Result<()> {
 
     hk_stop.store(true, Ordering::Relaxed);
     let _ = hk_handle.join();
+    let _ = gp_handle.join();
     if let Some(c) = active_capture.take() {
         c.stop();
     }
