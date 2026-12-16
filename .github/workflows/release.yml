@@ -25,6 +25,27 @@ jobs:
       - name: Cache Rust Dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Cache Bundled FFmpeg
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: ffmpeg-cache
+          key: ffmpeg-essentials-win64-v1
+
+      - name: Fetch FFmpeg (Cache Miss Only)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "ffmpeg-cache" | Out-Null
+          $ffZip = "ffmpeg-essentials.zip"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $ffZip -UseBasicParsing
+          Expand-Archive -Path $ffZip -DestinationPath "ffmpeg-tmp" -Force
+          $ffExe = Get-ChildItem -Path "ffmpeg-tmp" -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          if (-not $ffExe) { throw "ffmpeg.exe not found inside archive" }
+          Copy-Item $ffExe.FullName "ffmpeg-cache\ffmpeg.exe" -Force
+          Remove-Item $ffZip -Force -ErrorAction SilentlyContinue
+          Remove-Item "ffmpeg-tmp" -Recurse -Force -ErrorAction SilentlyContinue
+
       - name: Build UI
         working-directory: apps/ui
         run: |
@@ -32,32 +53,21 @@ jobs:
           bun run build
 
       - name: Build Windows Release Binaries
-        run: |
-          cargo build --release -p clippy-daemon
-          cargo build --release -p clippy-ui --features custom-protocol
+        run: cargo build --release -p clippy-daemon -p clippy-ui --features clippy-ui/custom-protocol
 
       - name: Package Single-Click Installer, Updater Zip & Manifest
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
-          if (-not $tag.StartsWith("v")) { $tag = "v0.1.0" }
+          if (-not $tag.StartsWith("v")) { $tag = "v0.1.3" }
           $ver = $tag.TrimStart("v")
 
           New-Item -ItemType Directory -Force -Path "release-stage" | Out-Null
           New-Item -ItemType Directory -Force -Path "release-out" | Out-Null
           Copy-Item "target\release\clippy-ui.exe" "release-stage\"
           Copy-Item "target\release\clippy-background.exe" "release-stage\"
+          Copy-Item "ffmpeg-cache\ffmpeg.exe" "release-stage\ffmpeg.exe"
           Copy-Item "apps\ui\src-tauri\icons\icon.ico" "release-stage\"
-
-          # Download pinned static Windows FFmpeg build so users need zero prerequisites
-          $ffZip = "ffmpeg-essentials.zip"
-          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $ffZip -UseBasicParsing
-          Expand-Archive -Path $ffZip -DestinationPath "ffmpeg-tmp" -Force
-          $ffExe = Get-ChildItem -Path "ffmpeg-tmp" -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
-          if (-not $ffExe) { throw "ffmpeg.exe not found inside archive" }
-          Copy-Item $ffExe.FullName "release-stage\ffmpeg.exe" -Force
-          Remove-Item $ffZip -Force -ErrorAction SilentlyContinue
-          Remove-Item "ffmpeg-tmp" -Recurse -Force -ErrorAction SilentlyContinue
 
           # Build single-click Clippy-Setup.exe via Inno Setup 6
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
@@ -67,9 +77,9 @@ jobs:
           & $iscc "/DAppVersion=$ver" "installer\clippy.iss"
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed" }
 
-          # Also package portable zip + SHA-256 manifest for Clippy's silent in-app auto-updater
+          # Package portable zip + SHA-256 manifest for Clippy's silent in-app auto-updater
           $zipName = "clippy-win64-$tag.zip"
-          Compress-Archive -Path "release-stage\*" -DestinationPath $zipName -Force
+          Compress-Archive -Path "release-stage\*" -DestinationPath $zipName -CompressionLevel Fastest -Force
           $hash = (Get-FileHash $zipName -Algorithm SHA256).Hash.ToLower()
 
           $manifest = @{
