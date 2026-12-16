@@ -11,6 +11,8 @@ const CLIPPY_HOST = "127.0.0.1";
 const CLIPPY_PORT = 47821;
 const ACTION_SAVE_CLIP = "com.grav.clippy.save-clip";
 const ACTION_RECORD_TOGGLE = "com.grav.clippy.record-toggle";
+const ACTION_TAKE_SCREENSHOT = "com.grav.clippy.take-screenshot";
+const ACTION_ADD_BOOKMARK = "com.grav.clippy.add-bookmark";
 
 function parseArgs(argv) {
   const out = {};
@@ -249,6 +251,24 @@ const ws = new MiniWebSocket(
             type: "toggle_long_recording",
           });
           setTimeout(syncRecordButtons, 180);
+        } catch {
+          ws.sendJson({ event: "showAlert", context });
+        }
+      } else if (action === ACTION_TAKE_SCREENSHOT) {
+        try {
+          await clippyRequest("POST", "/command", {
+            type: "take_screenshot",
+          });
+          ws.sendJson({ event: "showOk", context });
+        } catch {
+          ws.sendJson({ event: "showAlert", context });
+        }
+      } else if (action === ACTION_ADD_BOOKMARK) {
+        try {
+          await clippyRequest("POST", "/command", {
+            type: "add_bookmark",
+          });
+          ws.sendJson({ event: "showOk", context });
         } catch {
           ws.sendJson({ event: "showAlert", context });
         }

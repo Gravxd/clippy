@@ -8,7 +8,7 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-pub const BUNDLED_PLUGIN_VERSION: &str = "0.1.5.0";
+pub const BUNDLED_PLUGIN_VERSION: &str = "0.1.6.0";
 const PLUGIN_FOLDER_NAME: &str = "com.grav.clippy.sdPlugin";
 
 const EMBEDDED_FILES: &[(&str, &[u8])] = &[
@@ -102,6 +102,54 @@ const EMBEDDED_FILES: &[(&str, &[u8])] = &[
         "imgs/record-action@2x.png",
         include_bytes!(
             "../../../../plugins/stream-deck/com.grav.clippy.sdPlugin/imgs/record-action@2x.png"
+        ),
+    ),
+    (
+        "imgs/screenshot.png",
+        include_bytes!(
+            "../../../../plugins/stream-deck/com.grav.clippy.sdPlugin/imgs/screenshot.png"
+        ),
+    ),
+    (
+        "imgs/screenshot@2x.png",
+        include_bytes!(
+            "../../../../plugins/stream-deck/com.grav.clippy.sdPlugin/imgs/screenshot@2x.png"
+        ),
+    ),
+    (
+        "imgs/screenshot-action.png",
+        include_bytes!(
+            "../../../../plugins/stream-deck/com.grav.clippy.sdPlugin/imgs/screenshot-action.png"
+        ),
+    ),
+    (
+        "imgs/screenshot-action@2x.png",
+        include_bytes!(
+            "../../../../plugins/stream-deck/com.grav.clippy.sdPlugin/imgs/screenshot-action@2x.png"
+        ),
+    ),
+    (
+        "imgs/bookmark.png",
+        include_bytes!(
+            "../../../../plugins/stream-deck/com.grav.clippy.sdPlugin/imgs/bookmark.png"
+        ),
+    ),
+    (
+        "imgs/bookmark@2x.png",
+        include_bytes!(
+            "../../../../plugins/stream-deck/com.grav.clippy.sdPlugin/imgs/bookmark@2x.png"
+        ),
+    ),
+    (
+        "imgs/bookmark-action.png",
+        include_bytes!(
+            "../../../../plugins/stream-deck/com.grav.clippy.sdPlugin/imgs/bookmark-action.png"
+        ),
+    ),
+    (
+        "imgs/bookmark-action@2x.png",
+        include_bytes!(
+            "../../../../plugins/stream-deck/com.grav.clippy.sdPlugin/imgs/bookmark-action@2x.png"
         ),
     ),
 ];

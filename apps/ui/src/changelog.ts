@@ -14,8 +14,31 @@ export interface ReleaseNotes {
 
 export const CHANGELOG: ReleaseNotes[] = [
   {
-    version: "0.1.5",
+    version: "0.1.6",
     date: "Latest",
+    headline: "Stream Deck Screenshot & Bookmark Keys + Lower Memory Usage",
+    changes: [
+      {
+        kind: "added",
+        text: "Added Take Screenshot and Add Bookmark actions to the Elgato Stream Deck plugin (update in the Plugins tab).",
+      },
+      {
+        kind: "improved",
+        text: "Lowered Clippy Background RAM usage by skipping silent audio chunks in the replay buffer and freeing memory cleanly on reset.",
+      },
+      {
+        kind: "improved",
+        text: "Added a confirmation dialog before re-running the Setup Wizard so it can't be triggered by accident.",
+      },
+      {
+        kind: "fixed",
+        text: "Hardened replay buffer eviction so RAM stays strictly capped to your chosen clip length on all GPU drivers.",
+      },
+    ],
+  },
+  {
+    version: "0.1.5",
+    date: "Previous",
     headline: "Multi-Track Editor, Stream Deck Plugin, New Logo & 4K Capture",
     changes: [
       {

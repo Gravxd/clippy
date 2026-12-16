@@ -65,6 +65,7 @@ export function App() {
   const [appVersion, setAppVersion] = useState<string>("");
   const [changelogOpen, setChangelogOpen] = useState(false);
   const [previousVersion, setPreviousVersion] = useState<string | null>(null);
+  const [confirmRerunWizard, setConfirmRerunWizard] = useState(false);
 
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [toastVisible, setToastVisible] = useState(false);
@@ -384,7 +385,7 @@ export function App() {
             onConfigSaved={setConfig}
             onClipsChanged={refreshClips}
             onNotify={notify}
-            onRerunWizard={() => setShowWizard(true)}
+            onRerunWizard={() => setConfirmRerunWizard(true)}
             onOpenChangelog={() => {
               setPreviousVersion(null);
               setChangelogOpen(true);
@@ -600,6 +601,19 @@ export function App() {
           </div>
         </div>
       )}
+
+      <ConfirmModal
+        open={confirmRerunWizard}
+        title="Re-run the Setup Wizard?"
+        description="This walks you through your capture quality, audio devices, and storage location again. None of your existing clips or screenshots will be deleted."
+        confirmLabel="Run Setup Wizard"
+        danger={false}
+        onCancel={() => setConfirmRerunWizard(false)}
+        onConfirm={() => {
+          setConfirmRerunWizard(false);
+          setShowWizard(true);
+        }}
+      />
 
       <ChangelogModal
         open={changelogOpen && !showWizard}

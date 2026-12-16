@@ -93,9 +93,11 @@ impl ReplayBuffer {
     pub fn clear(&self) {
         let mut inner = self.inner.lock();
         inner.video.clear();
+        inner.video.shrink_to_fit();
         inner.video_bytes = 0;
         for q in inner.audio_tracks.values_mut() {
             q.clear();
+            q.shrink_to_fit();
         }
         inner.audio_bytes = 0;
         inner.bookmarks_us.clear();
@@ -183,12 +185,17 @@ impl ReplayBuffer {
 
         let cutoff = latest - inner.max_duration_us;
         while inner.video.len() > 2 {
-            let should_pop = match inner.video.front() {
-                Some(front) if front.pts_us < cutoff => inner
-                    .video
-                    .iter()
-                    .skip(1)
-                    .any(|p| p.is_keyframe && p.pts_us <= cutoff + 2_000_000),
+            let next_kf = inner
+                .video
+                .iter()
+                .skip(1)
+                .position(|p| p.is_keyframe)
+                .map(|i| i + 1);
+            let should_pop = match (inner.video.front(), next_kf) {
+                (Some(front), Some(kf_idx)) if front.pts_us < cutoff => {
+                    let kf_pts = inner.video[kf_idx].pts_us;
+                    kf_pts <= cutoff + 3_000_000 || front.pts_us < cutoff - 8_000_000
+                }
                 _ => false,
             };
             if !should_pop {
@@ -212,15 +219,22 @@ impl ReplayBuffer {
         if samples.is_empty() {
             return;
         }
+        // Skip storing all-zero / silent chunks in RAM — render_track_window already zero-fills gaps
+        let is_silent = samples.iter().all(|&s| s.abs() <= 2);
+
         let mut inner = self.inner.lock();
         let cutoff = pts_us - inner.max_duration_us;
         let keep_all = inner.long_rec_start_us.is_some();
-        let added_bytes = samples.len() * std::mem::size_of::<i16>();
         let queue = inner
             .audio_tracks
             .entry(track_id.to_string())
             .or_default();
-        queue.push_back(PcmChunk { pts_us, samples });
+
+        let mut added_bytes = 0usize;
+        if !is_silent {
+            added_bytes = samples.len() * std::mem::size_of::<i16>();
+            queue.push_back(PcmChunk { pts_us, samples });
+        }
 
         let mut removed_bytes = 0usize;
         if !keep_all {

@@ -3,8 +3,8 @@
   "UUID": "com.grav.clippy",
   "Name": "Clippy",
   "Author": "Grav",
-  "Version": "0.1.5.0",
-  "Description": "Save instant gameplay clips and toggle long recordings in Clippy right from your Elgato Stream Deck.",
+  "Version": "0.1.6.0",
+  "Description": "Save instant gameplay clips, toggle long recordings, take screenshots, and drop timeline bookmarks in Clippy right from your Elgato Stream Deck.",
   "Category": "Clippy",
   "CategoryIcon": "imgs/category-icon",
   "Icon": "imgs/plugin-icon",
@@ -59,6 +59,38 @@
           "Title": "00:00",
           "TitleAlignment": "bottom",
           "FontSize": 12,
+          "FontStyle": "Bold"
+        }
+      ]
+    },
+    {
+      "UUID": "com.grav.clippy.take-screenshot",
+      "Name": "Take Screenshot",
+      "Tooltip": "Capture a lossless screenshot in Clippy",
+      "Icon": "imgs/screenshot-action",
+      "Controllers": ["Keypad"],
+      "States": [
+        {
+          "Image": "imgs/screenshot",
+          "Title": "Screenshot",
+          "TitleAlignment": "bottom",
+          "FontSize": 10,
+          "FontStyle": "Bold"
+        }
+      ]
+    },
+    {
+      "UUID": "com.grav.clippy.add-bookmark",
+      "Name": "Add Bookmark",
+      "Tooltip": "Drop a timeline marker at the current moment in your replay buffer or recording",
+      "Icon": "imgs/bookmark-action",
+      "Controllers": ["Keypad"],
+      "States": [
+        {
+          "Image": "imgs/bookmark",
+          "Title": "Bookmark",
+          "TitleAlignment": "bottom",
+          "FontSize": 10,
           "FontStyle": "Bold"
         }
       ]

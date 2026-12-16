@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import {
+  BookmarkPlus,
+  Camera,
   CheckCircle2,
   CircleDot,
   Download,
@@ -133,9 +135,9 @@ export function PluginsView({ onNotify }: PluginsViewProps) {
                     )}
                   </div>
                   <p className="text-xs text-zinc-400 mt-1.5 leading-relaxed max-w-xl">
-                    Trigger instant clips and toggle long recordings directly
-                    from physical Stream Deck keys — with live status and a
-                    real-time recording timer on your button.
+                    Save instant clips, toggle long recordings, take screenshots,
+                    and drop timeline bookmarks directly from physical Stream Deck
+                    keys — with live recording status and timer feedback.
                   </p>
                 </div>
               </div>
@@ -239,6 +241,37 @@ export function PluginsView({ onNotify }: PluginsViewProps) {
                     </p>
                   </div>
                 </div>
+
+                <div className="rounded-xl bg-surface-0/80 border border-zinc-800/90 p-4 flex items-start gap-3.5">
+                  <div className="w-10 h-10 rounded-xl bg-sky-500/18 border border-sky-500/35 text-sky-400 flex items-center justify-center shrink-0">
+                    <Camera className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <div className="text-sm font-semibold text-white">
+                      Take Screenshot
+                    </div>
+                    <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
+                      Captures a crisp full-resolution PNG screenshot straight
+                      into your Clippy Screenshots gallery.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="rounded-xl bg-surface-0/80 border border-zinc-800/90 p-4 flex items-start gap-3.5">
+                  <div className="w-10 h-10 rounded-xl bg-amber-500/18 border border-amber-500/35 text-amber-400 flex items-center justify-center shrink-0">
+                    <BookmarkPlus className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <div className="text-sm font-semibold text-white">
+                      Add Bookmark
+                    </div>
+                    <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
+                      Marks the exact highlight moment in your active replay or
+                      long recording so you can jump straight to it in the
+                      editor.
+                    </p>
+                  </div>
+                </div>
               </div>
 
               {/* Quick Setup Steps + Open Plugin Folder */}
@@ -267,8 +300,8 @@ export function PluginsView({ onNotify }: PluginsViewProps) {
           <div className="rounded-2xl bg-surface-1/50 border border-dashed border-zinc-800 p-5 flex items-center gap-3.5 text-zinc-500">
             <Puzzle className="w-5 h-5 shrink-0" />
             <div className="text-xs">
-              More integrations (additional Stream Deck actions like Screenshot,
-              Bookmark, and Mic Mute) can be added right here as Clippy grows.
+              More integrations and Stream Deck actions (like Mic Mute and
+              Pause/Resume Clipping) can be added right here as Clippy grows.
             </div>
           </div>
         </div>
