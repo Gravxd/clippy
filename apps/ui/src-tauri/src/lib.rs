@@ -10,11 +10,12 @@ use clippy_core::game_icons::resolve_game_icons;
 use clippy_core::hardware::{probe_hardware_capabilities, HardwareCapabilities};
 use clippy_core::ipc::{DaemonCommand, DaemonStatus, DAEMON_IPC_ADDR};
 use clippy_core::media::{
-    copy_file_to_clipboard, export_clip_gif as core_export_clip_gif, export_edited_clip,
-    extract_isolated_audio_tracks, generate_filmstrip, generate_track_waveforms,
-    generate_waveform_peaks, grab_clip_frame as core_grab_clip_frame, play_save_sound,
-    prepare_custom_save_sound as core_prepare_custom_save_sound, stitch_clips, ExportOptions,
-    ExportResult, ExtractedTrackFile, GifExportOptions, GrabFrameOptions,
+    copy_file_to_clipboard, export_clip_audio as core_export_clip_audio,
+    export_clip_gif as core_export_clip_gif, export_edited_clip, extract_isolated_audio_tracks,
+    generate_filmstrip, generate_track_waveforms, generate_waveform_peaks,
+    grab_clip_frame as core_grab_clip_frame, play_save_sound,
+    prepare_custom_save_sound as core_prepare_custom_save_sound, stitch_clips, AudioExportOptions,
+    ExportOptions, ExportResult, ExtractedTrackFile, GifExportOptions, GrabFrameOptions,
 };
 use clippy_core::storage::{dir_size_bytes, list_displays, list_drives, DisplayInfo, DriveInfo};
 use clippy_core::subtitles::{
@@ -437,6 +438,24 @@ async fn export_clip_gif(
 }
 
 #[tauri::command]
+async fn export_clip_audio(
+    clip_id: String,
+    edits: ClipEdits,
+    options: AudioExportOptions,
+) -> Result<ExportResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+        let clip = db
+            .get_clip(&clip_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Clip not found".to_string())?;
+        core_export_clip_audio(&clip, &edits, &options).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn grab_clip_frame(
     clip_id: String,
     edits: ClipEdits,
@@ -668,6 +687,7 @@ pub fn run() {
             generate_clip_subtitles,
             export_clip,
             export_clip_gif,
+            export_clip_audio,
             grab_clip_frame,
             prepare_custom_save_sound,
             preview_save_sound,

@@ -68,14 +68,19 @@ type SettingsSection =
   | "system"
   | "accessibility";
 
-const SECTIONS: { id: SettingsSection; label: string; icon: typeof Video }[] = [
-  { id: "capture", label: "Capture", icon: Video },
-  { id: "audio", label: "Audio", icon: Headphones },
-  { id: "hotkeys", label: "Keybinds", icon: Keyboard },
-  { id: "storage", label: "Storage", icon: HardDrive },
-  { id: "games", label: "Games", icon: Gamepad2 },
-  { id: "accessibility", label: "Accessibility", icon: Cog },
-  { id: "system", label: "System", icon: Monitor },
+const SECTIONS: {
+  id: SettingsSection;
+  label: string;
+  icon: typeof Video;
+  group: "Capture" | "Preferences";
+}[] = [
+  { id: "capture", label: "Capture", icon: Video, group: "Capture" },
+  { id: "audio", label: "Audio", icon: Headphones, group: "Capture" },
+  { id: "hotkeys", label: "Keybinds", icon: Keyboard, group: "Capture" },
+  { id: "games", label: "Games", icon: Gamepad2, group: "Capture" },
+  { id: "storage", label: "Storage", icon: HardDrive, group: "Preferences" },
+  { id: "accessibility", label: "Accessibility", icon: Cog, group: "Preferences" },
+  { id: "system", label: "System", icon: Monitor, group: "Preferences" },
 ];
 
 interface SettingSearchItem {
@@ -474,7 +479,17 @@ export function SettingsView({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      const target = e.target as HTMLElement | null;
+      const inEditable =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        Boolean(target?.isContentEditable);
+
+      if (
+        ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") ||
+        (!inEditable && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === "/")
+      ) {
         e.preventDefault();
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
@@ -522,19 +537,19 @@ export function SettingsView({
   const showSection = (id: SettingsSection) => section === id;
 
   return (
-    <div className="h-full flex flex-col overflow-hidden">
+    <div className="h-full flex flex-col overflow-hidden bg-surface-1">
       {/* Header */}
-      <header className="px-7 py-5 border-b border-zinc-900 flex items-center justify-between gap-4 shrink-0">
+      <header className="px-7 py-4 border-b border-white/[0.06] flex items-center justify-between gap-4 shrink-0">
         <div className="flex items-center gap-3">
           <div>
-            <h1 className="font-brand-black text-2xl text-white">Settings</h1>
+            <h1 className="text-xl font-bold text-white tracking-tight">Settings</h1>
             <p className="text-xs text-zinc-400 mt-0.5">
               Changes apply immediately without restarting.
             </p>
           </div>
           {/* Always mounted, smooth opacity fade in/out with zero layout shift */}
           <span
-            className={`px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 text-xs font-semibold flex items-center gap-1 transition-opacity duration-300 ${
+            className={`px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 text-xs font-semibold flex items-center gap-1 transition-opacity duration-300 ${
               savedVisible ? "opacity-100" : "opacity-0 pointer-events-none"
             }`}
           >
@@ -544,7 +559,7 @@ export function SettingsView({
 
         <div className="flex items-center gap-2.5">
           <div ref={searchBoxRef} className="relative w-72">
-            <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Search className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               ref={searchInputRef}
               type="text"
@@ -572,7 +587,7 @@ export function SettingsView({
                   jumpToSetting(paletteResults[paletteIdx] ?? paletteResults[0]);
                 }
               }}
-              className="w-full bg-surface-1 border border-zinc-800 rounded-xl pl-10 pr-14 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-accent transition-colors"
+              className="w-full bg-surface-0 border border-white/[0.07] rounded-md pl-9 pr-16 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-accent transition-colors"
             />
             {search.trim() ? (
               <button
@@ -581,19 +596,24 @@ export function SettingsView({
                   setSearch("");
                   searchInputRef.current?.focus();
                 }}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-md text-zinc-500 hover:text-zinc-200"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded text-zinc-500 hover:text-zinc-200"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
             ) : (
-              <span className="absolute right-2.5 top-1/2 -translate-y-1/2 px-1.5 py-0.5 rounded bg-surface-0 border border-zinc-800 text-[10px] font-semibold text-zinc-500 pointer-events-none">
-                Ctrl K
+              <span className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1 pointer-events-none">
+                <kbd className="px-1.5 py-0.5 rounded bg-surface-2 font-mono text-[10px] font-semibold text-zinc-400">
+                  /
+                </kbd>
+                <kbd className="px-1.5 py-0.5 rounded bg-surface-2 font-mono text-[10px] font-semibold text-zinc-400">
+                  Ctrl K
+                </kbd>
               </span>
             )}
 
             {/* Command Palette Results Popover */}
             {paletteOpen && search.trim().length > 0 && (
-              <div className="absolute right-0 mt-2 w-[26rem] max-w-[90vw] rounded-2xl bg-[#111116] border border-zinc-700/80 shadow-2xl shadow-black/70 overflow-hidden z-50">
+              <div className="animate-menu-pop absolute right-0 mt-2 w-[26rem] max-w-[90vw] rounded-lg bg-surface-2 border border-white/[0.1] shadow-2xl shadow-black/60 overflow-hidden z-50">
                 {paletteResults.length === 0 ? (
                   <div className="px-4 py-5 text-center text-xs text-zinc-500">
                     No settings matched &ldquo;{search.trim()}&rdquo;
@@ -647,9 +667,9 @@ export function SettingsView({
           <button
             type="button"
             onClick={onRerunWizard}
-            className="px-3.5 py-2 rounded-xl bg-surface-1 hover:bg-surface-2 border border-zinc-800 text-xs font-medium text-zinc-300 flex items-center gap-1.5 transition-colors"
+            className="px-3 py-2 rounded-md bg-surface-2 hover:bg-surface-3 text-xs font-semibold text-zinc-200 hover:text-white flex items-center gap-1.5 transition-colors"
           >
-            <Sparkles className="w-3.5 h-3.5 text-accent" />
+            <Sparkles className="w-3.5 h-3.5 text-zinc-400" />
             Setup Wizard
           </button>
         </div>
@@ -657,139 +677,174 @@ export function SettingsView({
 
       <div className="flex-1 overflow-hidden flex">
         {/* Sub-nav */}
-        <nav className="w-52 border-r border-zinc-900 p-4 space-y-1 shrink-0">
-          {SECTIONS.map((s) => {
-            const Icon = s.icon;
-            const active = section === s.id;
-            return (
-              <button
-                key={s.id}
-                type="button"
-                onClick={() => {
-                  setSearch("");
-                  setSection(s.id);
-                }}
-                className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition-all ${
-                  active
-                    ? "bg-accent-soft text-white border border-accent/30"
-                    : "text-zinc-400 hover:text-zinc-100 hover:bg-surface-1 border border-transparent"
-                }`}
-              >
-                <Icon
-                  className={`w-4 h-4 ${active ? "text-accent" : "text-zinc-500"}`}
-                />
-                {s.label}
-              </button>
-            );
-          })}
+        <nav className="w-52 bg-[#17181d] border-r border-white/[0.06] p-3 space-y-4 shrink-0">
+          {(["Capture", "Preferences"] as const).map((groupName) => (
+            <div key={groupName} className="space-y-0.5">
+              <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                {groupName}
+              </div>
+              {SECTIONS.filter((s) => s.group === groupName).map((s) => {
+                const Icon = s.icon;
+                const active = section === s.id;
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => {
+                      setSearch("");
+                      setSection(s.id);
+                    }}
+                    className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-md text-xs font-medium transition-colors ${
+                      active
+                        ? "bg-white/[0.09] text-white font-semibold"
+                        : "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04]"
+                    }`}
+                  >
+                    <Icon
+                      className={`w-4 h-4 ${active ? "text-white" : "text-zinc-500"}`}
+                    />
+                    {s.label}
+                  </button>
+                );
+              })}
+            </div>
+          ))}
         </nav>
 
-        {/* Body — centered spacious canvas sized for 1440p+ monitors */}
-        <div className="flex-1 overflow-y-auto px-10 py-8">
-          <div className="max-w-4xl mx-auto space-y-8">
+        {/* Body — clean spacious desktop Settings layout */}
+        <div className="flex-1 overflow-y-auto px-10 py-7">
+          <div key={section} className="max-w-3xl mx-auto space-y-6 animate-panel-in">
           {/* CAPTURE */}
           {showSection("capture") &&
             matchesSearch(
               "capture quality resolution fps bitrate format 720p 1080p 1440p 2160p 4k duration length cursor sound notification alert display monitor desktop screen av1 hevc hdr tone mapping"
             ) && (
               <section className="space-y-5">
-                <div className="text-center pb-2">
-                  <div className="w-11 h-11 rounded-2xl bg-accent-soft border border-accent/25 text-accent flex items-center justify-center mx-auto mb-3">
-                    <Video className="w-5 h-5" />
-                  </div>
-                  <h2 className="font-brand-black text-2xl text-white">
+                <div>
+                  <h2 className="text-lg font-bold text-white tracking-tight">
                     Capture &amp; Quality
                   </h2>
-                  <p className="text-xs text-zinc-400 mt-1">
-                    Tune your resolution, framerate, clip length, and visual quality.
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Resolution, framerate, bitrate, and recording behavior.
                   </p>
+                </div>
+
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 -mb-2.5">
+                  Video Quality
                 </div>
 
                 <div
                   data-setting-id="capture-resolution"
-                  className={`grid grid-cols-3 gap-3.5 rounded-2xl ${highlightRing("capture-resolution")}`}
+                  className={`rounded-lg bg-surface-2 divide-y divide-white/[0.06] ${highlightRing("capture-resolution")}`}
                 >
-                  <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-3.5 space-y-2">
-                    <label className="text-xs font-semibold text-zinc-200 block">
-                      Resolution
-                    </label>
-                    <Select
-                      value={draft.capture.resolution}
-                      onChange={(resolution) =>
-                        persist({
-                          ...draft,
-                          capture: {
-                            ...draft.capture,
-                            preset: "custom",
-                            resolution,
-                            bitrate_kbps: recommendedBitrateKbps(
-                              resolution,
-                              draft.capture.fps
-                            ),
+                  <div className="px-4 py-3 flex items-center justify-between gap-4 flex-wrap">
+                    <div>
+                      <div className="text-xs font-semibold text-zinc-100">Resolution</div>
+                      <div className="text-[11px] text-zinc-400 mt-0.5">
+                        Higher looks sharper; 720p keeps clips small and fast to share.
+                      </div>
+                    </div>
+                    <div className="inline-flex p-0.5 rounded-md bg-surface-0">
+                      {(
+                        [
+                          { value: "p720", label: "720p" },
+                          { value: "p1080", label: "1080p" },
+                          { value: "p1440", label: "1440p" },
+                          { value: "p2160", label: "4K" },
+                          {
+                            value: "native",
+                            label: primaryDisplay ? "Native" : "Native",
                           },
-                        })
-                      }
-                      options={[
-                        { value: "p720", label: "720p (Default)" },
-                        { value: "p1080", label: "1080p Full HD" },
-                        { value: "p1440", label: "1440p QHD" },
-                        {
-                          value: "p2160",
-                          label: "4K Ultra HD (2160p)",
-                          hint: has4kDisplay
-                            ? "Matches your 4K display"
-                            : "Best on 4K monitors",
-                        },
-                        {
-                          value: "native",
-                          label: primaryDisplay
-                            ? `Native (${primaryDisplay.width}×${primaryDisplay.height})`
-                            : "Native Monitor",
-                        },
-                      ]}
-                    />
-                    <p className="text-[11px] text-zinc-500 leading-snug">
-                      Higher looks sharper; 720p keeps clips small and fast to
-                      share.
-                    </p>
+                        ] as const
+                      ).map((opt) => {
+                        const active = draft.capture.resolution === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            title={
+                              opt.value === "native" && primaryDisplay
+                                ? `Native (${primaryDisplay.width}×${primaryDisplay.height})`
+                                : opt.value === "p2160" && has4kDisplay
+                                  ? "Matches your 4K display"
+                                  : undefined
+                            }
+                            onClick={() =>
+                              persist({
+                                ...draft,
+                                capture: {
+                                  ...draft.capture,
+                                  preset: "custom",
+                                  resolution: opt.value,
+                                  bitrate_kbps: recommendedBitrateKbps(
+                                    opt.value,
+                                    draft.capture.fps
+                                  ),
+                                },
+                              })
+                            }
+                            className={`px-2.5 py-1.5 rounded text-xs font-semibold transition-colors ${
+                              active
+                                ? "bg-accent text-white"
+                                : "text-zinc-400 hover:text-zinc-100"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
 
-                  <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-3.5 space-y-2">
-                    <label className="text-xs font-semibold text-zinc-200 block">
-                      Framerate
-                    </label>
-                    <Select
-                      value={draft.capture.fps}
-                      onChange={(fps) =>
-                        persist({
-                          ...draft,
-                          capture: {
-                            ...draft.capture,
-                            fps,
-                            bitrate_kbps: recommendedBitrateKbps(
-                              draft.capture.resolution,
-                              fps
-                            ),
-                          },
-                        })
-                      }
-                      options={[
-                        { value: 30, label: "30 fps" },
-                        { value: 60, label: "60 fps (Default)" },
-                        { value: 120, label: "120 fps" },
-                      ]}
-                    />
-                    <p className="text-[11px] text-zinc-500 leading-snug">
-                      60 fps is smooth for most games; 120 fps is ultra-fluid
-                      with larger files.
-                    </p>
+                  <div className="px-4 py-3 flex items-center justify-between gap-4 flex-wrap">
+                    <div>
+                      <div className="text-xs font-semibold text-zinc-100">Framerate</div>
+                      <div className="text-[11px] text-zinc-400 mt-0.5">
+                        60 fps is smooth for most games; 120 fps uses larger files.
+                      </div>
+                    </div>
+                    <div className="inline-flex p-0.5 rounded-md bg-surface-0">
+                      {([30, 60, 120] as const).map((fps) => {
+                        const active = draft.capture.fps === fps;
+                        return (
+                          <button
+                            key={fps}
+                            type="button"
+                            onClick={() =>
+                              persist({
+                                ...draft,
+                                capture: {
+                                  ...draft.capture,
+                                  fps,
+                                  bitrate_kbps: recommendedBitrateKbps(
+                                    draft.capture.resolution,
+                                    fps
+                                  ),
+                                },
+                              })
+                            }
+                            className={`px-3 py-1.5 rounded text-xs font-semibold tabular-nums transition-colors ${
+                              active
+                                ? "bg-accent text-white"
+                                : "text-zinc-400 hover:text-zinc-100"
+                            }`}
+                          >
+                            {fps} fps
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
 
-                  <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-3.5 space-y-2">
-                    <label className="text-xs font-semibold text-zinc-200 block">
-                      Video Format
-                    </label>
+                  <div className="px-4 py-3 flex items-center justify-between gap-4 flex-wrap">
+                    <div>
+                      <div className="text-xs font-semibold text-zinc-100">Video Format</div>
+                      <div className="text-[11px] text-zinc-400 mt-0.5">
+                        H.264 plays everywhere; H.265 &amp; AV1 save disk space.
+                      </div>
+                    </div>
                     <Select
+                      className="w-48"
                       value={draft.capture.codec}
                       onChange={(codec) =>
                         persist({
@@ -806,7 +861,10 @@ export function SettingsView({
                         {
                           value: "hevc",
                           label: "H.265 / HEVC",
-                          hint: hwCaps && !hwCaps.hevc ? "Not supported on this GPU" : "Smaller files, sharp quality",
+                          hint:
+                            hwCaps && !hwCaps.hevc
+                              ? "Not supported on this GPU"
+                              : "Smaller files, sharp quality",
                           disabled: hwCaps ? !hwCaps.hevc : false,
                         },
                         {
@@ -820,27 +878,23 @@ export function SettingsView({
                         },
                       ]}
                     />
-                    <p className="text-[11px] text-zinc-500 leading-snug">
-                      H.264 plays everywhere; H.265 &amp; AV1 keep clips crisp at
-                      much smaller file sizes.
-                    </p>
                   </div>
                 </div>
 
-                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-4">
+                <div className="rounded-lg bg-surface-2 divide-y divide-white/[0.06]">
                   <div
                     data-setting-id="capture-length"
-                    className={`space-y-2.5 rounded-xl p-1 -m-1 ${highlightRing("capture-length")}`}
+                    className={`px-4 py-3.5 space-y-2.5 ${highlightRing("capture-length")}`}
                   >
                     <div className="flex justify-between text-xs">
-                      <span className="font-semibold text-zinc-200">
+                      <span className="font-semibold text-zinc-100">
                         Clip Length
                       </span>
-                      <span className="font-semibold text-accent">
+                      <span className="font-mono font-semibold text-zinc-200 tabular-nums">
                         {formatLengthLabel(draft.capture.replay_duration_secs)}
                       </span>
                     </div>
-                    <div className="grid grid-cols-7 gap-2">
+                    <div className="grid grid-cols-7 gap-1 p-1 rounded-md bg-surface-0">
                       {DURATIONS.map((d) => {
                         const active =
                           draft.capture.replay_duration_secs === d.secs;
@@ -857,10 +911,10 @@ export function SettingsView({
                                 },
                               })
                             }
-                            className={`py-2 rounded-xl text-xs font-semibold border transition-all ${
+                            className={`py-1.5 rounded text-xs font-semibold transition-colors ${
                               active
-                                ? "bg-accent text-white border-accent shadow-sm"
-                                : "bg-surface-2 text-zinc-300 border-zinc-800 hover:border-zinc-700"
+                                ? "bg-accent text-white"
+                                : "text-zinc-400 hover:text-zinc-100"
                             }`}
                           >
                             {d.label}
@@ -872,11 +926,11 @@ export function SettingsView({
 
                   <div
                     data-setting-id="capture-bitrate"
-                    className={`space-y-2.5 rounded-xl p-1 -m-1 ${highlightRing("capture-bitrate")}`}
+                    className={`px-4 py-3.5 space-y-3 ${highlightRing("capture-bitrate")}`}
                   >
                     <div className="flex items-center justify-between text-xs">
-                      <span className="font-semibold text-zinc-200">
-                        Video Quality (Bitrate)
+                      <span className="font-semibold text-zinc-100">
+                        Bitrate
                       </span>
                       <div className="flex items-center gap-2">
                         {(() => {
@@ -886,19 +940,19 @@ export function SettingsView({
                             draft.capture.fps
                           );
                           return (
-                            <span className={`text-[11px] font-medium ${info.color}`}>
+                            <span className="text-[11px] text-zinc-400">
                               {info.tag}
                             </span>
                           );
                         })()}
-                        <span className="font-semibold text-accent tabular-nums">
+                        <span className="font-mono font-semibold text-white tabular-nums">
                           {(draft.capture.bitrate_kbps / 1000).toFixed(0)} Mbps
                         </span>
                       </div>
                     </div>
 
-                    {/* Resolution-aware preset buttons (1 click for Compact / Recommended / High / Ultra) */}
-                    <div className="grid grid-cols-4 gap-2">
+                    {/* Resolution-aware preset buttons (flat, zero glow) */}
+                    <div className="grid grid-cols-4 gap-1 p-1 rounded-md bg-surface-0">
                       {bitratePresetOptions(
                         draft.capture.resolution,
                         draft.capture.fps
@@ -918,18 +972,18 @@ export function SettingsView({
                                 },
                               })
                             }
-                            className={`px-2 py-2 rounded-xl border text-center transition-all ${
+                            className={`px-2 py-1.5 rounded text-center transition-colors ${
                               active
-                                ? "bg-accent/20 border-accent text-white shadow-sm"
-                                : "bg-surface-2 border-zinc-800 text-zinc-300 hover:border-zinc-700"
+                                ? "bg-accent text-white"
+                                : "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04]"
                             }`}
                           >
                             <div className="text-[11px] font-semibold leading-tight">
                               {tier.label}
                             </div>
                             <div
-                              className={`text-[10px] tabular-nums mt-0.5 ${
-                                active ? "text-accent" : "text-zinc-500"
+                              className={`text-[10px] font-mono tabular-nums mt-0.5 ${
+                                active ? "text-white/80" : "text-zinc-500"
                               }`}
                             >
                               {(tier.kbps / 1000).toFixed(0)} Mbps
@@ -945,6 +999,9 @@ export function SettingsView({
                       max={80000}
                       step={2000}
                       value={draft.capture.bitrate_kbps}
+                      style={{
+                        background: `linear-gradient(to right, #7c5cff ${((draft.capture.bitrate_kbps - 4000) / (80000 - 4000)) * 100}%, #131418 ${((draft.capture.bitrate_kbps - 4000) / (80000 - 4000)) * 100}%)`,
+                      }}
                       onChange={(e) => {
                         const val = Number(e.target.value);
                         setDraft((prev) => ({
@@ -978,32 +1035,29 @@ export function SettingsView({
                           },
                         });
                       }}
-                      className="w-full clippy-slider"
+                      className="w-full h-1 rounded-full clippy-slider"
                     />
-                    <p className="text-[11px] text-zinc-500 leading-relaxed">
-                      Presets scale automatically with your resolution and framerate. Pick a tier above or fine-tune with the slider.
-                    </p>
-                  </div>
 
-                  {estimate && (
-                    <div className="flex items-center gap-6 pt-2.5 border-t border-zinc-800/80 text-xs text-zinc-400">
-                      <span>
-                        Estimated clip size:{" "}
-                        <strong className="text-zinc-100">
-                          ~{estimate.clip_file_mb.toFixed(0)} MB
-                        </strong>
-                      </span>
-                      <span>
-                        Background memory:{" "}
-                        <strong className="text-emerald-400">
-                          ~{estimate.ram_buffer_mb.toFixed(0)} MB
-                        </strong>
-                      </span>
-                    </div>
-                  )}
+                    {estimate && (
+                      <div className="flex items-center gap-6 pt-1 text-[11px] text-zinc-400 tabular-nums">
+                        <span>
+                          Est. clip size:{" "}
+                          <strong className="text-zinc-200 font-mono">
+                            ~{estimate.clip_file_mb.toFixed(0)} MB
+                          </strong>
+                        </span>
+                        <span>
+                          Background RAM:{" "}
+                          <strong className="text-zinc-200 font-mono">
+                            ~{estimate.ram_buffer_mb.toFixed(0)} MB
+                          </strong>
+                        </span>
+                      </div>
+                    )}
+                  </div>
                 </div>
 
-                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 flex items-center justify-between gap-4">
+                <div className="rounded-xl clippy-surface p-4 flex items-center justify-between gap-4">
                   <div>
                     <div className="text-xs font-semibold text-zinc-100">
                       Desktop Capture Display
@@ -1036,7 +1090,7 @@ export function SettingsView({
 
                 <div
                   data-setting-id="capture-full-session"
-                  className={`rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-3 ${highlightRing("capture-full-session")}`}
+                  className={`rounded-xl clippy-surface p-4 space-y-3 ${highlightRing("capture-full-session")}`}
                 >
                   <div className="flex items-center justify-between gap-4">
                     <div>
@@ -1099,7 +1153,10 @@ export function SettingsView({
                   )}
                 </div>
 
-                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 divide-y divide-zinc-800/70">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 px-0.5 -mb-2.5">
+                  Recording &amp; Alerts
+                </div>
+                <div className="rounded-xl clippy-surface divide-y divide-white/[0.06]">
                   {[
                     {
                       settingId: "capture-game-only",
@@ -1381,7 +1438,7 @@ export function SettingsView({
                 {/* Offline Voice Command ("Clippy, clip that") — Off by default */}
                 <div
                   data-setting-id="capture-voice-clip"
-                  className={`rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-3 ${highlightRing("capture-voice-clip")}`}
+                  className={`rounded-xl clippy-surface p-4 space-y-3 ${highlightRing("capture-voice-clip")}`}
                 >
                   <div className="flex items-center justify-between gap-4">
                     <div className="flex items-start gap-2.5">
@@ -1462,18 +1519,16 @@ export function SettingsView({
             matchesSearch(
               "audio input output mic microphone speaker headset volume device track mute youtube music spotify chrome browser exclude app game only discord noise gate push to talk meter"
             ) && (
-              <section className="space-y-4">
+              <section className="space-y-5">
                 <div
                   data-setting-id="audio-devices"
-                  className={`rounded-xl p-1 -m-1 ${highlightRing("audio-devices")}`}
+                  className={`rounded-lg ${highlightRing("audio-devices")}`}
                 >
-                  <h2 className="font-brand-black text-lg text-white">
-                    Audio Devices
+                  <h2 className="text-lg font-bold text-white tracking-tight">
+                    Audio &amp; Devices
                   </h2>
-                  <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
-                    Toggle any output or input devices you want Clippy to record
-                    and adjust their volume. Every enabled device is saved on
-                    its own track so you can mute or mix them in the editor.
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Toggle output or input devices to record on separate tracks for live mixing in the editor.
                   </p>
                 </div>
 
@@ -1842,15 +1897,12 @@ export function SettingsView({
           {/* HOTKEYS */}
           {showSection("hotkeys") &&
             matchesSearch("hotkey keybind shortcut save clip bookmark long recording hold tap screenshot controller gamepad xbox") && (
-              <section className="space-y-4">
-                <div className="text-center pb-2">
-                  <div className="w-11 h-11 rounded-2xl bg-accent-soft border border-accent/25 text-accent flex items-center justify-center mx-auto mb-3">
-                    <Keyboard className="w-5 h-5" />
-                  </div>
-                  <h2 className="font-brand-black text-2xl text-white">
+              <section className="space-y-5">
+                <div>
+                  <h2 className="text-lg font-bold text-white tracking-tight">
                     Capture Keybinds
                   </h2>
-                  <p className="text-xs text-zinc-400 mt-1">
+                  <p className="text-xs text-zinc-400 mt-0.5">
                     Customize shortcuts for instant clips, long recordings, and timeline bookmarks.
                   </p>
                 </div>
@@ -2053,18 +2105,23 @@ export function SettingsView({
           {/* STORAGE */}
           {showSection("storage") &&
             matchesSearch("storage folder drive disk space limit custom manual cleanup delete older game gb") && (
-              <section className="space-y-4">
-                <div className="flex items-center justify-between">
-                  <h2 className="font-brand-black text-lg text-white">
-                    Storage Location
-                  </h2>
+              <section className="space-y-5">
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <h2 className="text-lg font-bold text-white tracking-tight">
+                      Storage &amp; Cleanup
+                    </h2>
+                    <p className="text-xs text-zinc-400 mt-0.5">
+                      Choose where clips are saved, set a storage cap, or clear older footage.
+                    </p>
+                  </div>
                   {storage && (
-                    <span className="text-xs text-zinc-400">
-                      Clippy uses{" "}
-                      <strong className="text-accent">
+                    <span className="px-3 py-1.5 rounded-md bg-surface-2 text-xs text-zinc-400 shrink-0 tabular-nums">
+                      Using{" "}
+                      <strong className="text-white font-mono">
                         {formatBytes(storage.clippy_used_bytes)}
                       </strong>{" "}
-                      ({storage.clip_count} clips)
+                      · {storage.clip_count} clips
                     </span>
                   )}
                 </div>
@@ -2430,10 +2487,15 @@ export function SettingsView({
           {/* GAMES */}
           {showSection("games") &&
             matchesSearch("games apps auto detect custom exe override quality resolution fps duration") && (
-              <section className="space-y-4">
-                <h2 className="font-brand-black text-lg text-white">
-                  Game Detection
-                </h2>
+              <section className="space-y-5">
+                <div>
+                  <h2 className="text-lg font-bold text-white tracking-tight">
+                    Game Detection
+                  </h2>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Add custom games, ignore apps, and set per-game capture quality overrides.
+                  </p>
+                </div>
 
                 <div
                   data-setting-id="games-custom"
@@ -2778,20 +2840,19 @@ export function SettingsView({
               "system startup windows boot minimized tray discord rich presence status updates about version logs crash diagnostics"
             ) && (
               <section className="space-y-5">
-                <div className="text-center pb-2">
-                  <div className="w-11 h-11 rounded-2xl bg-accent-soft border border-accent/25 text-accent flex items-center justify-center mx-auto mb-3">
-                    <Monitor className="w-5 h-5" />
-                  </div>
-                  <h2 className="font-brand-black text-2xl text-white">
+                <div>
+                  <h2 className="text-lg font-bold text-white tracking-tight">
                     System
                   </h2>
-                  <p className="text-xs text-zinc-400 mt-1">
-                    Control Windows startup behavior, diagnostic logs, and app
-                    updates.
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Windows startup behavior, Discord Rich Presence, logs, and updates.
                   </p>
                 </div>
 
-                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 divide-y divide-zinc-800/70">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 -mb-2.5">
+                  Startup &amp; Integrations
+                </div>
+                <div className="rounded-lg bg-surface-2 divide-y divide-white/[0.06]">
                   {[
                     {
                       settingId: "system-startup",
@@ -2849,9 +2910,12 @@ export function SettingsView({
                 </div>
 
                 {/* Diagnostics & Crash Logs */}
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 px-0.5 -mb-2.5">
+                  Diagnostics &amp; Updates
+                </div>
                 <div
                   data-setting-id="system-logs"
-                  className={`flex items-center justify-between gap-3 rounded-2xl bg-surface-1 border border-zinc-800/90 px-4 py-3.5 ${highlightRing("system-logs")}`}
+                  className={`flex items-center justify-between gap-3 rounded-xl clippy-surface px-4 py-3.5 ${highlightRing("system-logs")}`}
                 >
                   <div>
                     <div className="text-xs font-semibold text-zinc-100">
@@ -2875,7 +2939,7 @@ export function SettingsView({
                 {/* About & Version */}
                 <div
                   data-setting-id="system-updates"
-                  className={`rounded-2xl bg-surface-1 border border-zinc-800/90 px-4 py-4 space-y-3 ${highlightRing("system-updates")}`}
+                  className={`rounded-xl clippy-surface px-4 py-4 space-y-3 ${highlightRing("system-updates")}`}
                 >
                   <div className="flex items-center justify-between gap-3">
                     <div className="space-y-1">
@@ -3006,20 +3070,19 @@ export function SettingsView({
               "accessibility reduced motion high contrast borders text size scale font readability"
             ) && (
               <section className="space-y-5">
-                <div className="text-center pb-2">
-                  <div className="w-11 h-11 rounded-2xl bg-accent-soft border border-accent/25 text-accent flex items-center justify-center mx-auto mb-3">
-                    <Cog className="w-5 h-5" />
-                  </div>
-                  <h2 className="font-brand-black text-2xl text-white">
+                <div>
+                  <h2 className="text-lg font-bold text-white tracking-tight">
                     Accessibility
                   </h2>
-                  <p className="text-xs text-zinc-400 mt-1">
-                    Adjust motion, contrast, and text scaling to suit your
-                    display.
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Adjust motion, contrast, and interface scaling for your display.
                   </p>
                 </div>
 
-                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 divide-y divide-zinc-800/70">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 -mb-2.5">
+                  Display &amp; Motion
+                </div>
+                <div className="rounded-lg bg-surface-2 divide-y divide-white/[0.06]">
                   <div
                     data-setting-id="a11y-motion"
                     className={`flex items-center justify-between gap-4 px-4 py-3.5 rounded-t-2xl ${highlightRing("a11y-motion")}`}

@@ -1,5 +1,8 @@
 use clippy_core::config::AppConfig;
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone)]
 pub struct DetectedTarget {
@@ -45,11 +48,158 @@ const GAME_PATH_MARKERS: &[&str] = &[
     "\\rockstar games\\",
     "\\ubisoft game launcher\\games\\",
     "\\ea games\\",
+    "\\origin games\\",
     "\\xboxgames\\",
     "\\battle.net\\",
+    "\\gog galaxy\\games\\",
     "\\fivem\\",
     "\\fivem.app\\",
+    "\\curseforge\\",
+    "\\hoyoverse\\",
+    "\\wargaming",
 ];
+
+const ALWAYS_IGNORE: &[&str] = &[
+    "textinputhost.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "searchhost.exe",
+    "applicationframehost.exe",
+    "lockapp.exe",
+    "gamebar.exe",
+    "nvidia overlay.exe",
+    "snippingtool.exe",
+    "screenclippinghost.exe",
+    "sharex.exe",
+    "lightshot.exe",
+    "gyazo.exe",
+    "obs64.exe",
+    "obs32.exe",
+    "streamlabs obs.exe",
+    "clippy-ui.exe",
+    "clippy-background.exe",
+    "clippy-daemon.exe",
+    "medal.exe",
+    "medalencoder.exe",
+    "discord.exe",
+    "t3 code.exe",
+    "t3 code (beta).exe",
+    "t3-code.exe",
+    "explorer.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "spotify.exe",
+    "code.exe",
+    "cursor.exe",
+    "windowsterminal.exe",
+    "wt.exe",
+    "notepad.exe",
+    "photos.exe",
+    "vlc.exe",
+    "mpv.exe",
+];
+
+const DESKTOP_FRAMEWORK_DLLS: &[&str] = &[
+    "chrome.dll",
+    "msedge.dll",
+    "libcef.dll",
+    "xul.dll",
+    "microsoft.ui.xaml.dll",
+    "windows.ui.xaml.dll",
+    "wpfgfx_v0400.dll",
+    "qt6widgets.dll",
+    "qt5widgets.dll",
+];
+
+const GAME_GRAPHICS_DLLS: &[&str] = &[
+    "d3d12.dll",
+    "d3d12core.dll",
+    "d3d11.dll",
+    "d3d9.dll",
+    "d3d8.dll",
+    "vulkan-1.dll",
+    "opengl32.dll",
+    "unityplayer.dll",
+    "steam_api64.dll",
+    "steam_api.dll",
+    "eossdk-win64-shipping.dll",
+    "xinput1_4.dll",
+    "xinput1_3.dll",
+    "dinput8.dll",
+];
+
+fn classify_process_modules<'a>(modules: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut has_3d_or_game_dll = false;
+    for raw in modules {
+        let m = raw.to_ascii_lowercase();
+        if DESKTOP_FRAMEWORK_DLLS.iter().any(|&d| m == d) {
+            return false;
+        }
+        if GAME_GRAPHICS_DLLS.iter().any(|&g| m == g) {
+            has_3d_or_game_dll = true;
+        }
+    }
+    has_3d_or_game_dll
+}
+
+fn is_system_or_utility_path(lower_path: &str) -> bool {
+    lower_path.starts_with("c:\\windows\\")
+        || lower_path.contains("\\systemapps\\")
+        || lower_path.contains("\\nvidia corporation\\")
+        || lower_path.contains("\\windowsapps\\microsoft.")
+}
+
+#[cfg(windows)]
+fn process_looks_like_3d_game(pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W,
+        TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
+    };
+
+    static PID_CACHE: OnceLock<Mutex<HashMap<u32, bool>>> = OnceLock::new();
+    let cache = PID_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&cached) = cache.lock().get(&pid) {
+        return cached;
+    }
+
+    let result = unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) else {
+            return false;
+        };
+        let mut entry = MODULEENTRY32W {
+            dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut names = Vec::new();
+        if Module32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let nul = entry
+                    .szModule
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szModule.len());
+                names.push(String::from_utf16_lossy(&entry.szModule[..nul]));
+                if Module32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        classify_process_modules(names.iter().map(|s| s.as_str()))
+    };
+
+    let mut guard = cache.lock();
+    if guard.len() >= 256 {
+        guard.clear();
+    }
+    guard.insert(pid, result);
+    result
+}
 
 fn clean_game_title(process_name: &str, window_title: &str) -> String {
     let lower_exe = process_name.to_lowercase();
@@ -101,7 +251,8 @@ fn inspect_hwnd(hwnd: windows::Win32::Foundation::HWND, config: &AppConfig) -> O
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, GWL_STYLE, WS_CAPTION,
     };
 
     unsafe {
@@ -131,13 +282,6 @@ fn inspect_hwnd(hwnd: windows::Win32::Foundation::HWND, config: &AppConfig) -> O
 
         let full_path = String::from_utf16_lossy(&path_buf[..size as usize]);
         let lower_path = full_path.to_lowercase();
-        // Never treat Windows OS / SystemApps / overlays (e.g. TextInputHost / Windows Input Experience) as games
-        if lower_path.starts_with("c:\\windows\\")
-            || lower_path.contains("\\systemapps\\")
-            || lower_path.contains("\\nvidia corporation\\")
-        {
-            return None;
-        }
 
         let process_name = Path::new(&full_path)
             .file_name()
@@ -146,26 +290,6 @@ fn inspect_hwnd(hwnd: windows::Win32::Foundation::HWND, config: &AppConfig) -> O
             .to_string();
 
         let lower = process_name.to_lowercase();
-        const ALWAYS_IGNORE: &[&str] = &[
-            "textinputhost.exe",
-            "shellexperiencehost.exe",
-            "startmenuexperiencehost.exe",
-            "searchhost.exe",
-            "applicationframehost.exe",
-            "lockapp.exe",
-            "gamebar.exe",
-            "nvidia overlay.exe",
-            "clippy-ui.exe",
-            "clippy-background.exe",
-            "clippy-daemon.exe",
-            "medal.exe",
-            "medalencoder.exe",
-            "discord.exe",
-            "t3 code.exe",
-            "t3 code (beta).exe",
-            "t3-code.exe",
-            "explorer.exe",
-        ];
         if ALWAYS_IGNORE.contains(&lower.as_str()) {
             return None;
         }
@@ -176,6 +300,21 @@ fn inspect_hwnd(hwnd: windows::Win32::Foundation::HWND, config: &AppConfig) -> O
             .iter()
             .any(|ig| ig.eq_ignore_ascii_case(&lower));
         if is_ignored {
+            return None;
+        }
+
+        let is_explicit = config
+            .games
+            .custom_game_executables
+            .iter()
+            .any(|g| g.eq_ignore_ascii_case(&lower));
+
+        let known_or_library =
+            is_explicit || is_known_game_exe(&process_name) || is_path_in_game_library(&full_path);
+
+        // Skip Windows OS / SystemApps / WindowsApps Microsoft utilities (like Snipping Tool)
+        // unless the user explicitly added it or it's a known game (e.g. Minecraft UWP)
+        if !known_or_library && is_system_or_utility_path(&lower_path) {
             return None;
         }
 
@@ -208,20 +347,17 @@ fn inspect_hwnd(hwnd: windows::Win32::Foundation::HWND, config: &AppConfig) -> O
             (false, false)
         };
 
-        let is_explicit = config
-            .games
-            .custom_game_executables
-            .iter()
-            .any(|g| g.eq_ignore_ascii_case(&lower));
-
-        let known_or_library =
-            is_explicit || is_known_game_exe(&process_name) || is_path_in_game_library(&full_path);
-
-        // Require the game to actually have opened its main window (skip tiny splash/minimized startup boxes)
+        // Require the game to actually have opened its main window (skip tiny splash/minimized startup boxes).
+        // Unknown apps must be true borderless/fullscreen (no WS_CAPTION titlebar) AND load a 3D game/graphics DLL
+        // without being a browser, Electron, WinUI, WPF, or Qt desktop app.
         let is_game = if known_or_library {
             has_size && !IsIconic(hwnd).as_bool()
+        } else if covers_monitor && !window_title.is_empty() && !IsIconic(hwnd).as_bool() {
+            let style = GetWindowLongW(hwnd, GWL_STYLE);
+            let has_titlebar = (style & WS_CAPTION.0 as i32) == WS_CAPTION.0 as i32;
+            !has_titlebar && process_looks_like_3d_game(pid)
         } else {
-            covers_monitor && !window_title.is_empty() && !IsIconic(hwnd).as_bool()
+            false
         };
 
         if !is_game {
@@ -413,4 +549,40 @@ pub fn find_comms_root_pid(_comms_apps: &[String]) -> Option<u32> {
 #[cfg(not(windows))]
 pub fn find_root_pids_for_apps(_app_exes: &[String]) -> Vec<u32> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_3d_games_from_desktop_and_winui_apps() {
+        // Real standalone DirectX / Vulkan / Unity games
+        assert!(classify_process_modules(["ntdll.dll", "d3d11.dll", "UnityPlayer.dll"]));
+        assert!(classify_process_modules(["kernel32.dll", "vulkan-1.dll"]));
+        assert!(classify_process_modules(["kernel32.dll", "d3d12.dll"]));
+
+        // WinUI3 / Snipping Tool / browsers / Electron / Qt apps load d3d11 for UI compositing
+        assert!(!classify_process_modules([
+            "ntdll.dll",
+            "d3d11.dll",
+            "Microsoft.UI.Xaml.dll"
+        ]));
+        assert!(!classify_process_modules(["ntdll.dll", "d3d11.dll", "chrome.dll"]));
+        assert!(!classify_process_modules(["ntdll.dll", "d3d11.dll", "Qt6Widgets.dll"]));
+        // Plain utility with no 3D graphics runtime
+        assert!(!classify_process_modules(["ntdll.dll", "user32.dll", "gdi32.dll"]));
+    }
+
+    #[test]
+    fn skips_microsoft_store_utilities_like_snipping_tool() {
+        assert!(is_system_or_utility_path(
+            "c:\\program files\\windowsapps\\microsoft.screensketch_11.2409.25.0_x64__8wekyb3d8bbwe\\snippingtool\\snippingtool.exe"
+        ));
+        assert!(ALWAYS_IGNORE.contains(&"snippingtool.exe"));
+        assert!(ALWAYS_IGNORE.contains(&"screenclippinghost.exe"));
+        assert!(!is_system_or_utility_path(
+            "d:\\games\\indiegame\\indiegame.exe"
+        ));
+    }
 }

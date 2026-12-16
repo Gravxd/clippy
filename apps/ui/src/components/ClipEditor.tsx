@@ -16,6 +16,7 @@ import {
   Maximize2,
   Mic,
   Minimize2,
+  Music,
   Pause,
   Pencil,
   Play,
@@ -56,6 +57,7 @@ import {
 } from "./SubtitlePanel";
 import { PrivacyBoxOverlay, PrivacyPanel } from "./PrivacyRedaction";
 import { GifMakerModal } from "./GifMakerModal";
+import { AudioExportModal } from "./AudioExportModal";
 
 interface ClipEditorProps {
   clip: ClipRecord;
@@ -251,6 +253,7 @@ export function ClipEditor({
     null
   );
   const [gifModalOpen, setGifModalOpen] = useState(false);
+  const [audioModalOpen, setAudioModalOpen] = useState(false);
   const [grabbingFrame, setGrabbingFrame] = useState(false);
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
 
@@ -532,7 +535,7 @@ export function ClipEditor({
       return [...prev, Number(currentTime.toFixed(2))].sort((a, b) => a - b);
     });
     if (!editorMode) setEditorMode(true);
-    onNotify("Split added — hover any segment to cut it out");
+    onNotify("Split added. Hover any segment to cut it out.");
   };
 
   const handleToggleSegmentCut = (segStart: number, segEnd: number) => {
@@ -1746,7 +1749,7 @@ export function ClipEditor({
                   type="button"
                   disabled={exportingMode !== null}
                   onClick={() => handleExport(false)}
-                  className="py-2.5 rounded-xl bg-accent hover:bg-accent-hover text-white text-xs font-semibold flex items-center justify-center gap-1.5 shadow-md shadow-accent/20 disabled:opacity-50 transition-colors"
+                  className="clippy-btn-primary py-2.5 rounded-lg text-white text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
                 >
                   {exportingMode === "export" ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1760,7 +1763,7 @@ export function ClipEditor({
                   type="button"
                   disabled={exportingMode !== null}
                   onClick={() => handleExport(true)}
-                  className="py-2.5 rounded-xl bg-surface-0 hover:bg-surface-3 border border-zinc-700 text-xs font-semibold text-zinc-100 flex items-center justify-center gap-1.5 disabled:opacity-50 transition-colors"
+                  className="py-2.5 rounded-lg clippy-surface hover:bg-surface-3 hover:border-white/[0.15] text-xs font-semibold text-zinc-100 flex items-center justify-center gap-1.5 active:scale-[0.98] disabled:opacity-50 transition-all"
                 >
                   {exportingMode === "copy" ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1771,7 +1774,7 @@ export function ClipEditor({
                 </button>
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-3 gap-1.5">
                 <button
                   type="button"
                   disabled={exportingMode !== null}
@@ -1780,10 +1783,10 @@ export function ClipEditor({
                     setGifModalOpen(true);
                   }}
                   title="Create a short looping GIF (with optional text captions)"
-                  className="py-2 rounded-xl bg-surface-0/80 hover:bg-surface-3 border border-zinc-800 text-[11px] font-semibold text-zinc-200 flex items-center justify-center gap-1.5 disabled:opacity-50 transition-colors"
+                  className="py-2 rounded-md bg-surface-0 hover:bg-surface-3 text-[11px] font-semibold text-zinc-200 flex items-center justify-center gap-1 disabled:opacity-50 transition-colors"
                 >
-                  <Film className="w-3.5 h-3.5 text-accent" />
-                  Make GIF
+                  <Film className="w-3.5 h-3.5 text-zinc-400" />
+                  GIF
                 </button>
 
                 <button
@@ -1791,14 +1794,28 @@ export function ClipEditor({
                   disabled={grabbingFrame || exportingMode !== null}
                   onClick={handleGrabFrame}
                   title="Export the current frame as a PNG into Screenshots (includes blur & subtitles)"
-                  className="py-2 rounded-xl bg-surface-0/80 hover:bg-surface-3 border border-zinc-800 text-[11px] font-semibold text-zinc-200 flex items-center justify-center gap-1.5 disabled:opacity-50 transition-colors"
+                  className="py-2 rounded-md bg-surface-0 hover:bg-surface-3 text-[11px] font-semibold text-zinc-200 flex items-center justify-center gap-1 disabled:opacity-50 transition-colors"
                 >
                   {grabbingFrame ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
-                    <Camera className="w-3.5 h-3.5 text-emerald-400" />
+                    <Camera className="w-3.5 h-3.5 text-zinc-400" />
                   )}
-                  Grab Frame
+                  Frame
+                </button>
+
+                <button
+                  type="button"
+                  disabled={exportingMode !== null}
+                  onClick={() => {
+                    if (playing) togglePlay();
+                    setAudioModalOpen(true);
+                  }}
+                  title="Export audio only (full mix or a single channel) as MP3, OGG, WAV, M4A, or FLAC"
+                  className="py-2 rounded-md bg-surface-0 hover:bg-surface-3 text-[11px] font-semibold text-zinc-200 flex items-center justify-center gap-1 disabled:opacity-50 transition-colors"
+                >
+                  <Music className="w-3.5 h-3.5 text-zinc-400" />
+                  Audio
                 </button>
               </div>
             </div>
@@ -1934,6 +1951,19 @@ export function ClipEditor({
         onClose={() => setGifModalOpen(false)}
         onNotify={onNotify}
         onScreenshotSaved={onUpdated}
+      />
+
+      <AudioExportModal
+        open={audioModalOpen}
+        clip={clip}
+        edits={edits}
+        tracks={clip.tracks}
+        trimmedDuration={trimmedLen}
+        speed={speed}
+        audioFade={audioFade}
+        defaultExportDir={defaultExportDir}
+        onClose={() => setAudioModalOpen(false)}
+        onNotify={onNotify}
       />
 
       <ConfirmModal

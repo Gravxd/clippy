@@ -59,7 +59,7 @@ export function TitleBar({
     <div
       data-tauri-drag-region
       onDoubleClick={() => appWin.toggleMaximize().catch(() => {})}
-      className="h-11 shrink-0 bg-[#0b0b0e] border-b border-zinc-900/90 flex items-center justify-between pl-3.5 select-none"
+      className="h-11 shrink-0 bg-[#111216] border-b border-white/[0.06] flex items-center justify-between pl-3.5 select-none"
     >
       <div
         data-tauri-drag-region
@@ -75,15 +75,16 @@ export function TitleBar({
           </span>
         </div>
 
-        {/* Single unified live status & quick capture bar */}
+        {/* Single unified live status & quick capture capsule */}
         {config?.wizard_completed && (
-          <div className="hidden md:flex items-center gap-2.5 text-xs pl-3 border-l border-zinc-800/90">
+          <div className="hidden md:flex items-center gap-2.5 text-xs pl-3 border-l border-white/[0.08]">
             {daemon?.running ? (
               <>
+                <div className="flex items-center gap-2.5">
                 {daemon.long_recording ? (
                   <span
                     data-tauri-drag-region
-                    className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/35 text-rose-300 font-semibold pointer-events-none"
+                    className="flex items-center gap-2 px-2 py-0.5 rounded-md bg-rose-500/15 text-rose-300 font-semibold pointer-events-none tabular-nums"
                   >
                     <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
                     Recording · {formatDuration(daemon.long_recording_secs)}
@@ -102,7 +103,7 @@ export function TitleBar({
                             : "bg-zinc-500"
                           : daemon.paused
                             ? "bg-amber-400"
-                            : "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]"
+                            : "bg-[#23a55a]"
                       }`}
                     />
                     <span className="text-zinc-500">
@@ -112,7 +113,7 @@ export function TitleBar({
                           : "Idle:"
                         : daemon.paused
                           ? "Paused:"
-                          : "Now Clipping:"}
+                          : "Clipping"}
                     </span>
                     {daemon.active_game && gameIcons[daemon.active_game] && (
                       <img
@@ -137,10 +138,10 @@ export function TitleBar({
                       onTogglePause();
                     }}
                     title={daemon.paused ? "Resume clipping" : "Pause clipping"}
-                    className={`p-1.5 rounded-lg border active:scale-90 transition-all duration-150 ${
+                    className={`p-1 rounded-md border active:scale-90 transition-all duration-150 ${
                       daemon.paused
                         ? "bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 text-amber-300"
-                        : "bg-surface-2/80 hover:bg-surface-3 border-zinc-800 text-zinc-300 hover:text-white"
+                        : "bg-white/[0.04] hover:bg-white/[0.09] border-white/[0.08] text-zinc-300 hover:text-white"
                     }`}
                   >
                     {daemon.paused ? (
@@ -159,24 +160,25 @@ export function TitleBar({
                       onSaveClipNow();
                     }}
                     title="Save clip now"
-                    className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-accent/15 hover:bg-accent/25 border border-accent/35 text-zinc-100 hover:text-white font-medium transition-colors"
+                    className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-surface-2 hover:bg-surface-3 border border-white/[0.08] text-zinc-100 hover:text-white font-semibold transition-colors"
                   >
                     <Scissors className="w-3 h-3 text-accent" />
                     <span>Clip {shortLen(config.capture.replay_duration_secs)}</span>
                     {config.hotkeys.save_clip && (
-                      <kbd className="px-1.5 py-0.2 rounded bg-surface-0/90 border border-zinc-700/80 text-[10px] font-semibold text-zinc-300">
+                      <kbd className="px-1.5 py-0.2 rounded bg-surface-0 text-[10px] font-semibold text-zinc-400 font-mono">
                         {config.hotkeys.save_clip}
                       </kbd>
                     )}
                   </button>
                 )}
+                </div>
 
                 {config.hotkeys.long_recording && (
                   <span
                     data-tauri-drag-region
                     className="hidden xl:flex items-center gap-1.5 text-zinc-400 pointer-events-none pl-1"
                   >
-                    <kbd className="px-1.5 py-0.5 rounded bg-surface-2 border border-zinc-800 text-[10px] font-semibold text-zinc-200">
+                    <kbd className="px-1.5 py-0.5 rounded bg-surface-2 border border-white/[0.08] text-[10px] font-semibold text-zinc-200 font-mono">
                       {config.hotkeys.long_recording_mode === "hold"
                         ? "Hold "
                         : ""}
@@ -194,7 +196,7 @@ export function TitleBar({
                     e.stopPropagation();
                     onStartDaemon();
                   }}
-                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-accent hover:bg-accent-hover text-white font-semibold transition-colors"
+                  className="clippy-btn-primary flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-white font-semibold"
                 >
                   <Power className="w-3 h-3" />
                   Start Clippy

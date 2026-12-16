@@ -464,7 +464,7 @@ export function SubtitlePanel({
           {/* Inline Word Editor */}
           <div className="space-y-1.5">
             <div className="text-[11px] font-medium text-zinc-400">
-              Edit Words ({words.length}) — click to jump or fix typos
+              Edit Words ({words.length}) · click to jump or fix typos
             </div>
             <div className="max-h-40 overflow-y-auto rounded-xl bg-surface-0/80 border border-zinc-800 p-2 flex flex-wrap gap-1.5">
               {words.map((w, idx) => (

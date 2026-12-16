@@ -51,19 +51,19 @@ Most game clippers eat gigabytes of memory, clutter your PC with background serv
 ## Features
 
 ### Clipping, Recording & Screenshots
-- **Instant Replay Clips** — Save the last `15s`, `30s`, `1m`, `2m`, `3m`, `5m`, or `10m` with a single keypress — from balanced `720p · 60fps` all the way up to `1080p`, `1440p`, `4K (2160p)`, or `Native` at `120fps`.
-- **Long Recording** — Optional **Hold** or **Tap** shortcut (plus an optional corner `REC` timer badge) to record full matches straight into your library, clearly labeled as **Recordings**.
-- **Elgato Stream Deck Plugin** — 1-click Stream Deck integration built right into the **Plugins** tab with **Take Clip**, **Record Toggle** (with live active state & timer), **Take Screenshot**, and **Add Bookmark** keys.
-- **Instant Screenshots** — Optional hotkey and dedicated **Screenshots** tab for full-resolution captures with instant preview and 1-click copy.
-- **Controller / Gamepad Shortcuts** — Bind an optional Xbox / controller button combo (`LB + RB + Back`, `Back + Y`, etc.) to clip without taking your hands off the controller.
-- **Smart Game Detection & Icons** — Automatically detects Steam, Epic, Riot, FiveM, and fullscreen games (staying locked onto your game even if you alt-tab, or capturing your chosen monitor when no game is open) with real game icons and an **Ignored Apps** list.
-- **Per-Game Quality Overrides** — Keep compact defaults for everyday games while recording specific favorites at higher resolution, framerate, quality tier (`Standard / High / Ultra`), or clip length.
+- **Instant Replay Clips** — Save the last `15s`, `30s`, `1m`, `2m`, `3m`, `5m`, or `10m` with a single keypress, from balanced `720p · 60fps` up to `1080p`, `1440p`, `4K (2160p)`, or `Native` at `120fps` with per-resolution bitrate presets.
+- **Full Session & Long Recording** — Record entire gaming sessions automatically from game launch to close with configurable split intervals (`5m`–`60m`), or use a manual **Hold** / **Tap** shortcut with an optional corner `REC` timer badge. Streams straight to disk with crash recovery so you never lose footage if your PC restarts unexpectedly.
+- **Elgato Stream Deck Plugin** — 1-click Stream Deck integration built right into the **Plugins** tab with **Take Clip**, **Record Toggle** (with live active state & timer), **Take Screenshot**, and **Add Bookmark** keys, kept automatically in sync on update.
+- **Multiple Keybinds, Mouse & Controller Shortcuts** — Bind primary and secondary Save Clip shortcuts using keyboard keys, `Win` combos, side mouse buttons (`Mouse3` / `Mouse4` / `Mouse5`), or an Xbox / controller combo (`LB + RB + Back`, `Back + Y`, etc.).
+- **Offline Voice Clip Command *(Beta)*** — Optional hands-free clipping (off by default): say *"Clippy clip that"* to save a clip using Windows' built-in offline speech engine.
+- **Instant Screenshots & Frame Grab** — Dedicated **Screenshots** tab for full-resolution captures, plus a **Grab Frame** button in the editor to export any video frame (with blur boxes, subtitles, or captions) straight to Screenshots and your clipboard.
+- **Smart Game Detection, Idle Mode & Discord Rich Presence** — Automatically detects Steam, Epic, Riot, FiveM, and fullscreen games with real game icons, optional **Only Capture While a Game Is Running** mode (`0%` GPU on desktop), per-game quality overrides, an **Ignored Apps** list, and optional **Discord Rich Presence** showing the game you're clipping.
 - **Vibrant HDR Colors Automatically** — Playing with Windows 11 HDR enabled? Clippy automatically converts HDR gameplay into accurate, vibrant colors instead of washed-out clips.
-- **Subtle In-Game Alerts** — Clean dark-glass popup in whichever screen corner you choose, paired with a gentle confirmation chime and adjustable volume.
+- **Subtle Alerts & Custom Save Sound** — Clean dark-glass popup in whichever screen corner you choose, paired with Clippy's default chime or your own custom `.wav` / `.mp3` / `.ogg` / `.m4a` / `.flac` sound with adjustable volume.
 
 ### Multi-Track Audio & App Filtering
 - **Separate Audio Tracks & Live Meters** — Pick one or multiple Output devices (e.g., Game + Chat channels) and Input devices (Microphones) with live audio meters, clean multi-device search (great for setups like Elgato Wave Link), and a 1-click **Discord / Voice Chat** toggle right in the clip editor.
-- **Mic Noise Gate & Push-to-Talk** — Keep keyboard clatter and background hum out of your mic track with an adjustable noise gate or optional Push-to-Talk key.
+- **Mic Noise Gate & Push-to-Talk** — Keep keyboard clatter and background hum out of your mic track with an adjustable noise gate or optional Push-to-Talk key (keyboard or mouse button).
 - **Mute Background Music & Browsers** — Toggle **Record Game Audio Only** or 1-click mute **YouTube Music / Chrome**, **Spotify**, **Edge**, **Firefox**, or **Brave** so background music never ruins a clip — no virtual audio cables needed.
 - **Isolate Discord** — Optionally keep Discord on its own separate audio track so you can mute or rebalance friends anytime after clipping.
 
@@ -71,15 +71,18 @@ Most game clippers eat gigabytes of memory, clutter your PC with background serv
 - **Quick View & Multi-Track Editor Mode** — Trim and share in seconds, or click **Editor Mode** to collapse the sidebar and open a resizable multi-track timeline with stacked **Video + individual Audio tracks**, per-track waveforms, live playback meters, middle-section **Split & Cut**, fullscreen video preview, and clickable bookmarks.
 - **Filmstrip + Audio Waveform Trimmer** — Drag either end of the visual filmstrip bar, spot loud moments instantly on the waveform, and zoom (`1x`–`8x` or `Ctrl + Scroll`) for frame-accurate edits.
 - **Live Multi-Track Audio Mixer** — Mute, Solo, hide silent channels, or rebalance every audio device in real time without touching your original clip file.
+- **Blur Boxes** — Draw draggable **Frosted** or **Solid** blur boxes in Editor Mode to cover chat windows, usernames, or notifications before sharing.
+- **GIF Maker, Grab Frame & Audio-Only Export** — Turn any `1s`–`10s` moment into a looping GIF with optional top/bottom captions, grab a single PNG frame straight into Screenshots, or export trimmed audio (your full mixer balance or any single isolated channel) as `MP3`, `OGG`, `WAV`, `M4A`, or `FLAC`.
 - **Playback Speed, Smooth Fades & Undo/Redo** — Slow-mo or speed up clips (`0.25x`–`2x`), toggle smooth **Audio Fade In / Out**, undo/redo freely (`Ctrl+Z` / `Ctrl+Y`), and never lose work thanks to unsaved-changes prompts.
-- **Auto Subtitles *(Beta)*** — Generate animated word-by-word captions right on your PC with customizable styles, fonts, highlight colors, text size, placement, and quick word editing.
+- **Auto Subtitles *(Beta)*** — Generate animated word-by-word captions locally on your PC (with Fast, Balanced, or **Whisper Large-v3-Turbo** accuracy), customizable styles, fonts, highlight colors, text size, placement, and quick word editing.
 - **Vertical & Square Crops** — Switch between **16:9 Landscape**, **9:16 Vertical (TikTok / Shorts / Reels)**, and **1:1 Square** with a live crop guide.
 - **Organized Library & Montages** — Automatically groups consecutive clips into visual **Gaming Sessions**, filters by **All / Clips / Recordings**, game, or custom tags, sorts by Newest / Oldest / Largest / Longest, and includes **Select** mode for bulk delete, bulk favorite, or **Clip Stitching** into highlight montages.
-- **Quick Sharing & Export** — Rename clips inline (`Enter` to save), right-click for quick actions, browse where to save exports (defaulting to your clips folder) at Original quality or compact sizes (`10 MB` / `25 MB` / `50 MB`), or **Copy File** straight to your clipboard to paste anywhere.
+- **Quick Sharing & Export** — Rename clips inline (`Enter` to save), right-click for quick actions, browse where to save exports at Original quality or compact sizes (`10 MB` / `25 MB` / `50 MB`) with automatic GPU + CPU encoder fallback, or **Copy File** straight to your clipboard to paste anywhere.
 
 ### Easy Management, System & Accessibility
+- **Ctrl+K Settings Search** — Jump straight to and highlight any setting in seconds with the built-in Settings command palette.
 - **Visual Storage & Manual Cleanup** — Pick any drive with live capacity bars, view **Space Used by Game**, set a preset or custom GB storage cap, and manually clean up old clips by game and timeframe while keeping favorites safe.
-- **System, Updates & Accessibility** — Windows startup & minimized tray options, Reduced Motion, High-Contrast Borders, a smooth **Interface Scale slider (`80%`–`125%`)**, single-window focus handling, built-in diagnostic logs, and automatic background updates.
+- **System, Help & Accessibility** — Windows startup & minimized tray options, Reduced Motion, High-Contrast Borders, a smooth **Interface Scale slider (`80%`–`125%`)**, single-window focus handling, built-in diagnostic logs, in-app **Help & Feedback** modal, and automatic background updates.
 
 <p align="center">
   <img src="docs/screenshots/editor.jpg" alt="Clippy Clip Editor, Audio Waveform, and Mixer" width="100%" />

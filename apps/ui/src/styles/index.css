@@ -15,8 +15,8 @@
     font-family: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
-    background-color: #09090b;
-    color: #f4f4f5;
+    background-color: #1a1b20;
+    color: #f2f3f5;
   }
 }
 
@@ -24,6 +24,28 @@
   font-family: "Satoshi", "Inter", system-ui, sans-serif;
   font-weight: 900;
   letter-spacing: -0.025em;
+}
+
+/* Clean flat charcoal panels & solid primary buttons (zero glow, zero gradient) */
+.clippy-surface {
+  background-color: #22242b;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.clippy-btn-primary {
+  background-color: #7c5cff;
+  color: #ffffff;
+  transition: background-color 0.13s ease, transform 0.1s ease;
+}
+.clippy-btn-primary:hover:not(:disabled) {
+  background-color: #6c4bf0;
+}
+.clippy-btn-primary:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.clippy-stage-glow {
+  background-color: #1a1b20;
 }
 
 /* Custom slim scrollbars */
@@ -35,14 +57,14 @@
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #27272f;
+  background: rgba(255, 255, 255, 0.14);
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #3f3f4a;
+  background: rgba(255, 255, 255, 0.24);
 }
 
-/* Custom sleek range inputs */
+/* Clean flat range inputs (zero glow!) */
 input[type="range"].clippy-slider {
   -webkit-appearance: none;
   appearance: none;
@@ -50,9 +72,9 @@ input[type="range"].clippy-slider {
   cursor: pointer;
 }
 input[type="range"].clippy-slider::-webkit-slider-runnable-track {
-  height: 5px;
+  height: 4px;
   border-radius: 9999px;
-  background: #27272f;
+  background: #131418;
 }
 input[type="range"].clippy-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
@@ -60,13 +82,15 @@ input[type="range"].clippy-slider::-webkit-slider-thumb {
   width: 14px;
   height: 14px;
   border-radius: 9999px;
-  background: #f4f4f5;
-  border: 2px solid #7c5cff;
-  margin-top: -4.5px;
+  background: #ffffff;
+  border: none;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
+  margin-top: -5px;
   transition: transform 0.12s ease;
 }
-input[type="range"].clippy-slider:hover::-webkit-slider-thumb {
-  transform: scale(1.15);
+input[type="range"].clippy-slider:hover::-webkit-slider-thumb,
+input[type="range"].clippy-slider:active::-webkit-slider-thumb {
+  transform: scale(1.1);
 }
 
 @keyframes menu-pop {
@@ -84,6 +108,21 @@ input[type="range"].clippy-slider:hover::-webkit-slider-thumb {
   animation: menu-pop 0.13s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+@keyframes panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-panel-in {
+  animation: panel-in 0.15s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
 /* Accessibility overrides */
 html.reduce-motion *,
 html.reduce-motion *::before,
@@ -92,6 +131,7 @@ html.reduce-motion *::after {
   transition-duration: 0.001ms !important;
 }
 
+html.high-contrast .clippy-surface,
 html.high-contrast .border-zinc-800,
 html.high-contrast .border-zinc-800\/90,
 html.high-contrast .border-zinc-900 {

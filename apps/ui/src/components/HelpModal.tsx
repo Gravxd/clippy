@@ -36,11 +36,11 @@ export function HelpModal({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md rounded-2xl bg-surface-1 border border-zinc-800 shadow-2xl overflow-hidden"
+        className="animate-panel-in w-full max-w-md rounded-xl bg-surface-2 border border-white/[0.08] shadow-2xl shadow-black/60 overflow-hidden"
       >
-        <div className="px-5 py-4 border-b border-zinc-800/90 flex items-center justify-between">
+        <div className="px-5 py-4 border-b border-white/[0.06] flex items-center justify-between">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-xl bg-accent/15 text-accent flex items-center justify-center">
+            <div className="w-8 h-8 rounded-lg bg-surface-1 text-zinc-200 flex items-center justify-center">
               <HelpCircle className="w-4 h-4" />
             </div>
             <div>

@@ -97,15 +97,17 @@ impl UpdaterManager {
     }
 
     pub fn spawn_check(&self, app: AppHandle, auto_download: bool) {
-        {
+        let already_ready_version: Option<String> = {
             let cur = self.state.lock();
-            if matches!(
-                *cur,
-                UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Ready { .. }
-            ) {
-                return;
+            match &*cur {
+                UpdateState::Checking | UpdateState::Downloading { .. } => return,
+                UpdateState::Ready { version, .. } => Some(version.clone()),
+                _ => None,
             }
-        }
+        };
+
+        // Clean up any leftover *.old files from a previous locked-file swap
+        cleanup_old_binaries();
 
         let state = self.state.clone();
         let downloaded_zip = self.downloaded_zip.clone();
@@ -115,7 +117,9 @@ impl UpdaterManager {
         };
 
         tauri::async_runtime::spawn(async move {
-            mgr.set_state(&app, UpdateState::Checking);
+            if already_ready_version.is_none() {
+                mgr.set_state(&app, UpdateState::Checking);
+            }
 
             let client = match reqwest::Client::builder()
                 .user_agent(format!("Clippy/{CURRENT_VERSION}"))
@@ -124,60 +128,85 @@ impl UpdaterManager {
             {
                 Ok(c) => c,
                 Err(e) => {
-                    mgr.set_state(
-                        &app,
-                        UpdateState::Error {
-                            message: e.to_string(),
-                        },
-                    );
+                    if already_ready_version.is_none() {
+                        mgr.set_state(
+                            &app,
+                            UpdateState::Error {
+                                message: e.to_string(),
+                            },
+                        );
+                    }
                     return;
                 }
             };
 
-            let resp = match client.get(UPDATE_MANIFEST_URL).send().await {
+            let cache_bust = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let manifest_url = format!("{UPDATE_MANIFEST_URL}?t={cache_bust}");
+
+            let resp = match client
+                .get(&manifest_url)
+                .header("Cache-Control", "no-cache")
+                .send()
+                .await
+            {
                 Ok(r) => r,
                 Err(_) => {
-                    // Offline or private repo without public release yet — stay quiet as up-to-date
+                    // Offline or private repo without public release yet — stay quiet
+                    if already_ready_version.is_none() {
+                        mgr.set_state(
+                            &app,
+                            UpdateState::UpToDate {
+                                current_version: CURRENT_VERSION.to_string(),
+                            },
+                        );
+                    }
+                    return;
+                }
+            };
+
+            if !resp.status().is_success() {
+                if already_ready_version.is_none() {
                     mgr.set_state(
                         &app,
                         UpdateState::UpToDate {
                             current_version: CURRENT_VERSION.to_string(),
                         },
                     );
-                    return;
                 }
-            };
-
-            if !resp.status().is_success() {
-                mgr.set_state(
-                    &app,
-                    UpdateState::UpToDate {
-                        current_version: CURRENT_VERSION.to_string(),
-                    },
-                );
                 return;
             }
 
             let manifest: ReleaseManifest = match resp.json().await {
                 Ok(m) => m,
                 Err(_) => {
+                    if already_ready_version.is_none() {
+                        mgr.set_state(
+                            &app,
+                            UpdateState::UpToDate {
+                                current_version: CURRENT_VERSION.to_string(),
+                            },
+                        );
+                    }
+                    return;
+                }
+            };
+
+            if !should_download_update(
+                &manifest.version,
+                CURRENT_VERSION,
+                already_ready_version.as_deref(),
+            ) {
+                if already_ready_version.is_none() {
                     mgr.set_state(
                         &app,
                         UpdateState::UpToDate {
                             current_version: CURRENT_VERSION.to_string(),
                         },
                     );
-                    return;
                 }
-            };
-
-            if !is_newer(&manifest.version, CURRENT_VERSION) {
-                mgr.set_state(
-                    &app,
-                    UpdateState::UpToDate {
-                        current_version: CURRENT_VERSION.to_string(),
-                    },
-                );
                 return;
             }
 
@@ -193,10 +222,12 @@ impl UpdaterManager {
                 return;
             }
 
-            // Safety guard: only download updates from the official GitHub Releases host with a SHA-256 hash
-            if !manifest
-                .url
-                .starts_with("https://github.com/Gravxd/clippy/releases/download/")
+            // Safety guard: only download updates from the official GitHub Releases host
+            // with a valid semver version string and SHA-256 hash
+            if !is_safe_version_string(&manifest.version)
+                || !manifest
+                    .url
+                    .starts_with("https://github.com/Gravxd/clippy/releases/download/")
                 || manifest.sha256.as_deref().unwrap_or("").trim().len() != 64
             {
                 mgr.set_state(
@@ -313,7 +344,15 @@ impl UpdaterManager {
                 }
             }
 
-            *mgr.downloaded_zip.lock() = Some(dl_path);
+            let prev_zip = {
+                let mut slot = mgr.downloaded_zip.lock();
+                slot.replace(dl_path)
+            };
+            if let Some(old_path) = prev_zip {
+                if old_path != updates_dir.join(format!("clippy-{}.zip", manifest.version)) {
+                    let _ = fs::remove_file(old_path);
+                }
+            }
             mgr.set_state(
                 &app,
                 UpdateState::Ready {
@@ -351,25 +390,70 @@ impl UpdaterManager {
                 .await;
         }
 
-        let helper_ps1 = AppConfig::cache_dir().join("updates").join("apply-update.ps1");
+        let updates_dir = AppConfig::cache_dir().join("updates");
+        let stage_dir = updates_dir.join("stage");
+        let helper_ps1 = updates_dir.join("apply-update.ps1");
         let script = format!(
             r#"
-$ErrorActionPreference = 'SilentlyContinue'
-for ($i = 0; $i -lt 30; $i++) {{
+$ErrorActionPreference = 'Stop'
+$zip = '{}'
+$stage = '{}'
+$dest = '{}'
+$bgExe = '{}'
+$uiExe = '{}'
+
+for ($i = 0; $i -lt 35; $i++) {{
     $p = Get-Process -Name 'clippy-ui','clippy-background','clippy-daemon' -ErrorAction SilentlyContinue
     if (-not $p) {{ break }}
-    if ($i -ge 8) {{ $p | Stop-Process -Force }}
+    if ($i -ge 8) {{ $p | Stop-Process -Force -ErrorAction SilentlyContinue }}
     Start-Sleep -Milliseconds 200
 }}
-Expand-Archive -Path '{}' -DestinationPath '{}' -Force
-Remove-Item '{}' -Force
-Start-Process '{}'
-Start-Sleep -Milliseconds 350
-Start-Process '{}'
+# Let Windows / Defender release executable file handles before swapping binaries
+Start-Sleep -Milliseconds 450
+
+if (Test-Path $stage) {{ Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue }}
+New-Item -ItemType Directory -Force -Path $stage | Out-Null
+Expand-Archive -Path $zip -DestinationPath $stage -Force
+
+$allCopied = $true
+Get-ChildItem -Path $stage -File | ForEach-Object {{
+    $target = Join-Path $dest $_.Name
+    $copied = $false
+    for ($try = 0; $try -lt 15; $try++) {{
+        try {{
+            Copy-Item -Path $_.FullName -Destination $target -Force -ErrorAction Stop
+            $copied = $true
+            break
+        }} catch {{
+            # On Windows, renaming a locked exe lets us place the new binary cleanly
+            if ($try -ge 4 -and (Test-Path $target)) {{
+                try {{
+                    $oldPath = "$target.old"
+                    if (Test-Path $oldPath) {{ Remove-Item $oldPath -Force -ErrorAction SilentlyContinue }}
+                    Move-Item -Path $target -Destination $oldPath -Force -ErrorAction Stop
+                    Copy-Item -Path $_.FullName -Destination $target -Force -ErrorAction Stop
+                    $copied = $true
+                    break
+                }} catch {{}}
+            }}
+            Start-Sleep -Milliseconds 250
+        }}
+    }}
+    if (-not $copied) {{ $allCopied = $false }}
+}}
+
+Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+if ($allCopied) {{
+    Remove-Item $zip -Force -ErrorAction SilentlyContinue
+}}
+
+Start-Process $bgExe
+Start-Sleep -Milliseconds 400
+Start-Process $uiExe
 "#,
             zip_path.to_string_lossy().replace('\'', "''"),
+            stage_dir.to_string_lossy().replace('\'', "''"),
             install_dir.to_string_lossy().replace('\'', "''"),
-            zip_path.to_string_lossy().replace('\'', "''"),
             install_dir
                 .join("clippy-background.exe")
                 .to_string_lossy()
@@ -403,5 +487,74 @@ Start-Process '{}'
 
         app.exit(0);
         Ok(())
+    }
+}
+
+fn should_download_update(
+    remote_version: &str,
+    current_version: &str,
+    already_ready_version: Option<&str>,
+) -> bool {
+    let baseline = already_ready_version.unwrap_or(current_version);
+    is_newer(remote_version, baseline)
+}
+
+fn cleanup_old_binaries() {
+    let Ok(cur) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = cur.parent() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("old"))
+            .unwrap_or(false)
+        {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn is_safe_version_string(v: &str) -> bool {
+    let trimmed = v.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 32
+        && !trimmed.contains("..")
+        && trimmed.starts_with(|c: char| c.is_ascii_digit())
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unsafe_manifest_versions() {
+        assert!(is_safe_version_string("0.1.10"));
+        assert!(is_safe_version_string("1.2.3-beta.1"));
+        assert!(!is_safe_version_string("../evil"));
+        assert!(!is_safe_version_string("0.1.10\\..\\bad"));
+        assert!(!is_safe_version_string("0.1.10/bad"));
+        assert!(!is_safe_version_string(""));
+    }
+
+    #[test]
+    fn upgrades_staged_ready_update_when_newer_release_ships() {
+        // Multiple versions behind -> jumps straight to latest
+        assert!(should_download_update("0.1.10", "0.1.7", None));
+        // Already downloaded 0.1.8, then 0.1.10 ships -> supersedes staged 0.1.8
+        assert!(should_download_update("0.1.10", "0.1.7", Some("0.1.8")));
+        // Already downloaded latest 0.1.10 -> no redundant re-download
+        assert!(!should_download_update("0.1.10", "0.1.7", Some("0.1.10")));
+        // Already running latest
+        assert!(!should_download_update("0.1.10", "0.1.10", None));
     }
 }

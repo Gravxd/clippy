@@ -19,12 +19,12 @@ export function ToggleSwitch({
         e.stopPropagation();
         onChange(!checked);
       }}
-      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full p-[0.1875rem] transition-colors duration-200 focus:outline-none ${
-        checked ? "bg-accent" : "bg-zinc-700/90 hover:bg-zinc-600"
+      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full p-[0.1875rem] transition-colors duration-150 focus:outline-none ${
+        checked ? "bg-accent" : "bg-[#3f424c] hover:bg-[#4b4f5b]"
       }`}
     >
       <span
-        className={`block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform duration-200 ${
+        className={`block h-3.5 w-3.5 rounded-full bg-white transition-transform duration-150 ease-out ${
           checked ? "translate-x-4" : "translate-x-0"
         }`}
       />

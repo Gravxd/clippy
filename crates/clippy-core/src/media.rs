@@ -83,6 +83,57 @@ pub struct GifExportOptions {
     pub output_path: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioExportFormat {
+    #[default]
+    Mp3,
+    Ogg,
+    Wav,
+    M4a,
+    Flac,
+}
+
+impl AudioExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mp3 => "mp3",
+            Self::Ogg => "ogg",
+            Self::Wav => "wav",
+            Self::M4a => "m4a",
+            Self::Flac => "flac",
+        }
+    }
+
+    pub fn ffmpeg_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Mp3 => &["-c:a", "libmp3lame", "-b:a", "320k"],
+            Self::Ogg => &["-c:a", "libvorbis", "-q:a", "6"],
+            Self::Wav => &["-c:a", "pcm_s16le"],
+            Self::M4a => &["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"],
+            Self::Flac => &["-c:a", "flac"],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioExportOptions {
+    #[serde(default)]
+    pub format: AudioExportFormat,
+    /// `None` exports the active Mixer balance (respecting mutes & volumes);
+    /// `Some(track_id)` exports just that single isolated channel.
+    #[serde(default)]
+    pub track_id: Option<String>,
+    #[serde(default = "default_speed")]
+    pub speed: f32,
+    #[serde(default)]
+    pub fade_in_secs: f32,
+    #[serde(default)]
+    pub fade_out_secs: f32,
+    pub copy_to_clipboard: bool,
+    pub output_path: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GrabFrameOptions {
     pub timestamp_secs: f64,
@@ -132,6 +183,138 @@ pub fn find_ffmpeg() -> PathBuf {
         }
     }
     PathBuf::from("ffmpeg")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoEncoder {
+    Nvenc,
+    Amf,
+    Qsv,
+    X264,
+}
+
+static PREFERRED_VIDEO_ENCODER: OnceLock<VideoEncoder> = OnceLock::new();
+
+fn preferred_video_encoder() -> VideoEncoder {
+    *PREFERRED_VIDEO_ENCODER.get_or_init(|| {
+        let caps = crate::hardware::probe_hardware_capabilities();
+        let name = caps.h264_name.unwrap_or_default().to_ascii_lowercase();
+        if name.contains("nvidia") {
+            VideoEncoder::Nvenc
+        } else if name.contains("amd") || name.contains("radeon") {
+            VideoEncoder::Amf
+        } else if name.contains("intel") || name.contains("quick sync") {
+            VideoEncoder::Qsv
+        } else {
+            VideoEncoder::X264
+        }
+    })
+}
+
+fn push_video_encode_args(
+    args: &mut Vec<String>,
+    encoder: VideoEncoder,
+    target_bitrate_kbps: Option<u32>,
+) {
+    match (encoder, target_bitrate_kbps) {
+        (VideoEncoder::Nvenc, None) => {
+            args.extend(
+                ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-pix_fmt", "yuv420p"]
+                    .into_iter()
+                    .map(String::from),
+            );
+        }
+        (VideoEncoder::Amf, None) => {
+            args.extend(
+                [
+                    "-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "20",
+                    "-qp_p", "20", "-pix_fmt", "yuv420p",
+                ]
+                .into_iter()
+                .map(String::from),
+            );
+        }
+        (VideoEncoder::Qsv, None) => {
+            args.extend(
+                [
+                    "-c:v",
+                    "h264_qsv",
+                    "-preset",
+                    "medium",
+                    "-global_quality",
+                    "20",
+                    "-pix_fmt",
+                    "yuv420p",
+                ]
+                .into_iter()
+                .map(String::from),
+            );
+        }
+        (VideoEncoder::X264, None) => {
+            args.extend(
+                [
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    "20",
+                    "-pix_fmt",
+                    "yuv420p",
+                ]
+                .into_iter()
+                .map(String::from),
+            );
+        }
+        (enc, Some(video_kbps)) => {
+            let maxrate = format!("{}k", (video_kbps as f64 * 1.15) as u32);
+            let bufsize = format!("{}k", video_kbps * 2);
+            let bv = format!("{video_kbps}k");
+            match enc {
+                VideoEncoder::Nvenc => {
+                    args.extend(
+                        [
+                            "-c:v", "h264_nvenc", "-preset", "p5", "-b:v", &bv, "-maxrate",
+                            &maxrate, "-bufsize", &bufsize, "-pix_fmt", "yuv420p",
+                        ]
+                        .into_iter()
+                        .map(String::from),
+                    );
+                }
+                VideoEncoder::Amf => {
+                    args.extend(
+                        [
+                            "-c:v", "h264_amf", "-quality", "balanced", "-rc", "vbr_peak", "-b:v",
+                            &bv, "-maxrate", &maxrate, "-bufsize", &bufsize, "-pix_fmt",
+                            "yuv420p",
+                        ]
+                        .into_iter()
+                        .map(String::from),
+                    );
+                }
+                VideoEncoder::Qsv => {
+                    args.extend(
+                        [
+                            "-c:v", "h264_qsv", "-preset", "medium", "-b:v", &bv, "-maxrate",
+                            &maxrate, "-bufsize", &bufsize, "-pix_fmt", "yuv420p",
+                        ]
+                        .into_iter()
+                        .map(String::from),
+                    );
+                }
+                VideoEncoder::X264 => {
+                    args.extend(
+                        [
+                            "-c:v", "libx264", "-preset", "veryfast", "-b:v", &bv, "-maxrate",
+                            &maxrate, "-bufsize", &bufsize, "-pix_fmt", "yuv420p",
+                        ]
+                        .into_iter()
+                        .map(String::from),
+                    );
+                }
+            }
+        }
+    }
 }
 
 pub fn new_hidden_cmd(program: impl AsRef<std::ffi::OsStr>) -> Command {
@@ -688,7 +871,7 @@ pub fn export_edited_clip(
         .collect();
 
     let ffmpeg = find_ffmpeg();
-    let mut cmd = new_hidden_cmd(&ffmpeg);
+    let mut base_args: Vec<String> = Vec::new();
 
     let atempo_chain = if !speed_changed {
         String::new()
@@ -756,7 +939,7 @@ pub fn export_edited_clip(
 
     if has_cuts {
         // Multi-segment cut & concat inside a single filter_complex graph
-        cmd.args(["-y", "-i", &clip.file_path]);
+        base_args.extend(["-y", "-i", &clip.file_path].into_iter().map(String::from));
         let mut filter = String::new();
         let mut concat_inputs = String::new();
 
@@ -829,7 +1012,11 @@ pub fn export_edited_clip(
             } else {
                 filter.push_str(&format!("[acat]{}[aout]", a_post.trim_start_matches(',')));
             }
-            cmd.args(["-filter_complex", &filter, "-map", "[vout]", "-map", "[aout]"]);
+            base_args.extend(
+                ["-filter_complex", &filter, "-map", "[vout]", "-map", "[aout]"]
+                    .into_iter()
+                    .map(String::from),
+            );
         } else {
             filter.push_str(&format!(
                 "{concat_inputs}concat=n={}:v=1:a=0[vcat];",
@@ -847,18 +1034,20 @@ pub fn export_edited_clip(
             } else {
                 filter.push_str(&format!("[{v_redacted}]null[vout]"));
             }
-            cmd.args(["-filter_complex", &filter, "-map", "[vout]", "-an"]);
+            base_args.extend(
+                ["-filter_complex", &filter, "-map", "[vout]", "-an"]
+                    .into_iter()
+                    .map(String::from),
+            );
         }
     } else {
-        cmd.args([
-            "-y",
-            "-ss",
-            &format!("{start:.3}"),
-            "-to",
-            &format!("{end:.3}"),
-            "-i",
-            &clip.file_path,
-        ]);
+        let start_s = format!("{start:.3}");
+        let end_s = format!("{end:.3}");
+        base_args.extend(
+            ["-y", "-ss", &start_s, "-to", &end_s, "-i", &clip.file_path]
+                .into_iter()
+                .map(String::from),
+        );
 
         if has_privacy_boxes {
             let mut filter = String::new();
@@ -893,22 +1082,28 @@ pub fn export_edited_clip(
                         active_tracks.len()
                     ));
                 }
-                cmd.args(["-filter_complex", &filter, "-map", "[vout]", "-map", "[aout]"]);
+                base_args.extend(
+                    ["-filter_complex", &filter, "-map", "[vout]", "-map", "[aout]"]
+                        .into_iter()
+                        .map(String::from),
+                );
             } else {
-                cmd.args(["-filter_complex", &filter, "-map", "[vout]", "-an"]);
+                base_args.extend(
+                    ["-filter_complex", &filter, "-map", "[vout]", "-an"]
+                        .into_iter()
+                        .map(String::from),
+                );
             }
         } else {
             if has_audio {
                 if active_tracks.len() == 1 {
                     let (idx, vol) = active_tracks[0];
-                    cmd.args([
-                        "-filter_complex",
-                        &format!("[0:a:{idx}]volume={vol:.3}{atempo_chain}{afade_chain}[aout]"),
-                        "-map",
-                        "0:v:0",
-                        "-map",
-                        "[aout]",
-                    ]);
+                    let fc = format!("[0:a:{idx}]volume={vol:.3}{atempo_chain}{afade_chain}[aout]");
+                    base_args.extend(
+                        ["-filter_complex", &fc, "-map", "0:v:0", "-map", "[aout]"]
+                            .into_iter()
+                            .map(String::from),
+                    );
                 } else {
                     let mut filter = String::new();
                     let mut inputs = String::new();
@@ -920,43 +1115,26 @@ pub fn export_edited_clip(
                         "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0{atempo_chain}{afade_chain}[aout]",
                         active_tracks.len()
                     ));
-                    cmd.args([
-                        "-filter_complex",
-                        &filter,
-                        "-map",
-                        "0:v:0",
-                        "-map",
-                        "[aout]",
-                    ]);
+                    base_args.extend(
+                        ["-filter_complex", &filter, "-map", "0:v:0", "-map", "[aout]"]
+                            .into_iter()
+                            .map(String::from),
+                    );
                 }
             } else {
-                cmd.args(["-map", "0:v:0", "-an"]);
+                base_args.extend(["-map", "0:v:0", "-an"].into_iter().map(String::from));
             }
 
             if has_vf {
-                cmd.args(["-vf", &vf_parts.join(",")]);
+                base_args.push("-vf".to_string());
+                base_args.push(vf_parts.join(","));
             }
         }
     }
 
-    match options.target_size {
-        ExportTargetSize::Original if !needs_video_reencode => {
-            // Fast path: video stream-copy (instant, zero quality loss)
-            cmd.args(["-c:v", "copy"]);
-        }
-        ExportTargetSize::Original => {
-            // Frame-accurate trim using NVENC (fast on RTX) with fallback handled below
-            cmd.args([
-                "-c:v",
-                "h264_nvenc",
-                "-preset",
-                "p4",
-                "-cq",
-                "20",
-                "-pix_fmt",
-                "yuv420p",
-            ]);
-        }
+    let (copy_video, target_video_kbps) = match options.target_size {
+        ExportTargetSize::Original if !needs_video_reencode => (true, None),
+        ExportTargetSize::Original => (false, None),
         target => {
             let max_mb = match target {
                 ExportTargetSize::Discord10Mb => 9.5,
@@ -966,30 +1144,46 @@ pub fn export_edited_clip(
             };
             let total_kbps = ((max_mb * 8.0 * 1024.0) / out_duration).floor() as u32;
             let video_kbps = total_kbps.saturating_sub(audio_kbps).max(350);
-            cmd.args([
-                "-c:v",
-                "h264_nvenc",
-                "-preset",
-                "p5",
-                "-b:v",
-                &format!("{video_kbps}k"),
-                "-maxrate",
-                &format!("{}k", (video_kbps as f64 * 1.15) as u32),
-                "-bufsize",
-                &format!("{}k", video_kbps * 2),
-                "-pix_fmt",
-                "yuv420p",
-            ]);
+            (false, Some(video_kbps))
         }
-    }
+    };
 
-    if has_audio {
-        cmd.args(["-c:a", "aac", "-b:a", &format!("{audio_kbps}k")]);
-    }
-    cmd.args(["-movflags", "+faststart"]);
-    cmd.arg(&out_path);
+    let run_export = |encoder: Option<VideoEncoder>| -> Result<std::process::Output> {
+        let mut args = base_args.clone();
+        match encoder {
+            None => {
+                args.push("-c:v".to_string());
+                args.push("copy".to_string());
+            }
+            Some(enc) => {
+                push_video_encode_args(&mut args, enc, target_video_kbps);
+            }
+        }
+        if has_audio {
+            args.extend(
+                ["-c:a", "aac", "-b:a", &format!("{audio_kbps}k")]
+                    .into_iter()
+                    .map(String::from),
+            );
+        }
+        args.push("-movflags".to_string());
+        args.push("+faststart".to_string());
+        let mut cmd = new_hidden_cmd(&ffmpeg);
+        cmd.args(&args).arg(&out_path);
+        cmd.output().context("failed running ffmpeg export")
+    };
 
-    let output = cmd.output().context("failed running ffmpeg export")?;
+    let output = if copy_video {
+        run_export(None)?
+    } else {
+        let pref = preferred_video_encoder();
+        let first = run_export(Some(pref))?;
+        if !first.status.success() && pref != VideoEncoder::X264 {
+            run_export(Some(VideoEncoder::X264))?
+        } else {
+            first
+        }
+    };
     if let Some(ass_p) = temp_ass_path {
         let _ = fs::remove_file(ass_p);
     }
@@ -1067,8 +1261,7 @@ pub fn stitch_clips(clips: &[ClipRecord], title: &str, config: &AppConfig) -> Re
     let out_mp4 = out_dir.join(format!("Montage_{stamp}.mp4"));
 
     let ffmpeg = find_ffmpeg();
-    let mut cmd = new_hidden_cmd(&ffmpeg);
-    cmd.arg("-y");
+    let mut base_args: Vec<String> = vec!["-y".to_string()];
 
     for c in clips {
         let s = c.edits.trim_start.max(0.0);
@@ -1078,7 +1271,11 @@ pub fn stitch_clips(clips: &[ClipRecord], title: &str, config: &AppConfig) -> Re
             .unwrap_or(c.duration_secs)
             .min(c.duration_secs)
             .max(s + 0.1);
-        cmd.args(["-ss", &format!("{s:.3}"), "-to", &format!("{e:.3}"), "-i", &c.file_path]);
+        base_args.extend(
+            ["-ss", &format!("{s:.3}"), "-to", &format!("{e:.3}"), "-i", &c.file_path]
+                .into_iter()
+                .map(String::from),
+        );
     }
 
     let mut filter = String::new();
@@ -1104,31 +1301,32 @@ pub fn stitch_clips(clips: &[ClipRecord], title: &str, config: &AppConfig) -> Re
         clips.len()
     ));
 
-    cmd.args([
-        "-filter_complex",
-        &filter,
-        "-map",
-        "[vout]",
-        "-map",
-        "[aout]",
-        "-c:v",
-        "h264_nvenc",
-        "-preset",
-        "p4",
-        "-cq",
-        "20",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "160k",
-        "-movflags",
-        "+faststart",
-    ]);
-    cmd.arg(&out_mp4);
+    base_args.extend(
+        ["-filter_complex", &filter, "-map", "[vout]", "-map", "[aout]"]
+            .into_iter()
+            .map(String::from),
+    );
 
-    let output = cmd.output().context("failed running ffmpeg stitch")?;
+    let run_stitch = |enc: VideoEncoder| -> Result<std::process::Output> {
+        let mut args = base_args.clone();
+        push_video_encode_args(&mut args, enc, None);
+        args.extend(
+            ["-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart"]
+                .into_iter()
+                .map(String::from),
+        );
+        let mut cmd = new_hidden_cmd(&ffmpeg);
+        cmd.args(&args).arg(&out_mp4);
+        cmd.output().context("failed running ffmpeg stitch")
+    };
+
+    let pref = preferred_video_encoder();
+    let first_try = run_stitch(pref)?;
+    let output = if !first_try.status.success() && pref != VideoEncoder::X264 {
+        run_stitch(VideoEncoder::X264)?
+    } else {
+        first_try
+    };
     if !output.status.success() {
         bail!(
             "ffmpeg stitch failed: {}",
@@ -1393,8 +1591,14 @@ pub fn play_save_sound(volume: f32, custom_path: Option<&str>) {
     use windows::core::PCWSTR;
     use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 
+    const MAX_CUSTOM_SOUND_BYTES: u64 = 10 * 1024 * 1024;
     let wav_bytes = custom_path
         .filter(|p| !p.trim().is_empty())
+        .filter(|p| {
+            fs::metadata(p)
+                .map(|m| m.is_file() && m.len() <= MAX_CUSTOM_SOUND_BYTES)
+                .unwrap_or(false)
+        })
         .and_then(|p| fs::read(p).ok())
         .and_then(|raw| scale_pcm16_wav_in_memory(&raw, volume))
         .unwrap_or_else(|| build_success_chime_wav(volume));
@@ -1473,6 +1677,19 @@ pub(crate) fn build_caption_drawtext_filters(
     filters
 }
 
+pub(crate) fn clamp_gif_window(
+    clip_duration: f64,
+    start_secs: f64,
+    duration_secs: f64,
+) -> (f64, f64) {
+    let max_start = (clip_duration - 0.5).max(0.0);
+    let start = start_secs.clamp(0.0, max_start);
+    let max_dur = (clip_duration - start).clamp(0.5, 10.0);
+    let min_dur = max_dur.min(1.0);
+    let duration = duration_secs.clamp(min_dur, max_dur);
+    (start, duration)
+}
+
 /// Exports a crisp looping GIF (1–10s) using FFmpeg two-stage palette optimization,
 /// applying Blur boxes, aspect crop, and optional top/bottom caption text.
 pub fn export_clip_gif(
@@ -1480,10 +1697,8 @@ pub fn export_clip_gif(
     edits: &ClipEdits,
     options: &GifExportOptions,
 ) -> Result<ExportResult> {
-    let max_start = (clip.duration_secs - 0.5).max(0.0);
-    let start = options.start_secs.clamp(0.0, max_start);
-    let max_dur = (clip.duration_secs - start).clamp(0.5, 10.0);
-    let duration = options.duration_secs.clamp(1.0, max_dur);
+    let (start, duration) =
+        clamp_gif_window(clip.duration_secs, options.start_secs, options.duration_secs);
     let width = (options.width.clamp(240, 800)) & !1;
     let fps = options.fps.clamp(8, 25);
 
@@ -1582,6 +1797,285 @@ pub fn export_clip_gif(
     if !output.status.success() {
         bail!(
             "GIF export failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let size = fs::metadata(&out_path)?.len();
+    let copied = if options.copy_to_clipboard {
+        copy_file_to_clipboard(&out_path).is_ok()
+    } else {
+        false
+    };
+
+    Ok(ExportResult {
+        output_path: out_path.to_string_lossy().to_string(),
+        file_size_bytes: size,
+        copied_to_clipboard: copied,
+    })
+}
+
+/// Exports audio-only from a clip (either the active Mixer balance or one specific track),
+/// applying trim, middle cuts, playback speed, and smooth fades in MP3, OGG, WAV, M4A, or FLAC.
+pub fn export_clip_audio(
+    clip: &ClipRecord,
+    edits: &ClipEdits,
+    options: &AudioExportOptions,
+) -> Result<ExportResult> {
+    let start = edits.trim_start.max(0.0);
+    let end = edits
+        .trim_end
+        .unwrap_or(clip.duration_secs)
+        .min(clip.duration_secs)
+        .max(start + 0.1);
+    let speed = options.speed.clamp(0.25, 2.0);
+    let speed_changed = (speed - 1.0).abs() > 0.01;
+
+    // Build kept intervals by subtracting any middle cut_ranges from [start, end]
+    let mut cuts: Vec<(f64, f64)> = edits
+        .cut_ranges
+        .iter()
+        .filter_map(|c| {
+            let s = c.start.max(start).min(end);
+            let e = c.end.max(start).min(end);
+            if e - s > 0.05 {
+                Some((s, e))
+            } else {
+                None
+            }
+        })
+        .collect();
+    cuts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut merged_cuts: Vec<(f64, f64)> = Vec::new();
+    for (cs, ce) in cuts {
+        if let Some(last) = merged_cuts.last_mut() {
+            if cs <= last.1 + 0.02 {
+                last.1 = last.1.max(ce);
+                continue;
+            }
+        }
+        merged_cuts.push((cs, ce));
+    }
+
+    let mut kept_segments: Vec<(f64, f64)> = Vec::new();
+    let mut cur = start;
+    for (cs, ce) in merged_cuts {
+        if cs - cur > 0.05 {
+            kept_segments.push((cur, cs));
+        }
+        cur = cur.max(ce);
+    }
+    if end - cur > 0.05 {
+        kept_segments.push((cur, end));
+    }
+    if kept_segments.is_empty() {
+        kept_segments.push((start, end));
+    }
+
+    let total_kept_secs: f64 = kept_segments.iter().map(|(s, e)| e - s).sum();
+    let out_duration = (total_kept_secs / speed as f64).max(0.1);
+    let has_cuts = kept_segments.len() > 1
+        || (kept_segments[0].0 - start).abs() > 0.05
+        || (kept_segments[0].1 - end).abs() > 0.05;
+
+    // Select either a single requested track or all unmuted tracks from the Mixer
+    let active_tracks: Vec<(usize, f32)> = if let Some(ref tid) = options.track_id {
+        let track = clip
+            .tracks
+            .iter()
+            .find(|t| t.id == *tid)
+            .ok_or_else(|| anyhow::anyhow!("Selected audio track not found in this clip"))?;
+        let vol = edits.track_volumes.get(&track.id).copied().unwrap_or(1.0).clamp(0.05, 2.0);
+        vec![(track.stream_index, vol)]
+    } else {
+        let isolated: Vec<_> = clip
+            .tracks
+            .iter()
+            .filter(|t| t.kind != AudioTrackKind::Mix)
+            .collect();
+        let candidates = if isolated.is_empty() {
+            clip.tracks.iter().collect::<Vec<_>>()
+        } else {
+            isolated
+        };
+        candidates
+            .into_iter()
+            .filter_map(|t| {
+                let muted = edits.track_mutes.get(&t.id).copied().unwrap_or(false);
+                let vol = edits.track_volumes.get(&t.id).copied().unwrap_or(1.0);
+                if muted || vol <= 0.001 {
+                    None
+                } else {
+                    Some((t.stream_index, vol.clamp(0.0, 2.0)))
+                }
+            })
+            .collect()
+    };
+
+    if active_tracks.is_empty() {
+        bail!("All audio tracks are muted — unmute at least one track or pick a specific channel.");
+    }
+
+    let ext = options.format.extension();
+    let out_path = match &options.output_path {
+        Some(p) => {
+            let mut target = p.clone();
+            if target.extension().is_none() {
+                target.set_extension(ext);
+            }
+            target
+        }
+        None => {
+            let exports_dir = if options.copy_to_clipboard {
+                AppConfig::cache_dir().join("exports")
+            } else {
+                AppConfig::load_or_default()
+                    .map(|c| c.storage.clips_dir.join("Exports"))
+                    .unwrap_or_else(|_| AppConfig::cache_dir().join("exports"))
+            };
+            fs::create_dir_all(&exports_dir)?;
+            let safe_title: String = clip
+                .title
+                .chars()
+                .map(|c| {
+                    if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let track_tag = options
+                .track_id
+                .as_deref()
+                .and_then(|id| clip.tracks.iter().find(|t| t.id == id))
+                .map(|t| {
+                    t.label
+                        .chars()
+                        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+                        .collect::<String>()
+                })
+                .unwrap_or_else(|| "audio".to_string());
+            exports_dir.join(format!(
+                "{}_{}_{}.{ext}",
+                safe_title.trim().replace(' ', "_"),
+                track_tag,
+                Uuid::new_v4().to_string().split('-').next().unwrap_or("aud")
+            ))
+        }
+    };
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let atempo_chain = if !speed_changed {
+        String::new()
+    } else if speed < 0.5 {
+        format!(",atempo=0.5,atempo={:.4}", speed / 0.5)
+    } else {
+        format!(",atempo={speed:.4}")
+    };
+
+    let fade_in = options.fade_in_secs.clamp(0.0, (out_duration as f32 * 0.45).min(5.0));
+    let fade_out = options.fade_out_secs.clamp(0.0, (out_duration as f32 * 0.45).min(5.0));
+    let mut afade_chain = String::new();
+    if fade_in > 0.05 {
+        afade_chain.push_str(&format!(",afade=t=in:st=0:d={fade_in:.2}"));
+    }
+    if fade_out > 0.05 {
+        let st = (out_duration - fade_out as f64).max(0.0);
+        afade_chain.push_str(&format!(",afade=t=out:st={st:.2}:d={fade_out:.2}"));
+    }
+
+    let ffmpeg = find_ffmpeg();
+    let mut cmd = new_hidden_cmd(&ffmpeg);
+
+    if has_cuts {
+        cmd.args(["-y", "-i", &clip.file_path]);
+        let mut filter = String::new();
+        if active_tracks.len() == 1 {
+            let (idx, vol) = active_tracks[0];
+            filter.push_str(&format!("[0:a:{idx}]volume={vol:.3}[amix_all];"));
+        } else {
+            let mut inputs = String::new();
+            for (i, (idx, vol)) in active_tracks.iter().enumerate() {
+                filter.push_str(&format!("[0:a:{idx}]volume={vol:.3}[at{i}];"));
+                inputs.push_str(&format!("[at{i}]"));
+            }
+            filter.push_str(&format!(
+                "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0[amix_all];",
+                active_tracks.len()
+            ));
+        }
+        if kept_segments.len() > 1 {
+            let mut splits = String::new();
+            for i in 0..kept_segments.len() {
+                splits.push_str(&format!("[asrc{i}]"));
+            }
+            filter.push_str(&format!(
+                "[amix_all]asplit={}{splits};",
+                kept_segments.len()
+            ));
+        }
+        let mut concat_inputs = String::new();
+        for (i, (seg_s, seg_e)) in kept_segments.iter().enumerate() {
+            let src = if kept_segments.len() > 1 {
+                format!("[asrc{i}]")
+            } else {
+                "[amix_all]".to_string()
+            };
+            filter.push_str(&format!(
+                "{src}atrim=start={seg_s:.3}:end={seg_e:.3},asetpts=PTS-STARTPTS[as{i}];"
+            ));
+            concat_inputs.push_str(&format!("[as{i}]"));
+        }
+        filter.push_str(&format!(
+            "{concat_inputs}concat=n={}:v=0:a=1[acat];",
+            kept_segments.len()
+        ));
+        let post = format!("{atempo_chain}{afade_chain}");
+        if post.is_empty() {
+            filter.push_str("[acat]anull[aout]");
+        } else {
+            filter.push_str(&format!("[acat]{}[aout]", post.trim_start_matches(',')));
+        }
+        cmd.args(["-filter_complex", &filter, "-map", "[aout]", "-vn"]);
+    } else {
+        cmd.args([
+            "-y",
+            "-ss",
+            &format!("{start:.3}"),
+            "-to",
+            &format!("{end:.3}"),
+            "-i",
+            &clip.file_path,
+        ]);
+        let filter = if active_tracks.len() == 1 {
+            let (idx, vol) = active_tracks[0];
+            format!("[0:a:{idx}]volume={vol:.3}{atempo_chain}{afade_chain}[aout]")
+        } else {
+            let mut f = String::new();
+            let mut inputs = String::new();
+            for (i, (idx, vol)) in active_tracks.iter().enumerate() {
+                f.push_str(&format!("[0:a:{idx}]volume={vol:.3}[a{i}];"));
+                inputs.push_str(&format!("[a{i}]"));
+            }
+            f.push_str(&format!(
+                "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0{atempo_chain}{afade_chain}[aout]",
+                active_tracks.len()
+            ));
+            f
+        };
+        cmd.args(["-filter_complex", &filter, "-map", "[aout]", "-vn"]);
+    }
+
+    cmd.args(options.format.ffmpeg_args());
+    cmd.arg(&out_path);
+
+    let output = cmd.output().context("failed running ffmpeg audio export")?;
+    if !output.status.success() {
+        bail!(
+            "Audio export failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -1742,6 +2236,29 @@ mod tests {
         // Verify muted volume zeros PCM data payload
         let muted = scale_pcm16_wav_in_memory(&base, 0.0).expect("should mute");
         assert!(muted[44..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn audio_export_formats_map_extensions_and_codecs() {
+        assert_eq!(AudioExportFormat::Mp3.extension(), "mp3");
+        assert!(AudioExportFormat::Mp3.ffmpeg_args().contains(&"libmp3lame"));
+        assert_eq!(AudioExportFormat::Ogg.extension(), "ogg");
+        assert!(AudioExportFormat::Ogg.ffmpeg_args().contains(&"libvorbis"));
+        assert_eq!(AudioExportFormat::Wav.extension(), "wav");
+        assert!(AudioExportFormat::Wav.ffmpeg_args().contains(&"pcm_s16le"));
+        assert_eq!(AudioExportFormat::M4a.extension(), "m4a");
+        assert_eq!(AudioExportFormat::Flac.extension(), "flac");
+    }
+
+    #[test]
+    fn gif_window_clamp_never_panics_near_clip_end() {
+        let (start, dur) = clamp_gif_window(10.0, 9.8, 3.0);
+        assert!((start - 9.5).abs() < 0.001);
+        assert!((dur - 0.5).abs() < 0.001);
+
+        let (s2, d2) = clamp_gif_window(0.3, 0.0, 5.0);
+        assert_eq!(s2, 0.0);
+        assert!((d2 - 0.5).abs() < 0.001);
     }
 
     #[test]

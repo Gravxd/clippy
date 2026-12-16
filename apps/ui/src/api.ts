@@ -91,6 +91,11 @@ export const api = {
     invoke<ExportResult>("export_clip", { clipId, edits, options }),
   exportClipGif: (clipId: string, edits: ClipEdits, options: GifExportOptions) =>
     invoke<ExportResult>("export_clip_gif", { clipId, edits, options }),
+  exportClipAudio: (
+    clipId: string,
+    edits: ClipEdits,
+    options: import("./types").AudioExportOptions
+  ) => invoke<ExportResult>("export_clip_audio", { clipId, edits, options }),
   grabClipFrame: (clipId: string, edits: ClipEdits, options: GrabFrameOptions) =>
     invoke<ScreenshotRecord>("grab_clip_frame", { clipId, edits, options }),
   prepareCustomSaveSound: (sourcePath: string) =>
@@ -147,6 +152,25 @@ export const api = {
       title: "Save GIF",
       defaultPath: defaultFileName,
       filters: [{ name: "Animated GIF", extensions: ["gif"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
+  pickAudioExportPath: async (
+    defaultFileName: string,
+    ext: string
+  ): Promise<string | null> => {
+    const labelMap: Record<string, string> = {
+      mp3: "MP3 Audio",
+      ogg: "OGG Vorbis Audio",
+      wav: "WAV Lossless Audio",
+      m4a: "M4A AAC Audio",
+      flac: "FLAC Lossless Audio",
+    };
+    const selected = await save({
+      title: "Export Audio",
+      defaultPath: defaultFileName,
+      filters: [{ name: labelMap[ext] ?? "Audio File", extensions: [ext] }],
     });
     return typeof selected === "string" ? selected : null;
   },

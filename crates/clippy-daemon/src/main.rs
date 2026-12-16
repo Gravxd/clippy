@@ -145,6 +145,24 @@ fn spawn_disk_session_save(
     })
 }
 
+fn is_allowed_local_ipc_request(headers: &[Header]) -> bool {
+    for h in headers {
+        if h.field.equiv("Origin") {
+            return false;
+        }
+        if h.field.equiv("Host") {
+            let host = h.value.as_str().trim();
+            let valid = host.eq_ignore_ascii_case(DAEMON_IPC_ADDR)
+                || host.eq_ignore_ascii_case("localhost:47821")
+                || host.eq_ignore_ascii_case("[::1]:47821");
+            if !valid {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn spawn_ipc_server(
     state: Arc<Mutex<SharedState>>,
     buffer: ReplayBuffer,
@@ -167,6 +185,11 @@ fn spawn_ipc_server(
             let Ok(Some(mut req)) = server.recv_timeout(Duration::from_millis(200)) else {
                 continue;
             };
+
+            if !is_allowed_local_ipc_request(req.headers()) {
+                let _ = req.respond(Response::from_string("forbidden").with_status_code(403));
+                continue;
+            }
 
             let url = req.url().to_string();
             let method = req.method().clone();
@@ -192,7 +215,8 @@ fn spawn_ipc_server(
                 }
                 (Method::Post, "/command") => {
                     let mut raw = String::new();
-                    let _ = req.as_reader().read_to_string(&mut raw);
+                    let mut limited = std::io::Read::take(req.as_reader(), 8 * 1024);
+                    let _ = std::io::Read::read_to_string(&mut limited, &mut raw);
                     match serde_json::from_str::<DaemonCommand>(&raw) {
                         Ok(cmd) => {
                             let _ = cmd_tx.send(cmd);
@@ -998,4 +1022,21 @@ fn main() -> Result<()> {
     discord_rpc.stop();
 
     Ok(())
+}
+
+#[cfg(test)]
+mod ipc_tests {
+    use super::*;
+
+    #[test]
+    fn blocks_browser_csrf_and_dns_rebinding_headers() {
+        let local_host = Header::from_bytes(&b"Host"[..], &b"127.0.0.1:47821"[..]).unwrap();
+        assert!(is_allowed_local_ipc_request(&[local_host.clone()]));
+
+        let origin = Header::from_bytes(&b"Origin"[..], &b"https://evil.example"[..]).unwrap();
+        assert!(!is_allowed_local_ipc_request(&[local_host, origin]));
+
+        let rebind_host = Header::from_bytes(&b"Host"[..], &b"evil.example:47821"[..]).unwrap();
+        assert!(!is_allowed_local_ipc_request(&[rebind_host]));
+    }
 }

@@ -87,17 +87,41 @@ pub fn start_voice_trigger(
         // - Watches parent daemon PID so force-closing Clippy never orphans a background process
         let parent_pid = std::process::id();
         let cs_phrase = phrase_c.replace('\\', "").replace('"', "");
+        let min_conf = if phrase_c.split_whitespace().count() >= 2 {
+            "0.46"
+        } else {
+            "0.58"
+        };
         let script = format!(
             r#"
 $ErrorActionPreference = 'Stop'
 $code = @'
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.Speech.Recognition;
 using System.Threading;
 
 public class ClippyVoiceListener {{
-    public static void Run(int parentPid, string phrase) {{
+    private static SpeechRecognitionEngine CreateEngine() {{
+        try {{
+            return new SpeechRecognitionEngine();
+        }} catch {{
+            var installed = SpeechRecognitionEngine.InstalledRecognizers();
+            RecognizerInfo pick = null;
+            foreach (var r in installed) {{
+                if (r.Culture.TwoLetterISOLanguageName.Equals("en", StringComparison.OrdinalIgnoreCase)) {{
+                    pick = r;
+                    break;
+                }}
+            }}
+            if (pick == null && installed.Count > 0) pick = installed[0];
+            if (pick == null) throw new InvalidOperationException("No Windows Speech recognizer installed");
+            return new SpeechRecognitionEngine(pick);
+        }}
+    }}
+
+    public static void Run(int parentPid, string phrase, double minConf) {{
         var exitEvent = new ManualResetEventSlim(false);
         var watcher = new Thread(() => {{
             try {{
@@ -109,46 +133,63 @@ public class ClippyVoiceListener {{
         watcher.IsBackground = true;
         watcher.Start();
 
-        using (var rec = new SpeechRecognitionEngine()) {{
+        using (var rec = CreateEngine()) {{
             rec.SetInputToDefaultAudioDevice();
             rec.InitialSilenceTimeout = TimeSpan.Zero;
             rec.BabbleTimeout = TimeSpan.Zero;
-            rec.EndSilenceTimeout = TimeSpan.FromMilliseconds(260);
-            rec.EndSilenceTimeoutAmbiguous = TimeSpan.FromMilliseconds(360);
-            try {{ rec.UpdateRecognizerSetting("CFGConfidenceRejectionThreshold", 55); }} catch {{}}
+            rec.EndSilenceTimeout = TimeSpan.FromMilliseconds(450);
+            rec.EndSilenceTimeoutAmbiguous = TimeSpan.FromMilliseconds(600);
+            try {{ rec.UpdateRecognizerSetting("CFGConfidenceRejectionThreshold", 30); }} catch {{}}
+            try {{ rec.UpdateRecognizerSetting("AdaptationOn", 0); }} catch {{}}
 
             var choices = new Choices();
             choices.Add(phrase);
             choices.Add("hey " + phrase);
+            choices.Add("ok " + phrase);
             if (phrase == "clippy clip that") {{
                 choices.Add("clippy clipped that");
                 choices.Add("hey clippy clipped that");
                 choices.Add("clippy clip it");
+                choices.Add("hey clippy clip it");
+                choices.Add("clippy click that");
+                choices.Add("clippy clip this");
+                choices.Add("clippy save that");
             }}
 
             var gbExact = new GrammarBuilder();
             gbExact.Append(choices);
             rec.LoadGrammar(new Grammar(gbExact) {{ Name = "exact" }});
 
-            var gbWild = new GrammarBuilder();
-            gbWild.AppendWildcard();
-            gbWild.Append(choices);
-            rec.LoadGrammar(new Grammar(gbWild) {{ Name = "wild" }});
+            var gbBefore = new GrammarBuilder();
+            gbBefore.AppendWildcard();
+            gbBefore.Append(choices);
+            rec.LoadGrammar(new Grammar(gbBefore) {{ Name = "wild_before" }});
+
+            var gbAfter = new GrammarBuilder();
+            gbAfter.Append(choices);
+            gbAfter.AppendWildcard();
+            rec.LoadGrammar(new Grammar(gbAfter) {{ Name = "wild_after" }});
+
+            var gbBoth = new GrammarBuilder();
+            gbBoth.AppendWildcard();
+            gbBoth.Append(choices);
+            gbBoth.AppendWildcard();
+            rec.LoadGrammar(new Grammar(gbBoth) {{ Name = "wild_both" }});
 
             rec.SpeechRecognized += (s, e) => {{
                 if (e.Result == null) return;
                 double conf = Math.Round(e.Result.Confidence, 2);
-                if (e.Result.Confidence >= 0.62) {{
-                    Console.Out.WriteLine("TRIGGER:" + conf.ToString("0.00"));
+                if (e.Result.Confidence >= minConf) {{
+                    Console.Out.WriteLine("TRIGGER:" + conf.ToString("0.00", CultureInfo.InvariantCulture) + ":" + e.Result.Text);
                     Console.Out.Flush();
                 }} else {{
-                    Console.Out.WriteLine("LOW:" + conf.ToString("0.00") + ":" + e.Result.Text);
+                    Console.Out.WriteLine("LOW:" + conf.ToString("0.00", CultureInfo.InvariantCulture) + ":" + e.Result.Text);
                     Console.Out.Flush();
                 }}
             }};
 
             rec.RecognizeAsync(RecognizeMode.Multiple);
-            Console.Out.WriteLine("READY");
+            Console.Out.WriteLine("READY:" + rec.RecognizerInfo.Culture.Name);
             Console.Out.Flush();
 
             exitEvent.Wait();
@@ -158,7 +199,7 @@ public class ClippyVoiceListener {{
 }}
 '@
 Add-Type -TypeDefinition $code -ReferencedAssemblies System.Speech
-[ClippyVoiceListener]::Run({parent_pid}, "{cs_phrase}")
+[ClippyVoiceListener]::Run({parent_pid}, "{cs_phrase}", {min_conf})
 "#
         );
 
@@ -189,6 +230,17 @@ Add-Type -TypeDefinition $code -ReferencedAssemblies System.Speech
             let _ = child.kill();
             return;
         };
+        if let Some(stderr) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let err_reader = BufReader::new(stderr);
+                for line in err_reader.lines().map_while(Result::ok) {
+                    let t = line.trim();
+                    if !t.is_empty() {
+                        warn!("voice trigger stderr: {t}");
+                    }
+                }
+            });
+        }
         *child_c.lock() = Some(child);
 
         let reader = BufReader::new(stdout);
@@ -203,8 +255,8 @@ Add-Type -TypeDefinition $code -ReferencedAssemblies System.Speech
                 break;
             };
             let trimmed = text.trim();
-            if trimmed == "READY" {
-                info!("offline voice trigger active for phrase: \"{phrase_c}\"");
+            if trimmed == "READY" || trimmed.starts_with("READY:") {
+                info!("offline voice trigger active ({trimmed}) for phrase: \"{phrase_c}\"");
             } else if trimmed.starts_with("TRIGGER:") {
                 if mic_muted.load(Ordering::Relaxed) {
                     continue;

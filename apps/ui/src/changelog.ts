@@ -14,13 +14,64 @@ export interface ReleaseNotes {
 
 export const CHANGELOG: ReleaseNotes[] = [
   {
-    version: "0.1.9",
+    version: "0.1.10",
     date: "Latest",
+    headline: "Crash-Safe Disk Streaming, AMD/Intel Export Support, Help Modal & Security Hardening",
+    changes: [
+      {
+        kind: "improved",
+        text: "Full Session Recording and Manual Long Recording now stream straight to disk every 1.5s instead of holding long recordings in RAM, with automatic crash recovery on startup if your PC restarts unexpectedly.",
+      },
+      {
+        kind: "fixed",
+        text: "Clip exports and montage stitching now support AMD (AMF), Intel (Quick Sync), and automatic CPU (x264) fallback instead of requiring NVIDIA NVENC.",
+      },
+      {
+        kind: "fixed",
+        text: "Fixed the auto-updater sometimes requiring a second restart when multiple versions behind (now supersedes older staged downloads and safely swaps locked binaries on Windows).",
+      },
+      {
+        kind: "fixed",
+        text: "Fixed a crash in the GIF Maker when selecting a start time near the very end of a clip.",
+      },
+      {
+        kind: "added",
+        text: "Audio-only & per-channel export in the Clip Editor — export your trimmed mix or any single audio track (Game, Discord, Mic) as MP3 (320k), OGG, WAV, M4A, or FLAC.",
+      },
+      {
+        kind: "added",
+        text: "Added a Help & Feedback (?) button in the sidebar linking straight to feature requests, ideas, and bug reports.",
+      },
+      {
+        kind: "improved",
+        text: "Refreshed the UI to a cleaner, zero-glow native dark charcoal theme with grouped inline Settings controls, / and Ctrl+K Settings search, and a cleaner Stream Deck Plugins page.",
+      },
+      {
+        kind: "improved",
+        text: "Smarter game detection now distinguishes real 3D games from Windows overlays and desktop apps (so Snipping Tool, browsers, and maximized utilities fall back cleanly to Desktop instead of being detected as games).",
+      },
+      {
+        kind: "improved",
+        text: "Made Offline Voice Command significantly more responsive to fast or casual speech (better mid-sentence matching, tuned confidence thresholds, accent/locale fallback, and disabled background-noise drift).",
+      },
+      {
+        kind: "improved",
+        text: "Moved the Blur tab into Editor Mode so Quick View stays clean and spacious while saved blur boxes still preview and export everywhere.",
+      },
+      {
+        kind: "improved",
+        text: "Hardened app security with SHA-256 verification for Whisper downloads and bundled FFmpeg, strict Content Security Policy, updater manifest checks, and browser CSRF protection on local IPC.",
+      },
+    ],
+  },
+  {
+    version: "0.1.9",
+    date: "Previous",
     headline: "GIF Maker, Grab Frame, Voice Command, Custom Save Sound & Whisper Turbo",
     changes: [
       {
         kind: "added",
-        text: "GIF Maker in the Clip Editor — turn any 3s–10s clip moment into a crisp looping GIF with optional Top/Bottom caption text and one-click Copy GIF for Discord.",
+        text: "GIF Maker in the Clip Editor: turn any 1s–10s clip moment into a crisp looping GIF with optional Top/Bottom caption text and one-click Copy GIF for Discord.",
       },
       {
         kind: "added",
@@ -36,7 +87,7 @@ export const CHANGELOG: ReleaseNotes[] = [
       },
       {
         kind: "added",
-        text: "Offline Voice Clip Command (Beta, off by default) — say \"Clippy clip that\" hands-free to save a clip using Windows' built-in offline speech engine.",
+        text: "Offline Voice Clip Command (Beta, off by default): say \"Clippy clip that\" hands-free to save a clip using Windows' built-in offline speech engine.",
       },
       {
         kind: "improved",

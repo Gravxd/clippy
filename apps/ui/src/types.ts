@@ -243,6 +243,18 @@ export interface ScreenshotRecord {
   favorite: boolean;
 }
 
+export type AudioExportFormat = "mp3" | "ogg" | "wav" | "m4a" | "flac";
+
+export interface AudioExportOptions {
+  format: AudioExportFormat;
+  track_id?: string | null;
+  speed?: number;
+  fade_in_secs?: number;
+  fade_out_secs?: number;
+  copy_to_clipboard: boolean;
+  output_path?: string | null;
+}
+
 export type AspectRatio = "original" | "vertical9x16" | "square1x1";
 
 export type ExportTargetSize =

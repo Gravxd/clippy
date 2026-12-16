@@ -102,10 +102,10 @@ export function Select<T extends string | number>({
         ref={triggerRef}
         type="button"
         onClick={() => setOpen((o) => !o)}
-        className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-surface-0/90 border text-xs font-medium text-zinc-100 transition-all ${
+        className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-md bg-surface-0 border text-xs font-medium text-zinc-100 transition-colors ${
           open
-            ? "border-accent ring-2 ring-accent/20"
-            : "border-zinc-800 hover:border-zinc-700"
+            ? "border-accent"
+            : "border-white/[0.08] hover:border-white/[0.16]"
         }`}
       >
         <span className="truncate">{selected?.label ?? String(value)}</span>
@@ -129,7 +129,7 @@ export function Select<T extends string | number>({
               bottom: coords.bottom,
               maxHeight: coords.maxHeight,
             }}
-            className="animate-menu-pop z-[9999] rounded-xl bg-surface-2/95 backdrop-blur-xl border border-zinc-700/80 shadow-2xl shadow-black/60 p-1.5 overflow-y-auto"
+            className="animate-menu-pop z-[9999] rounded-lg bg-surface-2 border border-white/[0.1] shadow-xl shadow-black/50 p-1 overflow-y-auto"
           >
             {options.map((opt) => {
               const active = opt.value === value;
