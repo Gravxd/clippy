@@ -15,6 +15,7 @@ import type {
   AppConfig,
   AudioDevice,
   DaemonStatus,
+  DisplayInfo,
   DriveInfo,
   QualityPreset,
   ResourceEstimate,
@@ -31,7 +32,8 @@ interface OnboardingWizardProps {
   onComplete: (saved: AppConfig, initialDaemon?: DaemonStatus) => void;
 }
 
-const PRESETS: {
+interface WizardPreset {
+  key: string;
   id: QualityPreset;
   name: string;
   badge?: string;
@@ -40,8 +42,11 @@ const PRESETS: {
   resolution: AppConfig["capture"]["resolution"];
   fps: number;
   bitrate_kbps: number;
-}[] = [
+}
+
+const BASE_PRESETS: WizardPreset[] = [
   {
+    key: "compact",
     id: "compact",
     name: "Standard",
     badge: "Default",
@@ -52,6 +57,7 @@ const PRESETS: {
     bitrate_kbps: 10_000,
   },
   {
+    key: "balanced",
     id: "balanced",
     name: "Full HD",
     spec: "1080p · 60fps",
@@ -61,15 +67,28 @@ const PRESETS: {
     bitrate_kbps: 18_000,
   },
   {
+    key: "high-1440",
     id: "high",
     name: "Ultra",
     spec: "1440p · 60fps",
-    desc: "High-detail capture for 1440p and 4K monitors.",
+    desc: "High-detail capture for 1440p and ultrawide monitors.",
     resolution: "p1440",
     fps: 60,
     bitrate_kbps: 30_000,
   },
 ];
+
+const ULTRA_4K_PRESET: WizardPreset = {
+  key: "high-4k",
+  id: "custom",
+  name: "4K Ultra",
+  badge: "4K Monitor",
+  spec: "4K (2160p) · 60fps",
+  desc: "Razor-sharp native 4K capture tuned for your 4K display.",
+  resolution: "p2160",
+  fps: 60,
+  bitrate_kbps: 44_000,
+};
 
 const DURATIONS: { secs: number; label: string; isDefault?: boolean }[] = [
   { secs: 15, label: "15s" },
@@ -99,6 +118,7 @@ export function OnboardingWizard({
   const [config, setConfig] = useState<AppConfig>(initialConfig);
   const [estimate, setEstimate] = useState<ResourceEstimate | null>(null);
   const [storage, setStorage] = useState<StorageOverview | null>(null);
+  const [displays, setDisplays] = useState<DisplayInfo[]>([]);
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [saving, setSaving] = useState(false);
 
@@ -114,8 +134,59 @@ export function OnboardingWizard({
   }, [config.storage.clips_dir]);
 
   useEffect(() => {
-    api.getAudioDevices().then(setDevices).catch(() => {});
+    api.getDisplays().then(setDisplays).catch(() => {});
+    api
+      .getAudioDevices()
+      .then((devs) => {
+        setDevices(devs);
+        const defaultOut =
+          devs.find((d) => d.kind === "output" && d.is_default) ??
+          devs.find((d) => d.kind === "output");
+        const defaultIn =
+          devs.find((d) => d.kind === "input" && d.is_default) ??
+          devs.find((d) => d.kind === "input");
+
+        setConfig((prev) => {
+          const existingOuts = prev.audio.output_device_ids ?? [];
+          const existingIns = prev.audio.input_device_ids ?? [];
+          const nextOuts =
+            existingOuts.length > 0
+              ? existingOuts
+              : defaultOut
+                ? [defaultOut.id]
+                : [];
+          const nextIns =
+            existingIns.length > 0
+              ? existingIns
+              : defaultIn
+                ? [defaultIn.id]
+                : [];
+
+          if (nextOuts === existingOuts && nextIns === existingIns) {
+            return prev;
+          }
+
+          return {
+            ...prev,
+            audio: {
+              ...prev.audio,
+              output_device_ids: nextOuts,
+              output_device_id: nextOuts[0] ?? prev.audio.output_device_id,
+              input_device_ids: nextIns,
+              mic_device_id: nextIns[0] ?? prev.audio.mic_device_id,
+            },
+          };
+        });
+      })
+      .catch(() => {});
   }, []);
+
+  const primaryDisplay =
+    displays.find((d) => d.is_primary) ?? displays[0] ?? null;
+  const has4kDisplay = displays.some((d) => d.height >= 2160 || d.width >= 3840);
+  const presets = has4kDisplay
+    ? [...BASE_PRESETS, ULTRA_4K_PRESET]
+    : BASE_PRESETS;
 
   const steps = [
     { label: "Welcome", icon: Sparkles },
@@ -125,7 +196,7 @@ export function OnboardingWizard({
     { label: "Ready", icon: Check },
   ];
 
-  const selectPreset = (p: (typeof PRESETS)[number]) => {
+  const selectPreset = (p: WizardPreset) => {
     setConfig((prev) => ({
       ...prev,
       capture: {
@@ -298,22 +369,35 @@ export function OnboardingWizard({
 
           {step === 1 && (
             <div className="space-y-6">
-              <div>
-                <h2 className="font-brand-black text-3xl text-white">
-                  Quality & Clip Length
-                </h2>
-                <p className="text-sm text-zinc-400 mt-1">
-                  Choose your default clip quality and how far back each clip
-                  saves.
-                </p>
+              <div className="flex items-end justify-between gap-4">
+                <div>
+                  <h2 className="font-brand-black text-3xl text-white">
+                    Quality & Clip Length
+                  </h2>
+                  <p className="text-sm text-zinc-400 mt-1">
+                    Choose your default clip quality and how far back each clip
+                    saves.
+                  </p>
+                </div>
+                {primaryDisplay && (
+                  <span className="px-3 py-1 rounded-full bg-surface-1 border border-zinc-800 text-[11px] font-medium text-zinc-300 shrink-0 tabular-nums">
+                    Display: {primaryDisplay.width}×{primaryDisplay.height}
+                  </span>
+                )}
               </div>
 
-              <div className="grid grid-cols-3 gap-3.5">
-                {PRESETS.map((p) => {
-                  const active = config.capture.preset === p.id;
+              <div
+                className={`grid gap-3.5 ${
+                  presets.length === 4 ? "grid-cols-2 md:grid-cols-4" : "grid-cols-3"
+                }`}
+              >
+                {presets.map((p) => {
+                  const active =
+                    config.capture.resolution === p.resolution &&
+                    config.capture.fps === p.fps;
                   return (
                     <button
-                      key={p.id}
+                      key={p.key}
                       type="button"
                       onClick={() => selectPreset(p)}
                       className={`text-left rounded-2xl p-4 border transition-all ${
@@ -322,12 +406,12 @@ export function OnboardingWizard({
                           : "bg-surface-1 border-zinc-800 hover:border-zinc-700"
                       }`}
                     >
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-1.5">
                         <span className="font-semibold text-base text-white">
                           {p.name}
                         </span>
                         {p.badge && (
-                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-accent text-white">
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-accent text-white shrink-0">
                             {p.badge}
                           </span>
                         )}
@@ -625,8 +709,12 @@ export function OnboardingWizard({
                 <div className="rounded-xl bg-surface-1 border border-zinc-800 p-3.5">
                   <div className="text-xs text-zinc-400">Quality & Length</div>
                   <div className="text-sm font-semibold text-white mt-0.5">
-                    {config.capture.resolution.replace("p", "")}p ·{" "}
-                    {config.capture.fps}fps ·{" "}
+                    {config.capture.resolution === "native"
+                      ? "Native"
+                      : config.capture.resolution === "p2160"
+                        ? "4K (2160p)"
+                        : `${config.capture.resolution.replace("p", "")}p`}{" "}
+                    · {config.capture.fps}fps ·{" "}
                     {formatLengthLabel(config.capture.replay_duration_secs)}
                   </div>
                 </div>

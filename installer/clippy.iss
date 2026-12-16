@@ -14,8 +14,10 @@ AppSupportURL=https://github.com/Gravxd/clippy/issues
 AppUpdatesURL=https://github.com/Gravxd/clippy/releases
 DefaultDirName={localappdata}\Programs\Clippy
 DefaultGroupName=Clippy
+DisableWelcomePage=no
 DisableProgramGroupPage=yes
 DisableDirPage=yes
+DisableReadyPage=yes
 PrivilegesRequired=lowest
 OutputDir=..\release-out
 OutputBaseFilename=Clippy-Setup
@@ -25,6 +27,10 @@ UninstallDisplayName=Clippy
 Compression=lzma2/fast
 SolidCompression=no
 WizardStyle=modern
+WizardImageFile=wizard-banner.bmp
+WizardSmallImageFile=wizard-small.bmp
+WizardImageStretch=yes
+WizardResizable=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
@@ -32,6 +38,14 @@ RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Messages]
+SetupWindowTitle=Install Clippy
+WelcomeLabel1=Welcome to Clippy
+WelcomeLabel2=Fast, lightweight game clipping for Windows 11 — no admin rights or extra tools required.%n%nHardware-accelerated capture, separate audio tracks, and built-in clip editing will be ready in seconds.%n%nClick Next to choose your shortcuts and install Clippy.
+SelectTasksLabel2=Choose how you'd like Clippy to start, then click Install.
+FinishedHeadingLabel=Clippy is ready
+FinishedLabel=Clippy has been installed and is ready to capture your best moments.%n%nClick Finish to open Clippy.
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a Desktop shortcut"; GroupDescription: "Shortcuts:"

@@ -351,9 +351,26 @@ pub fn export_edited_clip(
     let out_duration = ((end - start) / speed as f64).max(0.1);
 
     let out_path = match &options.output_path {
-        Some(p) => p.clone(),
+        Some(p) => {
+            let mut target = p.clone();
+            if target.extension().is_none() {
+                target.set_extension("mp4");
+            }
+            if target == Path::new(&clip.file_path) {
+                anyhow::bail!(
+                    "Choose a different filename or folder so your original clip isn't overwritten."
+                );
+            }
+            target
+        }
         None => {
-            let exports_dir = AppConfig::cache_dir().join("exports");
+            let exports_dir = if options.copy_to_clipboard {
+                AppConfig::cache_dir().join("exports")
+            } else {
+                AppConfig::load_or_default()
+                    .map(|c| c.storage.clips_dir.join("Exports"))
+                    .unwrap_or_else(|_| AppConfig::cache_dir().join("exports"))
+            };
             fs::create_dir_all(&exports_dir)?;
             let safe_title: String = clip
                 .title

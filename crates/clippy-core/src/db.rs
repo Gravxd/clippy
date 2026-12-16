@@ -271,6 +271,47 @@ impl ClippyDb {
         Ok(removed)
     }
 
+    /// Manually deletes clips matching an optional game filter and minimum age in days,
+    /// returning `(deleted_count, freed_bytes)`. Uses `safe_remove_media_file` on every file.
+    pub fn cleanup_clips(
+        &self,
+        game_name: Option<&str>,
+        older_than_days: Option<u32>,
+        keep_favorites: bool,
+    ) -> Result<(usize, u64)> {
+        let clips = self.list_clips()?;
+        let cutoff = older_than_days
+            .map(|days| chrono::Utc::now() - chrono::Duration::days(days as i64));
+
+        let mut deleted = 0usize;
+        let mut freed = 0u64;
+
+        for clip in clips {
+            if keep_favorites && clip.favorite {
+                continue;
+            }
+            if let Some(target_game) = game_name.filter(|g| !g.is_empty() && *g != "All") {
+                if !clip.game_name.eq_ignore_ascii_case(target_game) {
+                    continue;
+                }
+            }
+            if let Some(cutoff_utc) = cutoff {
+                let parsed = chrono::DateTime::parse_from_rfc3339(&clip.created_at)
+                    .map(|dt| dt.with_timezone(&chrono::Utc));
+                match parsed {
+                    Ok(created) if created <= cutoff_utc => {}
+                    _ => continue,
+                }
+            }
+            if self.delete_clip(&clip.id, true)? {
+                deleted += 1;
+                freed = freed.saturating_add(clip.file_size_bytes);
+            }
+        }
+
+        Ok((deleted, freed))
+    }
+
     pub fn insert_screenshot(&self, shot: &ScreenshotRecord) -> Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO screenshots (

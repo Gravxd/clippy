@@ -1,4 +1,4 @@
-export type Resolution = "p720" | "p1080" | "p1440" | "native";
+export type Resolution = "p720" | "p1080" | "p1440" | "p2160" | "native";
 export type Codec = "h264" | "hevc" | "av1";
 export type CaptureMode = "active_game" | "primary_monitor";
 export type QualityPreset = "compact" | "balanced" | "high" | "custom";
@@ -129,6 +129,11 @@ export interface StorageOverview {
   clips_dir: string;
   clippy_used_bytes: number;
   clip_count: number;
+}
+
+export interface CleanupResult {
+  deleted_count: number;
+  freed_bytes: number;
 }
 
 export interface AudioDevice {

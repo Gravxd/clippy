@@ -11,6 +11,7 @@ pub enum Resolution {
     P720,
     P1080,
     P1440,
+    P2160,
     Native,
 }
 
@@ -20,6 +21,7 @@ impl Resolution {
             Resolution::P720 => Some((1280, 720)),
             Resolution::P1080 => Some((1920, 1080)),
             Resolution::P1440 => Some((2560, 1440)),
+            Resolution::P2160 => Some((3840, 2160)),
             Resolution::Native => None,
         }
     }
@@ -29,6 +31,7 @@ impl Resolution {
             Resolution::P720 => "720p",
             Resolution::P1080 => "1080p",
             Resolution::P1440 => "1440p",
+            Resolution::P2160 => "4K (2160p)",
             Resolution::Native => "Native",
         }
     }

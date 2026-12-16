@@ -289,6 +289,7 @@ export function App() {
           <ClipEditor
             clip={selectedClip}
             gameIconUrl={gameIcons[selectedClip.game_name] ?? null}
+            defaultExportDir={config.storage.clips_dir}
             onBack={() => setSelectedClip(null)}
             onUpdated={refreshClips}
             onNotify={notify}
@@ -297,6 +298,7 @@ export function App() {
         ) : activeTab === "settings" ? (
           <SettingsView
             config={config}
+            clips={clips}
             updateState={updateState}
             onInstallUpdate={async () => {
               try {
@@ -306,6 +308,8 @@ export function App() {
               }
             }}
             onConfigSaved={setConfig}
+            onClipsChanged={refreshClips}
+            onNotify={notify}
             onRerunWizard={() => setShowWizard(true)}
           />
         ) : activeTab === "screenshots" ? (

@@ -22,6 +22,7 @@ import {
 import type {
   AppConfig,
   AudioDevice,
+  ClipRecord,
   DisplayInfo,
   DriveInfo,
   GameOverride,
@@ -35,15 +36,19 @@ import { api, formatBytes } from "../api";
 import { DriveBar } from "./DriveBar";
 import { KeybindRecorder } from "./KeybindRecorder";
 import { AudioDevicePicker } from "./AudioDevicePicker";
+import { ConfirmModal } from "./ConfirmModal";
 import { Select } from "./Select";
 import { ToggleSwitch } from "./ToggleSwitch";
 import { formatLengthLabel } from "./OnboardingWizard";
 
 interface SettingsViewProps {
   config: AppConfig;
+  clips: ClipRecord[];
   updateState: UpdateState;
   onInstallUpdate: () => void;
   onConfigSaved: (next: AppConfig) => void;
+  onClipsChanged: () => void;
+  onNotify: (msg: string) => void;
   onRerunWizard: () => void;
 }
 
@@ -76,6 +81,17 @@ const DURATIONS: { secs: number; label: string }[] = [
   { secs: 600, label: "10m" },
 ];
 
+const STORAGE_LIMIT_PRESETS = [25, 50, 100, 250, 500, 1000] as const;
+
+const CLEANUP_TIMEFRAMES: { value: string; label: string; days: number | null }[] = [
+  { value: "7", label: "Older than 7 days", days: 7 },
+  { value: "30", label: "Older than 30 days", days: 30 },
+  { value: "90", label: "Older than 3 months", days: 90 },
+  { value: "180", label: "Older than 6 months", days: 180 },
+  { value: "365", label: "Older than 1 year", days: 365 },
+  { value: "all", label: "All clips (any age)", days: null },
+];
+
 function recommendedBitrateKbps(
   resolution: AppConfig["capture"]["resolution"],
   fps: number
@@ -84,12 +100,13 @@ function recommendedBitrateKbps(
     p720: 10_000,
     p1080: 18_000,
     p1440: 30_000,
+    p2160: 44_000,
     native: 34_000,
   };
   const fpsFactor = fps <= 30 ? 0.65 : fps >= 120 ? 1.55 : 1.0;
   const raw = base60[resolution] * fpsFactor;
-  // Snap cleanly to 2 Mbps increments within 4–50 Mbps
-  return Math.max(4_000, Math.min(50_000, Math.round(raw / 2_000) * 2_000));
+  // Snap cleanly to 2 Mbps increments within 4–80 Mbps
+  return Math.max(4_000, Math.min(80_000, Math.round(raw / 2_000) * 2_000));
 }
 
 function describeBitrate(
@@ -105,9 +122,12 @@ function describeBitrate(
 
 export function SettingsView({
   config: initial,
+  clips,
   updateState,
   onInstallUpdate,
   onConfigSaved,
+  onClipsChanged,
+  onNotify,
   onRerunWizard,
 }: SettingsViewProps) {
   const [section, setSection] = useState<SettingsSection>("capture");
@@ -130,6 +150,21 @@ export function SettingsView({
   const [ovRes, setOvRes] = useState<AppConfig["capture"]["resolution"]>("p1080");
   const [ovFps, setOvFps] = useState<number>(60);
   const [ovDur, setOvDur] = useState<number>(60);
+  const [customLimitActive, setCustomLimitActive] = useState<boolean>(() => {
+    const cap = initial.storage.max_storage_gb;
+    return (
+      cap !== null &&
+      !(STORAGE_LIMIT_PRESETS as readonly number[]).includes(cap)
+    );
+  });
+  const [customLimitInput, setCustomLimitInput] = useState<string>(() =>
+    initial.storage.max_storage_gb ? String(initial.storage.max_storage_gb) : "150"
+  );
+  const [cleanupGame, setCleanupGame] = useState<string>("__all__");
+  const [cleanupTimeframe, setCleanupTimeframe] = useState<string>("180");
+  const [cleanupKeepFavorites, setCleanupKeepFavorites] = useState<boolean>(true);
+  const [cleanupConfirmOpen, setCleanupConfirmOpen] = useState<boolean>(false);
+  const [cleaningUp, setCleaningUp] = useState<boolean>(false);
   const [savedVisible, setSavedVisible] = useState(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -199,6 +234,68 @@ export function SettingsView({
   const outputs = devices.filter((d) => d.kind === "output");
   const inputs = devices.filter((d) => d.kind === "input");
   const activeDrive = draft.storage.clips_dir.slice(0, 2).toUpperCase();
+  const primaryDisplay =
+    displays.find((d) => d.is_primary) ?? displays[0] ?? null;
+  const has4kDisplay = displays.some(
+    (d) => d.height >= 2160 || d.width >= 3840
+  );
+
+  // Unique games present in the clip library for Manual Cleanup
+  const cleanupGames = Array.from(
+    clips.reduce((acc, c) => {
+      acc.set(c.game_name, (acc.get(c.game_name) ?? 0) + 1);
+      return acc;
+    }, new Map<string, number>())
+  ).sort((a, b) => b[1] - a[1]);
+
+  const selectedTimeframe =
+    CLEANUP_TIMEFRAMES.find((t) => t.value === cleanupTimeframe) ??
+    CLEANUP_TIMEFRAMES[3];
+
+  const matchingCleanupClips = clips.filter((c) => {
+    if (cleanupGame !== "__all__" && c.game_name !== cleanupGame) return false;
+    if (cleanupKeepFavorites && c.favorite) return false;
+    if (selectedTimeframe.days !== null) {
+      const cutoffMs =
+        Date.now() - selectedTimeframe.days * 24 * 60 * 60 * 1000;
+      const createdMs = Date.parse(c.created_at);
+      if (!Number.isFinite(createdMs) || createdMs >= cutoffMs) return false;
+    }
+    return true;
+  });
+
+  const matchingCleanupBytes = matchingCleanupClips.reduce(
+    (sum, c) => sum + c.file_size_bytes,
+    0
+  );
+
+  const runManualCleanup = async () => {
+    setCleaningUp(true);
+    setCleanupConfirmOpen(false);
+    try {
+      const res = await api.cleanupClips(
+        cleanupGame === "__all__" ? null : cleanupGame,
+        selectedTimeframe.days,
+        cleanupKeepFavorites
+      );
+      onClipsChanged();
+      api
+        .getStorageOverview(draft.storage.clips_dir)
+        .then(setStorage)
+        .catch(() => {});
+      if (res.deleted_count > 0) {
+        onNotify(
+          `Cleaned up ${res.deleted_count} ${res.deleted_count === 1 ? "clip" : "clips"} (${formatBytes(res.freed_bytes)} freed)`
+        );
+      } else {
+        onNotify("No matching clips found to remove");
+      }
+    } catch (e) {
+      onNotify(`Cleanup failed: ${String(e)}`);
+    } finally {
+      setCleaningUp(false);
+    }
+  };
 
   const matchesSearch = (keywords: string) => {
     if (!search.trim()) return true;
@@ -286,7 +383,7 @@ export function SettingsView({
           {/* CAPTURE */}
           {showSection("capture") &&
             matchesSearch(
-              "capture quality resolution fps bitrate format 720p 1080p duration length cursor sound notification alert display monitor desktop screen av1 hevc hdr tone mapping"
+              "capture quality resolution fps bitrate format 720p 1080p 1440p 2160p 4k duration length cursor sound notification alert display monitor desktop screen av1 hevc hdr tone mapping"
             ) && (
               <section className="space-y-5">
                 <div className="text-center pb-2">
@@ -326,7 +423,19 @@ export function SettingsView({
                         { value: "p720", label: "720p (Default)" },
                         { value: "p1080", label: "1080p Full HD" },
                         { value: "p1440", label: "1440p QHD" },
-                        { value: "native", label: "Native Monitor" },
+                        {
+                          value: "p2160",
+                          label: "4K Ultra HD (2160p)",
+                          hint: has4kDisplay
+                            ? "Matches your 4K display"
+                            : "Best on 4K monitors",
+                        },
+                        {
+                          value: "native",
+                          label: primaryDisplay
+                            ? `Native (${primaryDisplay.width}×${primaryDisplay.height})`
+                            : "Native Monitor",
+                        },
                       ]}
                     />
                     <p className="text-[11px] text-zinc-500 leading-snug">
@@ -474,7 +583,7 @@ export function SettingsView({
                     <input
                       type="range"
                       min={4000}
-                      max={50000}
+                      max={80000}
                       step={2000}
                       value={draft.capture.bitrate_kbps}
                       onChange={(e) =>
@@ -1017,7 +1126,7 @@ export function SettingsView({
 
           {/* STORAGE */}
           {showSection("storage") &&
-            matchesSearch("storage folder drive disk space limit cleanup gb") && (
+            matchesSearch("storage folder drive disk space limit custom manual cleanup delete older game gb") && (
               <section className="space-y-4">
                 <div className="flex items-center justify-between">
                   <h2 className="font-brand-black text-lg text-white">
@@ -1097,41 +1206,231 @@ export function SettingsView({
                     </button>
                   </div>
 
+                  <div className="space-y-3 pt-1">
+                    <div className="flex items-center justify-between gap-4">
+                      <div>
+                        <div className="text-xs font-semibold text-zinc-200">
+                          Storage Limit
+                        </div>
+                        <div className="text-xs text-zinc-400 mt-0.5">
+                          Auto-deletes oldest unstarred clips when full.
+                        </div>
+                      </div>
+                      <Select
+                        className="w-44"
+                        value={
+                          customLimitActive
+                            ? "custom"
+                            : draft.storage.max_storage_gb === null
+                              ? "unlimited"
+                              : (
+                                    STORAGE_LIMIT_PRESETS as readonly number[]
+                                  ).includes(draft.storage.max_storage_gb)
+                                ? String(draft.storage.max_storage_gb)
+                                : "custom"
+                        }
+                        onChange={(val) => {
+                          if (val === "custom") {
+                            setCustomLimitActive(true);
+                            setCustomLimitInput(
+                              String(draft.storage.max_storage_gb ?? 150)
+                            );
+                            return;
+                          }
+                          setCustomLimitActive(false);
+                          persist({
+                            ...draft,
+                            storage: {
+                              ...draft.storage,
+                              max_storage_gb:
+                                val === "unlimited" ? null : Number(val),
+                            },
+                          });
+                        }}
+                        options={[
+                          { value: "25", label: "25 GB" },
+                          { value: "50", label: "50 GB" },
+                          { value: "100", label: "100 GB" },
+                          { value: "250", label: "250 GB" },
+                          { value: "500", label: "500 GB" },
+                          { value: "1000", label: "1 TB (1000 GB)" },
+                          { value: "custom", label: "Custom limit..." },
+                          { value: "unlimited", label: "Unlimited" },
+                        ]}
+                      />
+                    </div>
+
+                    {(customLimitActive ||
+                      (draft.storage.max_storage_gb !== null &&
+                        !(
+                          STORAGE_LIMIT_PRESETS as readonly number[]
+                        ).includes(draft.storage.max_storage_gb))) && (
+                      <div className="flex items-center justify-between gap-3 rounded-xl bg-surface-0/80 border border-zinc-800 px-3.5 py-2.5">
+                        <span className="text-xs text-zinc-400">
+                          Enter maximum storage size in gigabytes
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <div className="relative">
+                            <input
+                              type="number"
+                              min={5}
+                              max={100000}
+                              step={5}
+                              value={customLimitInput}
+                              onChange={(e) =>
+                                setCustomLimitInput(e.target.value)
+                              }
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  const parsed = Math.max(
+                                    5,
+                                    Math.min(
+                                      100000,
+                                      Math.round(Number(customLimitInput) || 50)
+                                    )
+                                  );
+                                  setCustomLimitInput(String(parsed));
+                                  persist({
+                                    ...draft,
+                                    storage: {
+                                      ...draft.storage,
+                                      max_storage_gb: parsed,
+                                    },
+                                  });
+                                }
+                              }}
+                              className="w-28 bg-surface-1 border border-zinc-700 rounded-lg pl-3 pr-9 py-1.5 text-xs text-zinc-100 tabular-nums focus:outline-none focus:border-accent"
+                            />
+                            <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-semibold text-zinc-500 pointer-events-none">
+                              GB
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const parsed = Math.max(
+                                5,
+                                Math.min(
+                                  100000,
+                                  Math.round(Number(customLimitInput) || 50)
+                                )
+                              );
+                              setCustomLimitInput(String(parsed));
+                              persist({
+                                ...draft,
+                                storage: {
+                                  ...draft.storage,
+                                  max_storage_gb: parsed,
+                                },
+                              });
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-accent hover:bg-accent-hover text-xs font-semibold text-white transition-colors"
+                          >
+                            Apply
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Manual Clip Cleanup */}
+                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-4">
+                  <div>
+                    <div className="text-sm font-semibold text-zinc-100">
+                      Manual Cleanup
+                    </div>
+                    <div className="text-xs text-zinc-400 mt-0.5">
+                      Free up space by removing clips from a specific game or older than a chosen timeframe.
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <label className="text-[11px] font-semibold text-zinc-400 block">
+                        Game
+                      </label>
+                      <Select
+                        value={cleanupGame}
+                        onChange={setCleanupGame}
+                        options={[
+                          {
+                            value: "__all__",
+                            label: "All Games",
+                            hint: `${clips.length} total`,
+                          },
+                          ...cleanupGames.map(([name, count]) => ({
+                            value: name,
+                            label: name,
+                            hint: `${count} ${count === 1 ? "clip" : "clips"}`,
+                          })),
+                        ]}
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="text-[11px] font-semibold text-zinc-400 block">
+                        Timeframe
+                      </label>
+                      <Select
+                        value={cleanupTimeframe}
+                        onChange={setCleanupTimeframe}
+                        options={CLEANUP_TIMEFRAMES.map((t) => ({
+                          value: t.value,
+                          label: t.label,
+                        }))}
+                      />
+                    </div>
+                  </div>
+
                   <div className="flex items-center justify-between gap-4 pt-1">
                     <div>
                       <div className="text-xs font-semibold text-zinc-200">
-                        Storage Limit
+                        Keep Favorite Clips
                       </div>
-                      <div className="text-xs text-zinc-400 mt-0.5">
-                        Auto-deletes oldest unstarred clips when full.
+                      <div className="text-[11px] text-zinc-400 mt-0.5">
+                        Never delete clips you&apos;ve starred in your library.
                       </div>
                     </div>
-                    <Select
-                      className="w-40"
-                      value={
-                        draft.storage.max_storage_gb === null
-                          ? "unlimited"
-                          : String(draft.storage.max_storage_gb)
-                      }
-                      onChange={(val) =>
-                        persist({
-                          ...draft,
-                          storage: {
-                            ...draft.storage,
-                            max_storage_gb:
-                              val === "unlimited" ? null : Number(val),
-                          },
-                        })
-                      }
-                      options={[
-                        { value: "25", label: "25 GB" },
-                        { value: "50", label: "50 GB" },
-                        { value: "100", label: "100 GB" },
-                        { value: "250", label: "250 GB" },
-                        { value: "500", label: "500 GB" },
-                        { value: "unlimited", label: "Unlimited" },
-                      ]}
+                    <ToggleSwitch
+                      checked={cleanupKeepFavorites}
+                      onChange={setCleanupKeepFavorites}
                     />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-4 pt-3 border-t border-zinc-800/80">
+                    <div className="text-xs text-zinc-400">
+                      {matchingCleanupClips.length > 0 ? (
+                        <>
+                          Matches{" "}
+                          <strong className="text-zinc-100 tabular-nums">
+                            {matchingCleanupClips.length}{" "}
+                            {matchingCleanupClips.length === 1
+                              ? "clip"
+                              : "clips"}
+                          </strong>{" "}
+                          · Frees{" "}
+                          <strong className="text-rose-400 tabular-nums">
+                            {formatBytes(matchingCleanupBytes)}
+                          </strong>
+                        </>
+                      ) : (
+                        <span>No clips match these filters</span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={matchingCleanupClips.length === 0 || cleaningUp}
+                      onClick={() => setCleanupConfirmOpen(true)}
+                      className="px-4 py-2 rounded-xl bg-rose-600/90 hover:bg-rose-500 disabled:opacity-40 disabled:pointer-events-none text-xs font-semibold text-white flex items-center gap-1.5 transition-colors shrink-0"
+                    >
+                      {cleaningUp ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="w-3.5 h-3.5" />
+                      )}
+                      {cleaningUp ? "Cleaning..." : "Clean Up Clips"}
+                    </button>
                   </div>
                 </div>
               </section>
@@ -1252,7 +1551,9 @@ export function SettingsView({
                               {ov.process_name} ·{" "}
                               {ov.resolution === "native"
                                 ? "Native"
-                                : `${ov.resolution.replace("p", "")}p`}{" "}
+                                : ov.resolution === "p2160"
+                                  ? "4K (2160p)"
+                                  : `${ov.resolution.replace("p", "")}p`}{" "}
                               · {ov.fps}fps ·{" "}
                               {formatLengthLabel(ov.replay_duration_secs)}
                             </div>
@@ -1296,6 +1597,7 @@ export function SettingsView({
                         { value: "p720", label: "720p" },
                         { value: "p1080", label: "1080p" },
                         { value: "p1440", label: "1440p" },
+                        { value: "p2160", label: "4K (2160p)" },
                         { value: "native", label: "Native" },
                       ]}
                     />
@@ -1687,6 +1989,16 @@ export function SettingsView({
           </div>
         </div>
       </div>
+
+      <ConfirmModal
+        open={cleanupConfirmOpen}
+        title={`Delete ${matchingCleanupClips.length} ${matchingCleanupClips.length === 1 ? "clip" : "clips"}?`}
+        description={`This will permanently remove ${matchingCleanupClips.length} ${matchingCleanupClips.length === 1 ? "clip" : "clips"} (${formatBytes(matchingCleanupBytes)}) for ${cleanupGame === "__all__" ? "all games" : cleanupGame} (${selectedTimeframe.label.toLowerCase()})${cleanupKeepFavorites ? ", keeping your favorited clips safe" : ""}. This cannot be undone.`}
+        confirmLabel={`Delete ${matchingCleanupClips.length} ${matchingCleanupClips.length === 1 ? "Clip" : "Clips"}`}
+        danger
+        onCancel={() => setCleanupConfirmOpen(false)}
+        onConfirm={runManualCleanup}
+      />
     </div>
   );
 }

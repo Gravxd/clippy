@@ -44,6 +44,7 @@ import {
 interface ClipEditorProps {
   clip: ClipRecord;
   gameIconUrl?: string | null;
+  defaultExportDir: string;
   onBack: () => void;
   onUpdated: () => void;
   onNotify: (msg: string) => void;
@@ -99,6 +100,7 @@ function trackAccent(kind: AudioTrackKind) {
 export function ClipEditor({
   clip,
   gameIconUrl = null,
+  defaultExportDir,
   onBack,
   onUpdated,
   onNotify,
@@ -450,6 +452,21 @@ export function ClipEditor({
   };
 
   const handleExport = async (copyToClipboard: boolean) => {
+    let outputPath: string | null = null;
+    if (!copyToClipboard) {
+      const safeName = (title.trim() || clip.title || "clip")
+        .replace(/[<>:"/\\|?*]+/g, "_")
+        .replace(/\s+/g, " ")
+        .trim();
+      const baseDir = defaultExportDir.replace(/[\\/]+$/, "");
+      const defaultPath = baseDir
+        ? `${baseDir}\\${safeName || "clip"}.mp4`
+        : `${safeName || "clip"}.mp4`;
+      const picked = await api.pickExportPath(defaultPath);
+      if (!picked) return;
+      outputPath = picked;
+    }
+
     setExportingMode(copyToClipboard ? "copy" : "export");
     try {
       const res = await api.exportClip(clip.id, edits, {
@@ -461,7 +478,7 @@ export function ClipEditor({
             ? { words: subtitleWords, style: subtitleStyle }
             : null,
         copy_to_clipboard: copyToClipboard,
-        output_path: null,
+        output_path: outputPath,
       });
       if (res.copied_to_clipboard) {
         onNotify(`Copied clip (${formatBytes(res.file_size_bytes)}) to clipboard`);

@@ -178,10 +178,32 @@ fn toggle_favorite(clip_id: String, favorite: bool) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[derive(serde::Serialize)]
+struct CleanupResult {
+    deleted_count: usize,
+    freed_bytes: u64,
+}
+
 #[tauri::command]
 fn delete_clip(clip_id: String) -> Result<bool, String> {
     let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
     db.delete_clip(&clip_id, true).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cleanup_clips(
+    game_name: Option<String>,
+    older_than_days: Option<u32>,
+    keep_favorites: bool,
+) -> Result<CleanupResult, String> {
+    let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+    let (deleted_count, freed_bytes) = db
+        .cleanup_clips(game_name.as_deref(), older_than_days, keep_favorites)
+        .map_err(|e| e.to_string())?;
+    Ok(CleanupResult {
+        deleted_count,
+        freed_bytes,
+    })
 }
 
 #[tauri::command]
@@ -488,6 +510,7 @@ pub fn run() {
             rename_clip,
             toggle_favorite,
             delete_clip,
+            cleanup_clips,
             prepare_clip_filmstrip,
             prepare_clip_waveform,
             prepare_clip_audio_tracks,

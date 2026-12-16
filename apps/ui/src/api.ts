@@ -1,9 +1,10 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import type {
   AppConfig,
   AudioDevice,
+  CleanupResult,
   ClipEdits,
   ClipRecord,
   DaemonStatus,
@@ -41,6 +42,16 @@ export const api = {
   toggleFavorite: (clipId: string, favorite: boolean) =>
     invoke<void>("toggle_favorite", { clipId, favorite }),
   deleteClip: (clipId: string) => invoke<boolean>("delete_clip", { clipId }),
+  cleanupClips: (
+    gameName: string | null,
+    olderThanDays: number | null,
+    keepFavorites: boolean
+  ) =>
+    invoke<CleanupResult>("cleanup_clips", {
+      gameName,
+      olderThanDays,
+      keepFavorites,
+    }),
   prepareClipFilmstrip: (clipId: string) =>
     invoke<string>("prepare_clip_filmstrip", { clipId }),
   prepareClipWaveform: (clipId: string, bars?: number) =>
@@ -86,6 +97,15 @@ export const api = {
       multiple: false,
       defaultPath,
       title: "Choose Clippy Storage Folder",
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
+  pickExportPath: async (defaultFileName: string): Promise<string | null> => {
+    const selected = await save({
+      title: "Export Clip",
+      defaultPath: defaultFileName,
+      filters: [{ name: "MP4 Video", extensions: ["mp4"] }],
     });
     return typeof selected === "string" ? selected : null;
   },
