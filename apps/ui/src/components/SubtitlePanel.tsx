@@ -239,6 +239,9 @@ export function SubtitlePanel({
             <h2 className="font-brand-black text-base text-white">
               Auto Subtitles
             </h2>
+            <span className="px-1.5 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/35 text-[10px] font-bold uppercase tracking-wide text-amber-300">
+              Beta
+            </span>
           </div>
           {words.length > 0 && (
             <button
@@ -252,8 +255,9 @@ export function SubtitlePanel({
         </div>
 
         <p className="text-xs text-zinc-400 leading-relaxed">
-          Generates animated word-by-word captions locally with Whisper. Choose
-          your Mic or Full Mix track below.
+          Experimental local speech-to-text captions. Accuracy can vary with
+          background noise — using your isolated Mic track gives the cleanest
+          results.
         </p>
 
         <div className="space-y-2">

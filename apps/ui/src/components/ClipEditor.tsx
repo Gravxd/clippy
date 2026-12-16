@@ -731,6 +731,9 @@ export function ClipEditor({
               >
                 <Captions className="w-3.5 h-3.5 text-accent" />
                 Subtitles
+                <span className="px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-500/35 text-[9px] font-bold uppercase tracking-wide text-amber-300">
+                  Beta
+                </span>
                 {subtitleWords.length > 0 && subtitleStyle.enabled && (
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
                 )}
