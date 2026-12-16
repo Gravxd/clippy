@@ -10,11 +10,13 @@ import {
   Pause,
   Pencil,
   Play,
+  Redo2,
   RotateCcw,
   Save,
   Scissors,
   Sliders,
   Trash2,
+  Undo2,
   Volume2,
   VolumeX,
 } from "lucide-react";
@@ -90,6 +92,9 @@ export function ClipEditor({
   const [exportPreset, setExportPreset] =
     useState<ExportTargetSize>("original");
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>("original");
+  const [speed, setSpeed] = useState<number>(1);
+  const [undoStack, setUndoStack] = useState<ClipEdits[]>([]);
+  const [redoStack, setRedoStack] = useState<ClipEdits[]>([]);
   const [saving, setSaving] = useState(false);
   const [exportingMode, setExportingMode] = useState<"export" | "copy" | null>(
     null
@@ -181,6 +186,47 @@ export function ClipEditor({
     }
   }, [edits.track_mutes, edits.track_volumes]);
 
+  const cloneEdits = (e: ClipEdits): ClipEdits => ({
+    trim_start: e.trim_start,
+    trim_end: e.trim_end,
+    track_volumes: { ...e.track_volumes },
+    track_mutes: { ...e.track_mutes },
+  });
+
+  const pushUndoSnapshot = (snapshot: ClipEdits = edits) => {
+    setUndoStack((prev) => [...prev.slice(-39), cloneEdits(snapshot)]);
+    setRedoStack([]);
+  };
+
+  const handleUndo = () => {
+    setUndoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setRedoStack((r) => [...r.slice(-39), cloneEdits(edits)]);
+      setEdits(cloneEdits(last));
+      return prev.slice(0, -1);
+    });
+  };
+
+  const handleRedo = () => {
+    setRedoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev[prev.length - 1];
+      setUndoStack((u) => [...u.slice(-39), cloneEdits(edits)]);
+      setEdits(cloneEdits(next));
+      return prev.slice(0, -1);
+    });
+  };
+
+  useEffect(() => {
+    if (videoRef.current) {
+      videoRef.current.playbackRate = speed;
+    }
+    Object.values(trackNodesRef.current).forEach(({ audio }) => {
+      audio.playbackRate = speed;
+    });
+  }, [speed, multiTrackReady]);
+
   const trimStart = edits.trim_start;
   const trimEnd = edits.trim_end ?? duration;
 
@@ -194,11 +240,25 @@ export function ClipEditor({
     setPlaying(true);
   };
 
-  // Keyboard shortcuts when editing (Space play/pause, Left/Right nudge, I/O trim bounds)
+  // Keyboard shortcuts when editing (Space play/pause, Left/Right nudge, I/O trim bounds, Ctrl+Z/Y undo/redo)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (e.shiftKey) {
+          handleRedo();
+        } else {
+          handleUndo();
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
       if (e.code === "Space") {
         e.preventDefault();
         togglePlay();
@@ -209,16 +269,18 @@ export function ClipEditor({
         e.preventDefault();
         seekTo(currentTime + (e.shiftKey ? 0.1 : 1));
       } else if (e.key.toLowerCase() === "i") {
+        pushUndoSnapshot();
         const nextStart = Math.max(0, Math.min(currentTime, trimEnd - 0.5));
         setEdits((p) => ({ ...p, trim_start: nextStart }));
       } else if (e.key.toLowerCase() === "o") {
+        pushUndoSnapshot();
         const nextEnd = Math.min(duration, Math.max(currentTime, trimStart + 0.5));
         setEdits((p) => ({ ...p, trim_end: nextEnd }));
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [currentTime, trimStart, trimEnd, duration, playing]);
+  }, [currentTime, trimStart, trimEnd, duration, playing, edits, undoStack, redoStack]);
 
   const commitTitle = async () => {
     const clean = title.trim();
@@ -297,6 +359,7 @@ export function ClipEditor({
   };
 
   const toggleMute = (trackId: string) => {
+    pushUndoSnapshot();
     setEdits((prev) => ({
       ...prev,
       track_mutes: {
@@ -321,6 +384,7 @@ export function ClipEditor({
   };
 
   const soloTrack = (trackId: string) => {
+    pushUndoSnapshot();
     setEdits((prev) => {
       const mutes: Record<string, boolean> = {};
       for (const t of tracks) {
@@ -348,6 +412,7 @@ export function ClipEditor({
       const res = await api.exportClip(clip.id, edits, {
         target_size: exportPreset,
         aspect_ratio: aspectRatio,
+        speed,
         copy_to_clipboard: copyToClipboard,
         output_path: null,
       });
@@ -419,6 +484,24 @@ export function ClipEditor({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={undoStack.length === 0}
+            onClick={handleUndo}
+            title="Undo (Ctrl+Z)"
+            className="p-2 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-800 text-zinc-300 hover:text-white disabled:opacity-35 transition-colors"
+          >
+            <Undo2 className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            disabled={redoStack.length === 0}
+            onClick={handleRedo}
+            title="Redo (Ctrl+Y)"
+            className="p-2 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-800 text-zinc-300 hover:text-white disabled:opacity-35 transition-colors"
+          >
+            <Redo2 className="w-4 h-4" />
+          </button>
           <button
             type="button"
             disabled={saving}
@@ -529,12 +612,26 @@ export function ClipEditor({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 text-xs px-2.5 py-1 rounded-lg bg-surface-2/90 border border-zinc-800">
-                <Scissors className="w-3.5 h-3.5 text-accent" />
-                <span className="text-zinc-400">Trimmed:</span>
-                <span className="font-semibold text-white tabular-nums">
-                  {trimmedLen.toFixed(1)}s
-                </span>
+              <div className="flex items-center gap-2">
+                <Select<number>
+                  className="w-24"
+                  value={speed}
+                  onChange={setSpeed}
+                  options={[
+                    { value: 0.25, label: "0.25x" },
+                    { value: 0.5, label: "0.5x" },
+                    { value: 1, label: "1x" },
+                    { value: 1.5, label: "1.5x" },
+                    { value: 2, label: "2x" },
+                  ]}
+                />
+                <div className="flex items-center gap-2 text-xs px-2.5 py-1.5 rounded-lg bg-surface-2/90 border border-zinc-800">
+                  <Scissors className="w-3.5 h-3.5 text-accent" />
+                  <span className="text-zinc-400">Trimmed:</span>
+                  <span className="font-semibold text-white tabular-nums">
+                    {(trimmedLen / speed).toFixed(1)}s
+                  </span>
+                </div>
               </div>
             </div>
 
@@ -547,6 +644,7 @@ export function ClipEditor({
               waveform={waveform}
               bookmarks={clip.bookmarks ?? []}
               onSeek={seekTo}
+              onTrimDragStart={() => pushUndoSnapshot()}
               onChangeTrim={(start, end) =>
                 setEdits((p) => ({ ...p, trim_start: start, trim_end: end }))
               }
@@ -653,6 +751,7 @@ export function ClipEditor({
                       max={2}
                       step={0.05}
                       value={muted ? 0 : vol}
+                      onMouseDown={() => pushUndoSnapshot()}
                       onChange={(e) =>
                         setVolume(track.track_id, parseFloat(e.target.value))
                       }
@@ -763,6 +862,8 @@ export function ClipEditor({
         onCancel={() => setConfirmResetOpen(false)}
         onConfirm={() => {
           setConfirmResetOpen(false);
+          pushUndoSnapshot();
+          setSpeed(1);
           setEdits({
             trim_start: 0,
             trim_end: duration,
