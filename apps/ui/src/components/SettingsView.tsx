@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   Accessibility,
   Check,
+  FileText,
   FolderOpen,
   Gamepad2,
   HardDrive,
@@ -46,7 +47,8 @@ type SettingsSection =
   | "hotkeys"
   | "storage"
   | "games"
-  | "system";
+  | "system"
+  | "accessibility";
 
 const SECTIONS: { id: SettingsSection; label: string; icon: typeof Video }[] = [
   { id: "capture", label: "Capture", icon: Video },
@@ -54,7 +56,8 @@ const SECTIONS: { id: SettingsSection; label: string; icon: typeof Video }[] = [
   { id: "hotkeys", label: "Keybinds", icon: Keyboard },
   { id: "storage", label: "Storage", icon: HardDrive },
   { id: "games", label: "Games", icon: Gamepad2 },
-  { id: "system", label: "System & Access.", icon: Monitor },
+  { id: "system", label: "System", icon: Monitor },
+  { id: "accessibility", label: "Accessibility", icon: Accessibility },
 ];
 
 const DURATIONS: { secs: number; label: string }[] = [
@@ -106,6 +109,7 @@ export function SettingsView({
   const [storage, setStorage] = useState<StorageOverview | null>(null);
   const [displays, setDisplays] = useState<DisplayInfo[]>([]);
   const [hwCaps, setHwCaps] = useState<HardwareCapabilities | null>(null);
+  const [appVersion, setAppVersion] = useState<string>("");
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [runningApps, setRunningApps] = useState<RunningApp[]>([]);
   const [newGameApp, setNewGameApp] = useState("");
@@ -135,6 +139,7 @@ export function SettingsView({
   useEffect(() => {
     api.getDisplays().then(setDisplays).catch(() => {});
     api.getHardwareCapabilities().then(setHwCaps).catch(() => {});
+    api.getAppVersion().then(setAppVersion).catch(() => {});
     api.getAudioDevices().then(setDevices).catch(() => {});
     api.getRunningApps().then(setRunningApps).catch(() => {});
   }, []);
@@ -1303,10 +1308,10 @@ export function SettingsView({
               </section>
             )}
 
-          {/* SYSTEM & ACCESSIBILITY */}
+          {/* SYSTEM */}
           {showSection("system") &&
             matchesSearch(
-              "system startup windows boot minimized tray accessibility reduced motion high contrast text size updates about"
+              "system startup windows boot minimized tray updates about version logs crash diagnostics"
             ) && (
               <section className="space-y-5">
                 <div className="text-center pb-2">
@@ -1314,11 +1319,11 @@ export function SettingsView({
                     <Monitor className="w-5 h-5" />
                   </div>
                   <h2 className="font-brand-black text-2xl text-white">
-                    System &amp; Accessibility
+                    System
                   </h2>
                   <p className="text-xs text-zinc-400 mt-1">
-                    Control Windows startup behavior, accessibility preferences,
-                    and app updates.
+                    Control Windows startup behavior, diagnostic logs, and app
+                    updates.
                   </p>
                 </div>
 
@@ -1367,12 +1372,89 @@ export function SettingsView({
                   ))}
                 </div>
 
-                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 divide-y divide-zinc-800/70">
-                  <div className="px-4 py-3 flex items-center gap-2 text-xs font-semibold text-zinc-200">
-                    <Accessibility className="w-4 h-4 text-accent" />
-                    Accessibility
+                {/* Diagnostics & Crash Logs */}
+                <div className="flex items-center justify-between gap-3 rounded-2xl bg-surface-1 border border-zinc-800/90 px-4 py-3.5">
+                  <div>
+                    <div className="text-xs font-semibold text-zinc-100">
+                      Error &amp; Crash Logs
+                    </div>
+                    <div className="text-xs text-zinc-400 mt-0.5">
+                      Clippy automatically writes rotating logs and crash
+                      reports inside AppData for troubleshooting.
+                    </div>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => api.openLogsFolder().catch(() => {})}
+                    className="px-3.5 py-2 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-700 text-xs font-semibold text-zinc-100 flex items-center gap-1.5 shrink-0 transition-colors"
+                  >
+                    <FileText className="w-3.5 h-3.5 text-accent" />
+                    Open Logs Folder
+                  </button>
+                </div>
 
+                {/* About & Version */}
+                <div className="flex items-center justify-between gap-3 rounded-2xl bg-surface-1 border border-zinc-800/90 px-4 py-4">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-semibold text-white">
+                        Clippy
+                      </span>
+                      {appVersion && (
+                        <span className="px-2 py-0.5 rounded-full bg-accent/15 border border-accent/35 text-accent text-[11px] font-semibold tabular-nums">
+                          v{appVersion}
+                        </span>
+                      )}
+                      <span className="text-xs text-zinc-500">
+                        · Published by Grav
+                      </span>
+                    </div>
+                    <div className="text-xs text-zinc-400">
+                      Checks for updates automatically on startup from GitHub
+                      Releases.
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => api.checkForUpdates().catch(() => {})}
+                      className="px-3.5 py-2 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-700 text-xs font-semibold text-zinc-100 transition-colors"
+                    >
+                      Check for Updates
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onRerunWizard}
+                      className="px-3.5 py-2 rounded-xl bg-surface-0 hover:bg-surface-2 border border-zinc-800 text-xs font-medium text-zinc-300 flex items-center gap-1.5 transition-colors"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Setup Wizard
+                    </button>
+                  </div>
+                </div>
+              </section>
+            )}
+
+          {/* ACCESSIBILITY */}
+          {showSection("accessibility") &&
+            matchesSearch(
+              "accessibility reduced motion high contrast borders text size scale font readability"
+            ) && (
+              <section className="space-y-5">
+                <div className="text-center pb-2">
+                  <div className="w-11 h-11 rounded-2xl bg-accent-soft border border-accent/25 text-accent flex items-center justify-center mx-auto mb-3">
+                    <Accessibility className="w-5 h-5" />
+                  </div>
+                  <h2 className="font-brand-black text-2xl text-white">
+                    Accessibility
+                  </h2>
+                  <p className="text-xs text-zinc-400 mt-1">
+                    Adjust motion, contrast, and text scaling to suit your
+                    display.
+                  </p>
+                </div>
+
+                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 divide-y divide-zinc-800/70">
                   <div className="flex items-center justify-between gap-4 px-4 py-3.5">
                     <div>
                       <div className="text-xs font-semibold text-zinc-100">
@@ -1459,35 +1541,6 @@ export function SettingsView({
                         { value: "xl", label: "Extra Large" },
                       ]}
                     />
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-between gap-3 rounded-2xl bg-surface-1 border border-zinc-800/90 px-4 py-3.5">
-                  <div>
-                    <div className="text-xs font-semibold text-zinc-100">
-                      Clippy · Published by Grav
-                    </div>
-                    <div className="text-xs text-zinc-400 mt-0.5">
-                      Checks for updates automatically on startup from GitHub
-                      Releases.
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => api.checkForUpdates().catch(() => {})}
-                      className="px-3.5 py-2 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-700 text-xs font-semibold text-zinc-100 transition-colors"
-                    >
-                      Check for Updates
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onRerunWizard}
-                      className="px-3.5 py-2 rounded-xl bg-surface-0 hover:bg-surface-2 border border-zinc-800 text-xs font-medium text-zinc-300 flex items-center gap-1.5 transition-colors"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      Setup Wizard
-                    </button>
                   </div>
                 </div>
               </section>
