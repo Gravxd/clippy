@@ -2,17 +2,58 @@ use crate::config::AppConfig;
 use crate::media::{find_ffmpeg, new_hidden_cmd};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const WHISPER_BIN_URL: &str =
     "https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.2/whisper-bin-x64.zip";
+pub const WHISPER_BIN_SHA256: &str =
+    "49dcc16de826f20bd53d44f947a1ae49dfa81f86cad67a64d80820cb192d674a";
+
 pub const WHISPER_MODEL_BASE_URL: &str =
     "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin";
+pub const WHISPER_MODEL_BASE_SHA256: &str =
+    "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002";
+
 pub const WHISPER_MODEL_SMALL_URL: &str =
     "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin";
+pub const WHISPER_MODEL_SMALL_SHA256: &str =
+    "c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d";
+
 pub const WHISPER_MODEL_TURBO_URL: &str =
     "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin";
+pub const WHISPER_MODEL_TURBO_SHA256: &str =
+    "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2";
+
+fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<()> {
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("failed opening {} for SHA-256 verification", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if !actual.eq_ignore_ascii_case(expected_hex) {
+        bail!(
+            "SHA-256 integrity check failed for {} (expected {}, got {})",
+            path.display(),
+            expected_hex,
+            actual
+        );
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubtitleWord {
@@ -112,54 +153,76 @@ pub fn ensure_whisper_installed(model_tier: &str) -> Result<(PathBuf, PathBuf)> 
 
     if find_whisper_cli().is_none() {
         let zip_path = dir.join("whisper-bin-x64.zip");
-        let ps = format!(
-            "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing; Expand-Archive -Path '{}' -DestinationPath '{}' -Force; Remove-Item '{}' -Force",
+        let dl_ps = format!(
+            "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing",
             WHISPER_BIN_URL,
-            zip_path.to_string_lossy().replace('\'', "''"),
-            zip_path.to_string_lossy().replace('\'', "''"),
-            dir.to_string_lossy().replace('\'', "''"),
             zip_path.to_string_lossy().replace('\'', "''"),
         );
         let out = new_hidden_cmd("powershell.exe")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &dl_ps])
             .output()
             .context("failed downloading Whisper engine")?;
-        if !out.status.success() {
+        if !out.status.success() || !zip_path.exists() {
+            let _ = fs::remove_file(&zip_path);
             bail!(
                 "Whisper download failed: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+        if let Err(e) = verify_file_sha256(&zip_path, WHISPER_BIN_SHA256) {
+            let _ = fs::remove_file(&zip_path);
+            return Err(e);
+        }
+        let unzip_ps = format!(
+            "$ProgressPreference='SilentlyContinue'; Expand-Archive -Path '{}' -DestinationPath '{}' -Force; Remove-Item '{}' -Force",
+            zip_path.to_string_lossy().replace('\'', "''"),
+            dir.to_string_lossy().replace('\'', "''"),
+            zip_path.to_string_lossy().replace('\'', "''"),
+        );
+        let uout = new_hidden_cmd("powershell.exe")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &unzip_ps])
+            .output()
+            .context("failed extracting Whisper engine")?;
+        if !uout.status.success() {
+            let _ = fs::remove_file(&zip_path);
+            bail!(
+                "Whisper extraction failed: {}",
+                String::from_utf8_lossy(&uout.stderr)
+            );
+        }
     }
 
     let model = whisper_model_path(model_tier);
-    let model_url = if model_tier.eq_ignore_ascii_case("turbo") {
-        WHISPER_MODEL_TURBO_URL
+    let (model_url, model_sha) = if model_tier.eq_ignore_ascii_case("turbo") {
+        (WHISPER_MODEL_TURBO_URL, WHISPER_MODEL_TURBO_SHA256)
     } else if model_tier.eq_ignore_ascii_case("small") {
-        WHISPER_MODEL_SMALL_URL
+        (WHISPER_MODEL_SMALL_URL, WHISPER_MODEL_SMALL_SHA256)
     } else {
-        WHISPER_MODEL_BASE_URL
+        (WHISPER_MODEL_BASE_URL, WHISPER_MODEL_BASE_SHA256)
     };
     if !model.exists() {
         let tmp_model = dir.join(format!("{}.part", model.file_name().unwrap_or_default().to_string_lossy()));
         let ps = format!(
-            "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing; Move-Item '{}' '{}' -Force",
+            "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing",
             model_url,
             tmp_model.to_string_lossy().replace('\'', "''"),
-            tmp_model.to_string_lossy().replace('\'', "''"),
-            model.to_string_lossy().replace('\'', "''"),
         );
         let out = new_hidden_cmd("powershell.exe")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
             .output()
             .context("failed downloading Whisper model")?;
-        if !out.status.success() || !model.exists() {
+        if !out.status.success() || !tmp_model.exists() {
             let _ = fs::remove_file(&tmp_model);
             bail!(
                 "Whisper model download failed: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+        if let Err(e) = verify_file_sha256(&tmp_model, model_sha) {
+            let _ = fs::remove_file(&tmp_model);
+            return Err(e);
+        }
+        fs::rename(&tmp_model, &model).context("failed finalizing verified Whisper model")?;
     }
 
     let cli = find_whisper_cli()
@@ -511,4 +574,26 @@ pub fn write_capcut_ass_file(
 
     fs::write(out_path, ass)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whisper_sha256_verification_accepts_valid_and_rejects_tampered() {
+        let p = std::env::temp_dir().join(format!("clippy-sha-test-{}.bin", uuid::Uuid::new_v4()));
+        fs::write(&p, b"clippy").expect("write temp file");
+        // sha256("clippy")
+        let mut hasher = Sha256::new();
+        hasher.update(b"clippy");
+        let good: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+
+        verify_file_sha256(&p, &good).expect("matching sha256 should succeed");
+        assert!(
+            verify_file_sha256(&p, "0000000000000000000000000000000000000000000000000000000000000000").is_err(),
+            "mismatched sha256 must fail"
+        );
+        let _ = fs::remove_file(&p);
+    }
 }

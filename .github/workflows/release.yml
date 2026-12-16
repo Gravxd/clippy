@@ -21,7 +21,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Resolve Release Version
         id: meta
@@ -46,36 +46,42 @@ jobs:
           Write-Output "Building Clippy $tag (version $ver)"
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Rust Dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: clippy-release-win64
 
       - name: Cache Frontend Dependencies
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: apps/ui/node_modules
           key: bun-win64-${{ hashFiles('apps/ui/bun.lock', 'apps/ui/package.json') }}
 
       - name: Cache Bundled FFmpeg
         id: ffmpeg-cache
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ffmpeg-cache
-          key: ffmpeg-essentials-win64-v1
+          key: ffmpeg-essentials-9.1-win64
 
-      - name: Fetch FFmpeg (Cache Miss Only)
+      - name: Fetch & Verify FFmpeg (Cache Miss Only)
         if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "ffmpeg-cache" | Out-Null
           $ffZip = "ffmpeg-essentials.zip"
-          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $ffZip -UseBasicParsing
+          $expectedSha = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-essentials_build.zip" -OutFile $ffZip -UseBasicParsing
+          $actualSha = (Get-FileHash $ffZip -Algorithm SHA256).Hash.ToLower()
+          if ($actualSha -ne $expectedSha) {
+            Remove-Item $ffZip -Force -ErrorAction SilentlyContinue
+            throw "FFmpeg SHA-256 mismatch! Expected $expectedSha, got $actualSha"
+          }
           Expand-Archive -Path $ffZip -DestinationPath "ffmpeg-tmp" -Force
           $ffExe = Get-ChildItem -Path "ffmpeg-tmp" -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
           if (-not $ffExe) { throw "ffmpeg.exe not found inside archive" }
@@ -86,14 +92,14 @@ jobs:
       - name: Build UI
         working-directory: apps/ui
         run: |
-          bun install --frozen-lockfile
+          bun install --frozen-lockfile --ignore-scripts
           bun run build
 
       - name: Run Automated Regression Tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build Windows Release Binaries
-        run: cargo build --release -p clippy-daemon -p clippy-ui --features clippy-ui/custom-protocol
+        run: cargo build --release --locked -p clippy-daemon -p clippy-ui --features clippy-ui/custom-protocol
 
       - name: Package Single-Click Installer, Updater Zip & Manifest
         shell: pwsh

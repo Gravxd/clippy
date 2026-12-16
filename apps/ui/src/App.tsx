@@ -19,6 +19,7 @@ import { PluginsView } from "./components/PluginsView";
 import { SettingsView } from "./components/SettingsView";
 import { ConfirmModal } from "./components/ConfirmModal";
 import { ChangelogModal } from "./components/ChangelogModal";
+import { HelpModal } from "./components/HelpModal";
 import { Toast } from "./components/Toast";
 import { TitleBar } from "./components/TitleBar";
 
@@ -58,6 +59,7 @@ export function App() {
     { type: "tab"; tab: NavTab } | { type: "close" } | null
   >(null);
   const [pendingDelete, setPendingDelete] = useState<ClipRecord | null>(null);
+  const [helpOpen, setHelpOpen] = useState(false);
   const [pendingDeleteShot, setPendingDeleteShot] =
     useState<ScreenshotRecord | null>(null);
   const [daemon, setDaemon] = useState<DaemonStatus>(DEFAULT_DAEMON);
@@ -348,6 +350,7 @@ export function App() {
         clipCount={clips.length}
         screenshotCount={screenshots.length}
         favoriteCount={clips.filter((c) => c.favorite).length}
+        onOpenHelp={() => setHelpOpen(true)}
       />
 
       <main className="flex-1 overflow-hidden">
@@ -620,6 +623,13 @@ export function App() {
         currentVersion={appVersion || "0.1.5"}
         previousVersion={previousVersion}
         onClose={() => setChangelogOpen(false)}
+      />
+
+      <HelpModal
+        open={helpOpen}
+        appVersion={appVersion}
+        onClose={() => setHelpOpen(false)}
+        onNotify={notify}
       />
 
       <Toast message={toastMsg} visible={toastVisible} />

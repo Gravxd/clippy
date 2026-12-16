@@ -2,6 +2,7 @@ import {
   ArrowDownCircle,
   Camera,
   Film,
+  HelpCircle,
   Loader2,
   Puzzle,
   Settings,
@@ -25,6 +26,7 @@ interface SidebarProps {
   screenshotCount: number;
   favoriteCount: number;
   collapsed?: boolean;
+  onOpenHelp: () => void;
 }
 
 export function Sidebar({
@@ -36,6 +38,7 @@ export function Sidebar({
   screenshotCount,
   favoriteCount,
   collapsed = false,
+  onOpenHelp,
 }: SidebarProps) {
   const navItems: {
     id: NavTab;
@@ -173,29 +176,47 @@ export function Sidebar({
             </div>
             {!collapsed && (
               <div className="text-[11px] text-emerald-400/75 mt-0.5 pl-6">
-                Ready — installs cleanly in seconds
+                Ready to install cleanly in seconds
               </div>
             )}
           </button>
         )}
 
-        <button
-          type="button"
-          title={collapsed ? "Settings" : undefined}
-          onClick={() => onSelectTab("settings")}
-          className={`w-full flex items-center ${
-            collapsed ? "justify-center px-0" : "gap-2.5 px-3"
-          } py-2.5 rounded-xl text-sm font-medium transition-all ${
-            settingsActive
-              ? "bg-accent-soft text-white font-semibold border border-accent/30"
-              : "text-zinc-400 hover:text-zinc-100 hover:bg-surface-2 border border-transparent"
+        <div
+          className={`flex ${
+            collapsed ? "flex-col items-center gap-1.5" : "items-center gap-1.5"
           }`}
         >
-          <Settings
-            className={`w-4 h-4 ${settingsActive ? "text-accent" : "text-zinc-500"}`}
-          />
-          {!collapsed && "Settings"}
-        </button>
+          <button
+            type="button"
+            title={collapsed ? "Settings" : undefined}
+            onClick={() => onSelectTab("settings")}
+            className={`${
+              collapsed ? "w-full justify-center px-0" : "flex-1 gap-2.5 px-3"
+            } flex items-center py-2.5 rounded-xl text-sm font-medium transition-all ${
+              settingsActive
+                ? "bg-accent-soft text-white font-semibold border border-accent/30"
+                : "text-zinc-400 hover:text-zinc-100 hover:bg-surface-2 border border-transparent"
+            }`}
+          >
+            <Settings
+              className={`w-4 h-4 ${settingsActive ? "text-accent" : "text-zinc-500"}`}
+            />
+            {!collapsed && "Settings"}
+          </button>
+
+          <button
+            type="button"
+            title="Help, Feature Requests & Bug Reports"
+            aria-label="Help and Feedback"
+            onClick={onOpenHelp}
+            className={`${
+              collapsed ? "w-full justify-center py-2.5" : "p-2.5"
+            } flex items-center rounded-xl text-zinc-400 hover:text-white hover:bg-surface-2 border border-transparent hover:border-zinc-800 transition-all shrink-0`}
+          >
+            <HelpCircle className="w-4 h-4" />
+          </button>
+        </div>
       </div>
     </aside>
   );
