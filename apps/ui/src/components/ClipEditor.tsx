@@ -242,7 +242,7 @@ export function ClipEditor({
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>("original");
   const [speed, setSpeed] = useState<number>(1);
   const [audioFade, setAudioFade] = useState<boolean>(false);
-  const [rightTab, setRightTab] = useState<"audio" | "subtitles" | "privacy">("audio");
+  const [rightTab, setRightTab] = useState<"audio" | "subtitles">("audio");
   const [editorInspectorTab, setEditorInspectorTab] = useState<"subtitles" | "privacy">("subtitles");
   const [undoStack, setUndoStack] = useState<ClipEdits[]>([]);
   const [redoStack, setRedoStack] = useState<ClipEdits[]>([]);
@@ -1397,64 +1397,42 @@ export function ClipEditor({
             ) : (
               <>
                 {/* Panel Tab Switcher (Quick View) */}
-                <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-surface-0 border border-zinc-800/90 shrink-0">
+                <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-surface-0 border border-zinc-800/90 shrink-0">
                   <button
                     type="button"
                     onClick={() => setRightTab("audio")}
-                    className={`py-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 transition-all ${
+                    className={`py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
                       rightTab === "audio"
                         ? "bg-surface-2 text-white shadow-sm"
                         : "text-zinc-400 hover:text-zinc-200"
                     }`}
                   >
                     <Sliders className="w-3.5 h-3.5 text-accent" />
-                    Mixer
+                    Audio Mixer
                   </button>
                   <button
                     type="button"
                     onClick={() => setRightTab("subtitles")}
-                    className={`py-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 transition-all ${
+                    className={`py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
                       rightTab === "subtitles"
                         ? "bg-surface-2 text-white shadow-sm"
                         : "text-zinc-400 hover:text-zinc-200"
                     }`}
                   >
                     <Captions className="w-3.5 h-3.5 text-accent" />
-                    Subs
-                    <span className="px-1 py-0.2 rounded bg-amber-500/15 border border-amber-500/35 text-[8px] font-bold uppercase text-amber-300">
+                    Subtitles
+                    <span className="px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-500/35 text-[9px] font-bold uppercase tracking-wide text-amber-300">
                       Beta
                     </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setRightTab("privacy")}
-                    className={`py-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 transition-all ${
-                      rightTab === "privacy"
-                        ? "bg-surface-2 text-white shadow-sm"
-                        : "text-zinc-400 hover:text-zinc-200"
-                    }`}
-                  >
-                    <EyeOff className="w-3.5 h-3.5 text-accent" />
-                    Blur
-                    {privacyBoxes.length > 0 && (
-                      <span className="px-1 rounded-full bg-accent/30 text-[9px] font-bold text-white tabular-nums">
-                        {privacyBoxes.length}
-                      </span>
+                    {subtitleWords.length > 0 && subtitleStyle.enabled && (
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
                     )}
                   </button>
                 </div>
 
                 {/* Scrollable Middle Content (never pushes Export off-screen!) */}
                 <div className="flex-1 min-h-0 overflow-y-auto pr-1 space-y-3">
-                  {rightTab === "privacy" ? (
-                    <PrivacyPanel
-                      boxes={privacyBoxes}
-                      onAddBox={handleAddPrivacyBox}
-                      onChangeStyle={handleChangePrivacyBoxStyle}
-                      onRemoveBox={handleRemovePrivacyBox}
-                      onClearAll={handleClearPrivacyBoxes}
-                    />
-                  ) : rightTab === "subtitles" ? (
+                  {rightTab === "subtitles" ? (
                     <SubtitlePanel
                       clipId={clip.id}
                       tracks={clip.tracks}
