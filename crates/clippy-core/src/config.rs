@@ -116,6 +116,10 @@ pub struct AudioSettings {
     pub input_device_ids: Vec<String>,
     #[serde(default)]
     pub device_gains: HashMap<String, f32>,
+    #[serde(default)]
+    pub game_audio_only: bool,
+    #[serde(default)]
+    pub excluded_apps: Vec<String>,
     pub game_gain: f32,
     pub comms_gain: f32,
     pub mic_gain: f32,
@@ -134,6 +138,8 @@ impl Default for AudioSettings {
             output_device_ids: Vec::new(),
             input_device_ids: Vec::new(),
             device_gains: HashMap::new(),
+            game_audio_only: false,
+            excluded_apps: Vec::new(),
             game_gain: 1.0,
             comms_gain: 1.0,
             mic_gain: 1.0,

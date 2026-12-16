@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
+  Captions,
   Copy,
   Download,
   Gamepad2,
@@ -27,11 +28,18 @@ import type {
   ClipRecord,
   ExportTargetSize,
   ExtractedTrackFile,
+  SubtitleStyle,
+  SubtitleWord,
 } from "../types";
 import { api, formatBytes, formatDuration } from "../api";
 import { Select } from "./Select";
 import { ConfirmModal } from "./ConfirmModal";
 import { TimelineTrimmer } from "./TimelineTrimmer";
+import {
+  DEFAULT_SUBTITLE_STYLE,
+  SubtitleLiveOverlay,
+  SubtitlePanel,
+} from "./SubtitlePanel";
 
 interface ClipEditorProps {
   clip: ClipRecord;
@@ -93,6 +101,11 @@ export function ClipEditor({
     useState<ExportTargetSize>("original");
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>("original");
   const [speed, setSpeed] = useState<number>(1);
+  const [rightTab, setRightTab] = useState<"audio" | "subtitles">("audio");
+  const [subtitleWords, setSubtitleWords] = useState<SubtitleWord[]>([]);
+  const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyle>(
+    DEFAULT_SUBTITLE_STYLE
+  );
   const [undoStack, setUndoStack] = useState<ClipEdits[]>([]);
   const [redoStack, setRedoStack] = useState<ClipEdits[]>([]);
   const [saving, setSaving] = useState(false);
@@ -413,6 +426,10 @@ export function ClipEditor({
         target_size: exportPreset,
         aspect_ratio: aspectRatio,
         speed,
+        subtitles:
+          subtitleWords.length > 0 && subtitleStyle.enabled
+            ? { words: subtitleWords, style: subtitleStyle }
+            : null,
         copy_to_clipboard: copyToClipboard,
         output_path: null,
       });
@@ -570,6 +587,12 @@ export function ClipEditor({
                 />
               </div>
             )}
+            {/* Live animated CapCut-style subtitle preview */}
+            <SubtitleLiveOverlay
+              words={subtitleWords}
+              style={subtitleStyle}
+              currentTime={currentTime}
+            />
             {!playing && (
               <div className="absolute inset-0 bg-black/25 flex items-center justify-center">
                 <div className="w-16 h-16 rounded-full bg-accent/95 text-white flex items-center justify-center shadow-2xl shadow-accent/50 group-hover:scale-105 transition-transform">
@@ -652,40 +675,84 @@ export function ClipEditor({
           </div>
         </div>
 
-        {/* Right: Audio Mixer + Clean Export */}
+        {/* Right: Audio Mixer / Auto Subtitles + Clean Export */}
         <aside className="border-l border-zinc-900 bg-surface-1/60 p-5 flex flex-col justify-between gap-5 overflow-y-auto">
           <div className="space-y-4">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Sliders className="w-4 h-4 text-accent" />
-                <h2 className="font-brand-black text-base text-white">
-                  Audio Mixer
-                </h2>
-              </div>
-              {loadingTracks ? (
-                <span className="text-xs text-zinc-400 flex items-center gap-1">
-                  <Loader2 className="w-3 h-3 animate-spin" /> Loading
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setConfirmResetOpen(true)}
-                  className="text-xs font-medium text-zinc-400 hover:text-zinc-100 flex items-center gap-1 transition-colors"
-                  title="Reset trim and audio levels"
-                >
-                  <RotateCcw className="w-3 h-3" />
-                  Reset
-                </button>
-              )}
+            {/* Panel Tab Switcher */}
+            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-surface-0 border border-zinc-800/90">
+              <button
+                type="button"
+                onClick={() => setRightTab("audio")}
+                className={`py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
+                  rightTab === "audio"
+                    ? "bg-surface-2 text-white shadow-sm"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <Sliders className="w-3.5 h-3.5 text-accent" />
+                Audio Mixer
+              </button>
+              <button
+                type="button"
+                onClick={() => setRightTab("subtitles")}
+                className={`py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
+                  rightTab === "subtitles"
+                    ? "bg-surface-2 text-white shadow-sm"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <Captions className="w-3.5 h-3.5 text-accent" />
+                Subtitles
+                {subtitleWords.length > 0 && subtitleStyle.enabled && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                )}
+              </button>
             </div>
 
-            <p className="text-xs text-zinc-400 leading-relaxed">
-              Mute or rebalance individual audio devices anytime. Your original
-              clip file stays untouched.
-            </p>
+            {rightTab === "subtitles" ? (
+              <SubtitlePanel
+                clipId={clip.id}
+                tracks={clip.tracks}
+                words={subtitleWords}
+                style={subtitleStyle}
+                onChangeWords={setSubtitleWords}
+                onChangeStyle={setSubtitleStyle}
+                onSeek={seekTo}
+                onNotify={onNotify}
+              />
+            ) : (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Sliders className="w-4 h-4 text-accent" />
+                    <h2 className="font-brand-black text-base text-white">
+                      Audio Mixer
+                    </h2>
+                  </div>
+                  {loadingTracks ? (
+                    <span className="text-xs text-zinc-400 flex items-center gap-1">
+                      <Loader2 className="w-3 h-3 animate-spin" /> Loading
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmResetOpen(true)}
+                      className="text-xs font-medium text-zinc-400 hover:text-zinc-100 flex items-center gap-1 transition-colors"
+                      title="Reset trim and audio levels"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      Reset
+                    </button>
+                  )}
+                </div>
 
-            <div className="space-y-3">
-              {displayTracks.map((track) => {
+                <p className="text-xs text-zinc-400 leading-relaxed">
+                  Mute or rebalance individual audio devices anytime. Your
+                  original clip file stays untouched.
+                </p>
+
+                <div className="space-y-3">
+                  {displayTracks.map((track) => {
                 const muted = edits.track_mutes[track.track_id] ?? false;
                 const vol = edits.track_volumes[track.track_id] ?? 1.0;
                 const pct = Math.round(vol * 100);
@@ -760,7 +827,9 @@ export function ClipEditor({
                   </div>
                 );
               })}
-            </div>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Clean Export Section */}

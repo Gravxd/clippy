@@ -29,6 +29,8 @@ export interface AudioSettings {
   output_device_ids: string[];
   input_device_ids: string[];
   device_gains: Record<string, number>;
+  game_audio_only?: boolean;
+  excluded_apps?: string[];
   game_gain: number;
   comms_gain: number;
   mic_gain: number;
@@ -207,10 +209,40 @@ export type ExportTargetSize =
   | "discord25_mb"
   | "discord50_mb";
 
+export interface SubtitleWord {
+  text: string;
+  start_secs: number;
+  end_secs: number;
+}
+
+export interface SubtitleStyle {
+  enabled: boolean;
+  preset: "capcut_pop" | "clean_bar" | "neon_glow";
+  font_family: string;
+  highlight_color: string;
+  text_color: string;
+  font_size: number;
+  position_y: number;
+  words_per_line: number;
+  uppercase: boolean;
+}
+
+export interface SubtitleExportPayload {
+  words: SubtitleWord[];
+  style: SubtitleStyle;
+}
+
+export interface WhisperStatus {
+  installed: boolean;
+  binary_ready: boolean;
+  model_ready: boolean;
+}
+
 export interface ExportOptions {
   target_size: ExportTargetSize;
   aspect_ratio: AspectRatio;
   speed?: number;
+  subtitles?: SubtitleExportPayload | null;
   copy_to_clipboard: boolean;
   output_path: string | null;
 }

@@ -1,0 +1,455 @@
+use crate::config::AppConfig;
+use crate::media::{find_ffmpeg, new_hidden_cmd};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const WHISPER_BIN_URL: &str =
+    "https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.2/whisper-bin-x64.zip";
+pub const WHISPER_MODEL_URL: &str =
+    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubtitleWord {
+    pub text: String,
+    pub start_secs: f64,
+    pub end_secs: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubtitleStyle {
+    pub enabled: bool,
+    pub preset: String,
+    pub font_family: String,
+    pub highlight_color: String,
+    pub text_color: String,
+    pub font_size: u32,
+    pub position_y: u32,
+    pub words_per_line: usize,
+    pub uppercase: bool,
+}
+
+impl Default for SubtitleStyle {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: "capcut_pop".to_string(),
+            font_family: "Arial Black".to_string(),
+            highlight_color: "#FACC15".to_string(),
+            text_color: "#FFFFFF".to_string(),
+            font_size: 46,
+            position_y: 78,
+            words_per_line: 3,
+            uppercase: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubtitleExportPayload {
+    pub words: Vec<SubtitleWord>,
+    pub style: SubtitleStyle,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WhisperStatus {
+    pub installed: bool,
+    pub binary_ready: bool,
+    pub model_ready: bool,
+}
+
+pub fn whisper_dir() -> PathBuf {
+    AppConfig::app_data_dir().join("whisper")
+}
+
+pub fn find_whisper_cli() -> Option<PathBuf> {
+    let dir = whisper_dir();
+    for candidate in [
+        dir.join("whisper-cli.exe"),
+        dir.join("Release").join("whisper-cli.exe"),
+        dir.join("main.exe"),
+    ] {
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn whisper_model_path() -> PathBuf {
+    whisper_dir().join("ggml-base.en.bin")
+}
+
+pub fn get_whisper_status() -> WhisperStatus {
+    let binary_ready = find_whisper_cli().is_some();
+    let model_ready = whisper_model_path().exists();
+    WhisperStatus {
+        installed: binary_ready && model_ready,
+        binary_ready,
+        model_ready,
+    }
+}
+
+/// Ensures local `whisper-cli.exe` and the fast `ggml-base.en.bin` model are installed
+/// on-demand inside `%APPDATA%\Clippy\Clippy\data\whisper` so users who never generate
+/// subtitles pay zero disk space.
+pub fn ensure_whisper_installed() -> Result<(PathBuf, PathBuf)> {
+    let dir = whisper_dir();
+    fs::create_dir_all(&dir)?;
+
+    if find_whisper_cli().is_none() {
+        let zip_path = dir.join("whisper-bin-x64.zip");
+        let ps = format!(
+            "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing; Expand-Archive -Path '{}' -DestinationPath '{}' -Force; Remove-Item '{}' -Force",
+            WHISPER_BIN_URL,
+            zip_path.to_string_lossy().replace('\'', "''"),
+            zip_path.to_string_lossy().replace('\'', "''"),
+            dir.to_string_lossy().replace('\'', "''"),
+            zip_path.to_string_lossy().replace('\'', "''"),
+        );
+        let out = new_hidden_cmd("powershell.exe")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+            .output()
+            .context("failed downloading Whisper engine")?;
+        if !out.status.success() {
+            bail!(
+                "Whisper download failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    let model = whisper_model_path();
+    if !model.exists() {
+        let tmp_model = dir.join("ggml-base.en.bin.part");
+        let ps = format!(
+            "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing; Move-Item '{}' '{}' -Force",
+            WHISPER_MODEL_URL,
+            tmp_model.to_string_lossy().replace('\'', "''"),
+            tmp_model.to_string_lossy().replace('\'', "''"),
+            model.to_string_lossy().replace('\'', "''"),
+        );
+        let out = new_hidden_cmd("powershell.exe")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+            .output()
+            .context("failed downloading Whisper base.en model")?;
+        if !out.status.success() || !model.exists() {
+            let _ = fs::remove_file(&tmp_model);
+            bail!(
+                "Whisper model download failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    let cli = find_whisper_cli()
+        .ok_or_else(|| anyhow::anyhow!("whisper-cli.exe was not found after extraction"))?;
+    Ok((cli, model))
+}
+
+#[derive(Deserialize)]
+struct WhisperJsonOutput {
+    #[serde(default)]
+    transcription: Vec<WhisperSegment>,
+}
+
+#[derive(Deserialize)]
+struct WhisperSegment {
+    offsets: WhisperOffsets,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct WhisperOffsets {
+    from: i64,
+    to: i64,
+}
+
+fn is_noise_token(word: &str) -> bool {
+    let t = word.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if (t.starts_with('[') && t.ends_with(']')) || (t.starts_with('(') && t.ends_with(')')) {
+        return true;
+    }
+    let alpha_num = t.chars().any(|c| c.is_alphanumeric());
+    !alpha_num
+}
+
+/// Transcribes a clip's selected audio stream locally with `whisper-cli.exe` into exact
+/// word-level timestamps suitable for CapCut-style animated subtitles.
+pub fn transcribe_clip_subtitles(
+    clip_id: &str,
+    video_path: &Path,
+    audio_stream_index: usize,
+) -> Result<Vec<SubtitleWord>> {
+    let (cli, model) = ensure_whisper_installed()?;
+
+    let tmp_dir = AppConfig::cache_dir().join("subtitles").join(clip_id);
+    fs::create_dir_all(&tmp_dir)?;
+    let wav_path = tmp_dir.join(format!("track_{audio_stream_index}.wav"));
+    let out_prefix = tmp_dir.join(format!("track_{audio_stream_index}_out"));
+    let json_path = tmp_dir.join(format!("track_{audio_stream_index}_out.json"));
+
+    // Convert chosen audio track to 16 kHz mono WAV for Whisper
+    let ffmpeg = find_ffmpeg();
+    let wav_out = new_hidden_cmd(&ffmpeg)
+        .args([
+            "-y",
+            "-i",
+            &video_path.to_string_lossy(),
+            "-map",
+            &format!("0:a:{audio_stream_index}"),
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            &wav_path.to_string_lossy(),
+        ])
+        .output()
+        .context("failed extracting audio WAV for Whisper")?;
+    if !wav_out.status.success() {
+        bail!(
+            "ffmpeg WAV extraction failed: {}",
+            String::from_utf8_lossy(&wav_out.stderr)
+        );
+    }
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4)
+        .to_string();
+
+    // `-ml 1 -sow -oj` splits cleanly on word boundaries and writes word-level JSON offsets
+    let w_out = new_hidden_cmd(&cli)
+        .current_dir(cli.parent().unwrap_or_else(|| Path::new(".")))
+        .args([
+            "-m",
+            &model.to_string_lossy(),
+            "-f",
+            &wav_path.to_string_lossy(),
+            "-t",
+            &threads,
+            "-ml",
+            "1",
+            "-sow",
+            "-oj",
+            "-of",
+            &out_prefix.to_string_lossy(),
+        ])
+        .output()
+        .context("failed running whisper-cli.exe")?;
+
+    let _ = fs::remove_file(&wav_path);
+
+    if !w_out.status.success() || !json_path.exists() {
+        bail!(
+            "Whisper transcription failed: {}",
+            String::from_utf8_lossy(&w_out.stderr)
+        );
+    }
+
+    let raw = fs::read_to_string(&json_path)?;
+    let _ = fs::remove_file(&json_path);
+    let parsed: WhisperJsonOutput = serde_json::from_str(&raw)?;
+
+    let mut words = Vec::new();
+    for seg in parsed.transcription {
+        let cleaned = seg.text.trim();
+        if is_noise_token(cleaned) {
+            continue;
+        }
+        let start_s = (seg.offsets.from.max(0) as f64) / 1000.0;
+        let end_s = ((seg.offsets.to.max(seg.offsets.from + 80)) as f64) / 1000.0;
+
+        let parts: Vec<&str> = cleaned
+            .split_whitespace()
+            .filter(|p| !is_noise_token(p))
+            .collect();
+        if parts.is_empty() {
+            continue;
+        }
+
+        let step = (end_s - start_s) / parts.len() as f64;
+        for (i, part) in parts.iter().enumerate() {
+            let ws = start_s + step * i as f64;
+            let we = (ws + step).max(ws + 0.06);
+            words.push(SubtitleWord {
+                text: (*part).to_string(),
+                start_secs: (ws * 1000.0).round() / 1000.0,
+                end_secs: (we * 1000.0).round() / 1000.0,
+            });
+        }
+    }
+
+    Ok(words)
+}
+
+fn hex_to_ass_bgr(hex: &str) -> String {
+    let clean = hex.trim().trim_start_matches('#');
+    if clean.len() == 6 {
+        let r = &clean[0..2];
+        let g = &clean[2..4];
+        let b = &clean[4..6];
+        format!("&H00{b}{g}{r}").to_uppercase()
+    } else {
+        "&H00FFFFFF".to_string()
+    }
+}
+
+fn fmt_ass_time(secs: f64) -> String {
+    let clamped = secs.max(0.0);
+    let total_cs = (clamped * 100.0).round() as u64;
+    let cs = total_cs % 100;
+    let total_s = total_cs / 100;
+    let s = total_s % 60;
+    let total_m = total_s / 60;
+    let m = total_m % 60;
+    let h = total_m / 60;
+    format!("{h}:{m:02}:{s:02}.{cs:02}")
+}
+
+fn escape_ass_text(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('{', "\\{")
+        .replace('}', "\\}")
+}
+
+/// Generates a styled CapCut-style ASS (Advanced SubStation Alpha) subtitle file
+/// with per-word active color highlight + smooth pop scale animation, synced to
+/// the trimmed & speed-adjusted export timeline.
+pub fn write_capcut_ass_file(
+    out_path: &Path,
+    payload: &SubtitleExportPayload,
+    play_res_x: u32,
+    play_res_y: u32,
+    trim_start: f64,
+    trim_end: f64,
+    speed: f32,
+) -> Result<()> {
+    let style = &payload.style;
+    let speed = speed.clamp(0.25, 2.0) as f64;
+    let per_line = style.words_per_line.clamp(1, 6);
+
+    // Filter & remap word timestamps into trimmed + speed-scaled output timeline
+    let mut mapped: Vec<SubtitleWord> = payload
+        .words
+        .iter()
+        .filter(|w| w.end_secs > trim_start && w.start_secs < trim_end && !w.text.trim().is_empty())
+        .map(|w| {
+            let s = ((w.start_secs - trim_start).max(0.0)) / speed;
+            let e = ((w.end_secs.min(trim_end) - trim_start).max(0.05)) / speed;
+            SubtitleWord {
+                text: if style.uppercase {
+                    w.text.to_uppercase()
+                } else {
+                    w.text.clone()
+                },
+                start_secs: s,
+                end_secs: e.max(s + 0.05),
+            }
+        })
+        .collect();
+
+    if mapped.is_empty() {
+        bail!("no subtitles within selected trim range");
+    }
+
+    // Group words into crisp short phrases (breaking on >0.5s pauses too)
+    let mut phrases: Vec<Vec<SubtitleWord>> = Vec::new();
+    let mut cur: Vec<SubtitleWord> = Vec::new();
+    for w in mapped.drain(..) {
+        let gap = cur
+            .last()
+            .map(|prev| w.start_secs - prev.end_secs)
+            .unwrap_or(0.0);
+        if cur.len() >= per_line || (!cur.is_empty() && gap > 0.55) {
+            phrases.push(std::mem::take(&mut cur));
+        }
+        cur.push(w);
+    }
+    if !cur.is_empty() {
+        phrases.push(cur);
+    }
+
+    let primary_bgr = hex_to_ass_bgr(&style.text_color);
+    let highlight_bgr = hex_to_ass_bgr(&style.highlight_color);
+    let scale_factor = (play_res_y as f32 / 720.0).clamp(0.85, 2.2);
+    let scaled_font = ((style.font_size as f32) * scale_factor).round() as u32;
+
+    let (border_style, outline, shadow, back_color) = match style.preset.as_str() {
+        "clean_bar" => (3, 10, 0, "&H55000000"),
+        "neon_glow" => (1, 5, 3, "&H80000000"),
+        _ => (1, 6, 3, "&H80000000"), // capcut_pop
+    };
+
+    let cx = play_res_x / 2;
+    let cy = ((play_res_y as f64) * (style.position_y.clamp(10, 92) as f64 / 100.0)).round() as u32;
+
+    let mut ass = String::new();
+    ass.push_str("[Script Info]\n");
+    ass.push_str("ScriptType: v4.00+\n");
+    ass.push_str(&format!("PlayResX: {play_res_x}\n"));
+    ass.push_str(&format!("PlayResY: {play_res_y}\n"));
+    ass.push_str("WrapStyle: 2\nScaledBorderAndShadow: yes\n\n");
+
+    ass.push_str("[V4+ Styles]\n");
+    ass.push_str("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n");
+    ass.push_str(&format!(
+        "Style: CapCut,{},{},{},{},&H00000000,{},-1,0,0,0,100,100,0,0,{},{},{},5,40,40,40,1\n\n",
+        style.font_family,
+        scaled_font,
+        primary_bgr,
+        highlight_bgr,
+        back_color,
+        border_style,
+        outline,
+        shadow,
+    ));
+
+    ass.push_str("[Events]\n");
+    ass.push_str("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
+
+    for phrase in phrases {
+        for (active_idx, active_word) in phrase.iter().enumerate() {
+            let start_t = active_word.start_secs;
+            let end_t = phrase
+                .get(active_idx + 1)
+                .map(|next| next.start_secs.max(active_word.end_secs).min(active_word.end_secs + 0.35))
+                .unwrap_or(active_word.end_secs);
+
+            let mut line = format!("{{\\an5\\pos({cx},{cy})}}");
+            for (i, w) in phrase.iter().enumerate() {
+                if i > 0 {
+                    line.push(' ');
+                }
+                let esc = escape_ass_text(&w.text);
+                if i == active_idx {
+                    if style.preset == "capcut_pop" || style.preset == "neon_glow" {
+                        line.push_str(&format!(
+                            "{{\\c{highlight_bgr}\\fscx114\\fscy114\\t(0,110,\\fscx100\\fscy100)}}{esc}{{\\r}}"
+                        ));
+                    } else {
+                        line.push_str(&format!("{{\\c{highlight_bgr}}}{esc}{{\\r}}"));
+                    }
+                } else {
+                    line.push_str(&format!("{{\\c{primary_bgr}}}{esc}"));
+                }
+            }
+
+            ass.push_str(&format!(
+                "Dialogue: 0,{},{},CapCut,,0,0,0,,{}\n",
+                fmt_ass_time(start_t),
+                fmt_ass_time(end_t),
+                line
+            ));
+        }
+    }
+
+    fs::write(out_path, ass)?;
+    Ok(())
+}

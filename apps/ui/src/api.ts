@@ -16,6 +16,8 @@ import type {
   RunningApp,
   ScreenshotRecord,
   StorageOverview,
+  SubtitleWord,
+  WhisperStatus,
 } from "./types";
 
 export const api = {
@@ -44,6 +46,9 @@ export const api = {
     invoke<number[]>("prepare_clip_waveform", { clipId, bars: bars ?? 140 }),
   prepareClipAudioTracks: (clipId: string) =>
     invoke<ExtractedTrackFile[]>("prepare_clip_audio_tracks", { clipId }),
+  getWhisperStatus: () => invoke<WhisperStatus>("get_whisper_status"),
+  generateClipSubtitles: (clipId: string, streamIndex: number) =>
+    invoke<SubtitleWord[]>("generate_clip_subtitles", { clipId, streamIndex }),
   exportClip: (clipId: string, edits: ClipEdits, options: ExportOptions) =>
     invoke<ExportResult>("export_clip", { clipId, edits, options }),
   listScreenshots: () => invoke<ScreenshotRecord[]>("list_screenshots"),

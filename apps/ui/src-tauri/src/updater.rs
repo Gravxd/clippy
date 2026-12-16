@@ -193,6 +193,21 @@ impl UpdaterManager {
                 return;
             }
 
+            // Safety guard: only download updates from the official GitHub Releases host with a SHA-256 hash
+            if !manifest
+                .url
+                .starts_with("https://github.com/Gravxd/clippy/releases/download/")
+                || manifest.sha256.as_deref().unwrap_or("").trim().len() != 64
+            {
+                mgr.set_state(
+                    &app,
+                    UpdateState::Error {
+                        message: "Update manifest failed security validation".to_string(),
+                    },
+                );
+                return;
+            }
+
             // Stream download into cache/updates/clippy-<version>.zip with SHA-256 verification
             let updates_dir = AppConfig::cache_dir().join("updates");
             if let Err(e) = fs::create_dir_all(&updates_dir) {

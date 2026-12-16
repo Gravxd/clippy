@@ -10,6 +10,10 @@ use clippy_core::media::{
     generate_waveform_peaks, stitch_clips, ExportOptions, ExportResult, ExtractedTrackFile,
 };
 use clippy_core::storage::{dir_size_bytes, list_displays, list_drives, DisplayInfo, DriveInfo};
+use clippy_core::subtitles::{
+    get_whisper_status as core_whisper_status, transcribe_clip_subtitles, SubtitleWord,
+    WhisperStatus,
+};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -202,6 +206,29 @@ async fn prepare_clip_audio_tracks(clip_id: String) -> Result<Vec<ExtractedTrack
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "clip not found".to_string())?;
         extract_isolated_audio_tracks(&clip).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn get_whisper_status() -> WhisperStatus {
+    core_whisper_status()
+}
+
+#[tauri::command]
+async fn generate_clip_subtitles(
+    clip_id: String,
+    stream_index: usize,
+) -> Result<Vec<SubtitleWord>, String> {
+    tokio::task::spawn_blocking(move || {
+        let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+        let clip = db
+            .get_clip(&clip_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "clip not found".to_string())?;
+        transcribe_clip_subtitles(&clip.id, &PathBuf::from(&clip.file_path), stream_index)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -430,6 +457,8 @@ pub fn run() {
             prepare_clip_filmstrip,
             prepare_clip_waveform,
             prepare_clip_audio_tracks,
+            get_whisper_status,
+            generate_clip_subtitles,
             export_clip,
             list_screenshots,
             rename_screenshot,

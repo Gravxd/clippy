@@ -5,6 +5,7 @@ pub mod hardware;
 pub mod ipc;
 pub mod media;
 pub mod storage;
+pub mod subtitles;
 
 pub use audio_devices::{AudioDevice, AudioDeviceKind, RunningApp};
 pub use config::{
@@ -17,3 +18,7 @@ pub use hardware::{probe_hardware_capabilities, HardwareCapabilities};
 pub use ipc::{DaemonCommand, DaemonStatus, DAEMON_IPC_ADDR};
 pub use media::{AspectRatio, ExportOptions, ExportResult, ExportTargetSize};
 pub use storage::{list_displays, DisplayInfo, DriveInfo};
+pub use subtitles::{
+    get_whisper_status, transcribe_clip_subtitles, SubtitleExportPayload, SubtitleStyle,
+    SubtitleWord, WhisperStatus,
+};

@@ -21,7 +21,7 @@ use clippy_core::db::{ClippyDb, ScreenshotRecord};
 use clippy_core::ipc::{DaemonCommand, DaemonStatus, DAEMON_IPC_ADDR};
 use clippy_core::media::save_bgra_png;
 use crossbeam_channel::unbounded;
-use game_detect::{detect_best_game_target, find_comms_root_pid};
+use game_detect::{detect_best_game_target, find_comms_root_pid, find_root_pids_for_apps};
 use gamepad::spawn_gamepad_thread;
 use hotkeys::{spawn_hotkey_thread, HotkeyAction};
 use notify::{play_clip_saved_chime, show_clip_saved_toast, show_overlay_toast};
@@ -195,6 +195,7 @@ fn main() -> Result<()> {
     let mut active_audio: Option<MultiTrackAudioHandle> = None;
     let mut current_target_hwnd: Option<isize> = None;
     let mut current_comms_pid: Option<u32> = None;
+    let mut current_excluded_pids: Vec<u32> = Vec::new();
 
     let mut last_scan = Instant::now() - Duration::from_secs(10);
 
@@ -488,7 +489,17 @@ fn main() -> Result<()> {
             last_scan = Instant::now();
             let cfg = shared.lock().config.clone();
 
-            let comms_pid = find_comms_root_pid(&cfg.audio.comms_apps);
+            let comms_list: Vec<String> = if cfg.audio.comms_apps.is_empty() {
+                vec![
+                    "Discord.exe".to_string(),
+                    "DiscordPTB.exe".to_string(),
+                    "DiscordCanary.exe".to_string(),
+                ]
+            } else {
+                cfg.audio.comms_apps.clone()
+            };
+            let comms_pid = find_comms_root_pid(&comms_list);
+            let excluded_pids = find_root_pids_for_apps(&cfg.audio.excluded_apps);
             let detected_game = detect_best_game_target(&cfg, current_target_hwnd);
 
             let desired = match cfg.capture.capture_mode {
@@ -506,7 +517,8 @@ fn main() -> Result<()> {
             if let Some((target_hwnd, target_pid, game_name, proc_name)) = desired {
                 let needs_restart = active_capture.is_none()
                     || target_hwnd != current_target_hwnd
-                    || comms_pid != current_comms_pid;
+                    || comms_pid != current_comms_pid
+                    || excluded_pids != current_excluded_pids;
 
                 if needs_restart {
                     if let Some(c) = active_capture.take() {
@@ -532,6 +544,7 @@ fn main() -> Result<()> {
                                 &cfg.audio,
                                 target_pid,
                                 comms_pid,
+                                &excluded_pids,
                                 buffer.clone(),
                                 epoch,
                                 mic_muted.clone(),
@@ -551,6 +564,7 @@ fn main() -> Result<()> {
                             active_audio = Some(audio_handle);
                             current_target_hwnd = target_hwnd;
                             current_comms_pid = comms_pid;
+                            current_excluded_pids = excluded_pids;
                         }
                         Err(e) => {
                             warn!("could not start WGC capture: {e}");

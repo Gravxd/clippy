@@ -340,7 +340,74 @@ pub fn find_comms_root_pid(comms_apps: &[String]) -> Option<u32> {
     }
 }
 
+/// Finds the root PID of each running executable listed in `app_exes` (e.g. `chrome.exe`, `Spotify.exe`),
+/// so Windows 11 Process Loopback excludes or isolates each app's entire process tree.
+#[cfg(windows)]
+pub fn find_root_pids_for_apps(app_exes: &[String]) -> Vec<u32> {
+    use std::collections::HashMap;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    if app_exes.is_empty() {
+        return Vec::new();
+    }
+
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return Vec::new();
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+
+        let mut by_exe: HashMap<String, HashMap<u32, u32>> = HashMap::new();
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                let nul = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe = String::from_utf16_lossy(&entry.szExeFile[..nul]);
+                if app_exes.iter().any(|app| app.eq_ignore_ascii_case(&exe)) {
+                    by_exe
+                        .entry(exe.to_lowercase())
+                        .or_default()
+                        .insert(entry.th32ProcessID, entry.th32ParentProcessID);
+                }
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+
+        let mut roots = Vec::new();
+        for (_exe, procs) in by_exe {
+            if let Some(&pid) = procs
+                .iter()
+                .find(|(_, parent)| !procs.contains_key(parent))
+                .map(|(pid, _)| pid)
+                .or_else(|| procs.keys().next())
+            {
+                roots.push(pid);
+            }
+        }
+        roots.sort_unstable();
+        roots
+    }
+}
+
 #[cfg(not(windows))]
 pub fn find_comms_root_pid(_comms_apps: &[String]) -> Option<u32> {
     None
+}
+
+#[cfg(not(windows))]
+pub fn find_root_pids_for_apps(_app_exes: &[String]) -> Vec<u32> {
+    Vec::new()
 }
