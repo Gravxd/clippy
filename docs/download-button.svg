@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="340" height="56" viewBox="0 0 340 56" fill="none">
+  <defs>
+    <linearGradient id="btnGrad" x1="0" y1="0" x2="340" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8B6CFF"/>
+      <stop offset="100%" stop-color="#6A45FF"/>
+    </linearGradient>
+    <linearGradient id="strokeGrad" x1="0" y1="0" x2="0" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C4B5FD" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#4C1D95" stop-opacity="0.4"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="338" height="54" rx="14" fill="url(#btnGrad)" stroke="url(#strokeGrad)" stroke-width="1.5"/>
+  <!-- Clean Windows download icon -->
+  <g transform="translate(30, 16)" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 3v12"/>
+    <path d="M7 10l5 5 5-5"/>
+    <path d="M4 19h16"/>
+  </g>
+  <text x="66" y="34" fill="#FFFFFF" font-family="Segoe UI, Inter, -apple-system, BlinkMacSystemFont, sans-serif" font-size="16" font-weight="700" letter-spacing="-0.2">
+    Download Clippy for Windows 11
+  </text>
+</svg>

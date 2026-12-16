@@ -33,11 +33,17 @@ pub enum AspectRatio {
     Square1x1,
 }
 
+fn default_speed() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportOptions {
     pub target_size: ExportTargetSize,
     #[serde(default)]
     pub aspect_ratio: AspectRatio,
+    #[serde(default = "default_speed")]
+    pub speed: f32,
     pub copy_to_clipboard: bool,
     pub output_path: Option<PathBuf>,
 }
@@ -62,6 +68,15 @@ pub fn find_ffmpeg() -> PathBuf {
         let p = PathBuf::from(exe);
         if p.exists() {
             return p;
+        }
+    }
+    // Prefer a bundled ffmpeg.exe shipped alongside Clippy so external PATH updates never break us
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            let bundled = dir.join("ffmpeg.exe");
+            if bundled.exists() {
+                return bundled;
+            }
         }
     }
     if let Ok(output) = new_hidden_cmd("where").arg("ffmpeg").output() {
@@ -328,7 +343,9 @@ pub fn export_edited_clip(
         .unwrap_or(clip.duration_secs)
         .min(clip.duration_secs)
         .max(start + 0.1);
-    let out_duration = (end - start).max(0.1);
+    let speed = options.speed.clamp(0.25, 2.0);
+    let speed_changed = (speed - 1.0).abs() > 0.01;
+    let out_duration = ((end - start) / speed as f64).max(0.1);
 
     let out_path = match &options.output_path {
         Some(p) => p.clone(),
@@ -401,13 +418,21 @@ pub fn export_edited_clip(
         &clip.file_path,
     ]);
 
+    let atempo_chain = if !speed_changed {
+        String::new()
+    } else if speed < 0.5 {
+        format!(",atempo=0.5,atempo={:.4}", speed / 0.5)
+    } else {
+        format!(",atempo={speed:.4}")
+    };
+
     let has_audio = !active_tracks.is_empty();
     if has_audio {
         if active_tracks.len() == 1 {
             let (idx, vol) = active_tracks[0];
             cmd.args([
                 "-filter_complex",
-                &format!("[0:a:{idx}]volume={vol:.3}[aout]"),
+                &format!("[0:a:{idx}]volume={vol:.3}{atempo_chain}[aout]"),
                 "-map",
                 "0:v:0",
                 "-map",
@@ -421,7 +446,7 @@ pub fn export_edited_clip(
                 inputs.push_str(&format!("[a{i}]"));
             }
             filter.push_str(&format!(
-                "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0[aout]",
+                "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0{atempo_chain}[aout]",
                 active_tracks.len()
             ));
             cmd.args([
@@ -438,19 +463,30 @@ pub fn export_edited_clip(
     }
 
     let is_trimmed = start > 0.05 || (clip.duration_secs - end) > 0.05;
-    let crop_vf: Option<&str> = match options.aspect_ratio {
-        AspectRatio::Original => None,
-        AspectRatio::Vertical9x16 => Some("crop=trunc(ih*9/16/2)*2:ih,scale=720:1280"),
-        AspectRatio::Square1x1 => Some("crop=trunc(min(iw\\,ih)/2)*2:trunc(min(iw\\,ih)/2)*2,scale=1080:1080"),
-    };
+    let mut vf_parts: Vec<String> = Vec::new();
+    match options.aspect_ratio {
+        AspectRatio::Original => {}
+        AspectRatio::Vertical9x16 => {
+            vf_parts.push("crop=trunc(ih*9/16/2)*2:ih,scale=720:1280".to_string());
+        }
+        AspectRatio::Square1x1 => {
+            vf_parts.push(
+                "crop=trunc(min(iw\\,ih)/2)*2:trunc(min(iw\\,ih)/2)*2,scale=1080:1080".to_string(),
+            );
+        }
+    }
+    if speed_changed {
+        vf_parts.push(format!("setpts=PTS/{speed:.4}"));
+    }
+    let has_vf = !vf_parts.is_empty();
     let audio_kbps = if has_audio { 128u32 } else { 0u32 };
 
-    if let Some(vf) = crop_vf {
-        cmd.args(["-vf", vf]);
+    if has_vf {
+        cmd.args(["-vf", &vf_parts.join(",")]);
     }
 
     match options.target_size {
-        ExportTargetSize::Original if !is_trimmed && crop_vf.is_none() => {
+        ExportTargetSize::Original if !is_trimmed && !has_vf => {
             // Fast path: video stream-copy (instant, zero quality loss)
             cmd.args(["-c:v", "copy"]);
         }

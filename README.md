@@ -11,8 +11,10 @@
 
 <p align="center">
   <a href="https://github.com/Gravxd/clippy/releases/latest/download/Clippy-Setup.exe">
-    <img alt="Download Clippy for Windows 11" src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20Download%20Clippy%20for%20Windows%2011-Clippy--Setup.exe-7C5CFF?style=for-the-badge" />
+    <img alt="Download Clippy for Windows 11" src="docs/download-button.svg" width="340" />
   </a>
+  <br/>
+  <sub><a href="https://github.com/Gravxd/clippy/releases/latest">View release notes &amp; all downloads</a></sub>
 </p>
 
 <p align="center">
@@ -26,8 +28,8 @@
 
 ## Quick Download & Install
 
-1. Click **[Download Clippy for Windows 11](https://github.com/Gravxd/clippy/releases/latest/download/Clippy-Setup.exe)** to download `Clippy-Setup.exe` directly — no zip files or extraction needed.
-2. Double-click **`Clippy-Setup.exe`** (installs quietly in seconds, no admin prompt required) and follow the quick 30-second setup wizard.
+1. Click **[Download Clippy for Windows 11](https://github.com/Gravxd/clippy/releases/latest)** and grab the Windows installer from the latest release — no zip files or extraction needed.
+2. Run the installer (installs quietly in seconds with no admin prompt required) and follow the quick 30-second setup wizard.
 3. Future updates download and apply automatically on startup.
 
 ---

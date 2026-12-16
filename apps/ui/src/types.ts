@@ -210,6 +210,7 @@ export type ExportTargetSize =
 export interface ExportOptions {
   target_size: ExportTargetSize;
   aspect_ratio: AspectRatio;
+  speed?: number;
   copy_to_clipboard: boolean;
   output_path: string | null;
 }
