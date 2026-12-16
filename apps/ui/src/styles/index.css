@@ -3,6 +3,10 @@
 @tailwind utilities;
 
 @layer base {
+  html {
+    font-size: 19px;
+  }
+
   html,
   body,
   #root {
@@ -92,12 +96,4 @@ html.high-contrast .border-zinc-800,
 html.high-contrast .border-zinc-800\/90,
 html.high-contrast .border-zinc-900 {
   border-color: #52525b !important;
-}
-
-html.text-scale-large {
-  font-size: 17px;
-}
-
-html.text-scale-xl {
-  font-size: 19px;
 }

@@ -1510,20 +1510,17 @@ export function SettingsView({
                     />
                   </div>
 
-                  <div className="flex items-center justify-between gap-4 px-4 py-3.5">
-                    <div>
-                      <div className="text-xs font-semibold text-zinc-100">
-                        Interface Text Size
-                      </div>
-                      <div className="text-xs text-zinc-400 mt-0.5">
-                        Scale UI text for high-resolution monitors or easier
-                        reading
-                      </div>
-                    </div>
-                    <Select
-                      className="w-40"
-                      value={draft.accessibility?.text_scale ?? "normal"}
-                      onChange={(text_scale) =>
+                  <div className="px-4 py-4 space-y-2.5">
+                    {(() => {
+                      const raw = draft.accessibility?.text_scale ?? "100";
+                      const num = Number(raw);
+                      const scalePct =
+                        Number.isFinite(num) && num >= 75 && num <= 135
+                          ? num
+                          : raw === "large"
+                            ? 90
+                            : 100;
+                      const setScale = (nextPct: number) =>
                         persist({
                           ...draft,
                           accessibility: {
@@ -1531,16 +1528,53 @@ export function SettingsView({
                               draft.accessibility?.reduced_motion ?? false,
                             high_contrast:
                               draft.accessibility?.high_contrast ?? false,
-                            text_scale,
+                            text_scale: String(nextPct),
                           },
-                        })
-                      }
-                      options={[
-                        { value: "normal", label: "Default" },
-                        { value: "large", label: "Large" },
-                        { value: "xl", label: "Extra Large" },
-                      ]}
-                    />
+                        });
+                      return (
+                        <>
+                          <div className="flex items-center justify-between gap-4">
+                            <div>
+                              <div className="text-xs font-semibold text-zinc-100">
+                                Interface Scale
+                              </div>
+                              <div className="text-xs text-zinc-400 mt-0.5">
+                                Adjust overall UI &amp; text size smoothly for
+                                your monitor resolution.
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="text-xs font-semibold text-accent tabular-nums">
+                                {scalePct}%
+                              </span>
+                              {scalePct !== 100 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setScale(100)}
+                                  className="px-2 py-0.5 rounded-md bg-surface-0 hover:bg-surface-2 border border-zinc-800 text-[11px] font-medium text-zinc-400 hover:text-white transition-colors"
+                                >
+                                  Reset
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <input
+                            type="range"
+                            min={80}
+                            max={125}
+                            step={5}
+                            value={scalePct}
+                            onChange={(e) => setScale(Number(e.target.value))}
+                            className="w-full clippy-slider"
+                          />
+                          <div className="flex justify-between text-[10px] text-zinc-500 tabular-nums">
+                            <span>Compact (80%)</span>
+                            <span>Default (100%)</span>
+                            <span>Large (125%)</span>
+                          </div>
+                        </>
+                      );
+                    })()}
                   </div>
                 </div>
               </section>

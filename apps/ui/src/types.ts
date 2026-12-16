@@ -73,7 +73,7 @@ export interface GameSettings {
 export interface AccessibilitySettings {
   reduced_motion: boolean;
   high_contrast: boolean;
-  text_scale: "normal" | "large" | "xl";
+  text_scale: string;
 }
 
 export interface AppConfig {

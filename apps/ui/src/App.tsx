@@ -108,19 +108,26 @@ export function App() {
     refreshClips();
   }, [refreshClips]);
 
-  // Apply live accessibility preferences (reduced motion, high contrast, text scale)
+  // Apply live accessibility preferences (reduced motion, high contrast, interface scale)
   useEffect(() => {
     if (!config) return;
     const root = document.documentElement;
     const acc = config.accessibility ?? {
       reduced_motion: false,
       high_contrast: false,
-      text_scale: "normal",
+      text_scale: "100",
     };
     root.classList.toggle("reduce-motion", Boolean(acc.reduced_motion));
     root.classList.toggle("high-contrast", Boolean(acc.high_contrast));
-    root.classList.toggle("text-scale-large", acc.text_scale === "large");
-    root.classList.toggle("text-scale-xl", acc.text_scale === "xl");
+
+    const parsed = Number(acc.text_scale);
+    const pct = Number.isFinite(parsed) && parsed >= 75 && parsed <= 135
+      ? parsed
+      : acc.text_scale === "large"
+        ? 90
+        : 100;
+    // 100% default = 19px root scale (matches former Extra Large cleanly on 1440p+)
+    root.style.fontSize = `${((19 * pct) / 100).toFixed(2)}px`;
   }, [config]);
 
   useEffect(() => {
