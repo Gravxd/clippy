@@ -17,6 +17,8 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -128,12 +130,22 @@ jobs:
           Set-Content -Path "latest.json" -Value $manifest -Encoding UTF8
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          files: |
-            release-out/Clippy-Setup.exe
-            clippy-win64-*.zip
-            latest.json
-          generate_release_notes: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $zip = "clippy-win64-$tag.zip"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "release-out/Clippy-Setup.exe" "$zip" "latest.json" --clobber
+          } else {
+            gh release create $tag `
+              "release-out/Clippy-Setup.exe" `
+              "$zip" `
+              "latest.json" `
+              --target "${{ github.sha }}" `
+              --title "$tag" `
+              --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
