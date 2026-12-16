@@ -6,6 +6,7 @@ mod capture;
 mod encoder;
 mod game_detect;
 mod gamepad;
+mod hdr;
 mod hotkeys;
 mod notify;
 mod tray;
@@ -15,7 +16,7 @@ use audio::{start_multi_track_audio, MultiTrackAudioHandle};
 use buffer::{save_snapshot_to_clip, ReplayBuffer};
 use capture::{start_wgc_capture, CaptureSessionHandle};
 use chrono::Local;
-use clippy_core::config::{AppConfig, CaptureMode};
+use clippy_core::config::{AppConfig, CaptureMode, Codec};
 use clippy_core::db::{ClippyDb, ScreenshotRecord};
 use clippy_core::ipc::{DaemonCommand, DaemonStatus, DAEMON_IPC_ADDR};
 use clippy_core::media::save_bgra_png;
@@ -38,6 +39,7 @@ struct SharedState {
     status: DaemonStatus,
     output_width: u32,
     output_height: u32,
+    active_codec: Codec,
 }
 
 fn spawn_ipc_server(
@@ -171,6 +173,7 @@ fn main() -> Result<()> {
         },
         output_width: config.capture.resolution.dimensions().map(|d| d.0).unwrap_or(1280),
         output_height: config.capture.resolution.dimensions().map(|d| d.1).unwrap_or(720),
+        active_codec: config.capture.codec,
     }));
 
     let (cmd_tx, cmd_rx) = unbounded::<DaemonCommand>();
@@ -240,7 +243,7 @@ fn main() -> Result<()> {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 DaemonCommand::SaveClip => {
-                    let (cfg, game, proc_name, w, h) = {
+                    let (cfg, game, proc_name, w, h, active_codec) = {
                         let s = shared.lock();
                         (
                             s.config.clone(),
@@ -254,6 +257,7 @@ fn main() -> Result<()> {
                                 .unwrap_or_else(|| "desktop".to_string()),
                             s.output_width,
                             s.output_height,
+                            s.active_codec,
                         )
                     };
                     let eff_cap = cfg.effective_capture_for_process(&proc_name);
@@ -274,7 +278,7 @@ fn main() -> Result<()> {
                                 w,
                                 h,
                                 eff_cap.fps,
-                                eff_cap.codec,
+                                active_codec,
                             ) {
                                 Ok(rec) => {
                                     let mut s = shared_c.lock();
@@ -362,7 +366,7 @@ fn main() -> Result<()> {
                     }
                 }
                 DaemonCommand::ToggleLongRecording => {
-                    let (cfg, game, proc_name, w, h) = {
+                    let (cfg, game, proc_name, w, h, active_codec) = {
                         let s = shared.lock();
                         (
                             s.config.clone(),
@@ -376,8 +380,10 @@ fn main() -> Result<()> {
                                 .unwrap_or_else(|| "desktop".to_string()),
                             s.output_width,
                             s.output_height,
+                            s.active_codec,
                         )
                     };
+                    let eff_cap = cfg.effective_capture_for_process(&proc_name);
                     if let Some(snapshot) = buffer.stop_long_recording_snapshot() {
                         let dur = snapshot.duration_secs.round() as u32;
                         if cfg.capture.save_sound {
@@ -395,8 +401,8 @@ fn main() -> Result<()> {
                                 &proc_name,
                                 w,
                                 h,
-                                cfg.capture.fps,
-                                cfg.capture.codec,
+                                eff_cap.fps,
+                                active_codec,
                             ) {
                                 Ok(rec) => {
                                     let mut s = shared_c.lock();
@@ -533,8 +539,10 @@ fn main() -> Result<()> {
                             let mut s = shared.lock();
                             s.output_width = handle.output_width;
                             s.output_height = handle.output_height;
+                            s.active_codec = handle.actual_codec;
                             s.status.capturing = true;
                             s.status.encoder_name = handle.encoder_name.clone();
+                            s.status.hdr_active = handle.hdr_active;
                             s.status.active_game = Some(game_name);
                             s.status.active_process = Some(proc_name);
                             s.status.active_comms_pid = comms_pid;

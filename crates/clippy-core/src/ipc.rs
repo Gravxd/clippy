@@ -18,6 +18,8 @@ pub struct DaemonStatus {
     pub buffer_seconds_filled: f64,
     pub buffer_ram_mb: f64,
     pub encoder_name: String,
+    #[serde(default)]
+    pub hdr_active: bool,
     pub last_clip_id: Option<String>,
     pub last_clip_at: Option<String>,
     #[serde(default)]
@@ -40,6 +42,7 @@ impl Default for DaemonStatus {
             buffer_seconds_filled: 0.0,
             buffer_ram_mb: 0.0,
             encoder_name: "Offline".to_string(),
+            hdr_active: false,
             last_clip_id: None,
             last_clip_at: None,
             last_screenshot_id: None,

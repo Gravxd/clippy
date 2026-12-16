@@ -1,7 +1,8 @@
 use crate::buffer::EncodedVideoPacket;
 use anyhow::{anyhow, bail, Result};
 use clippy_core::config::Codec;
-use tracing::info;
+use clippy_core::hardware::MF_VIDEO_FORMAT_AV1_GUID;
+use tracing::{info, warn};
 
 #[cfg(windows)]
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
@@ -17,6 +18,7 @@ pub struct EncoderConfig {
 #[cfg(windows)]
 pub trait VideoEncoder: Send {
     fn name(&self) -> &str;
+    fn codec(&self) -> Codec;
     fn encode_nv12_texture(
         &mut self,
         texture: &ID3D11Texture2D,
@@ -58,6 +60,48 @@ pub mod mf_hardware {
     }
 
     fn contains_keyframe_nal(data: &[u8], codec: Codec) -> bool {
+        if codec == Codec::Av1 {
+            // Walk AV1 OBU headers (§5.3.2): OBU_SEQUENCE_HEADER (type 1) starts every keyframe
+            let mut pos = 0usize;
+            while pos < data.len() {
+                let hdr = data[pos];
+                if (hdr & 0x80) != 0 {
+                    break;
+                }
+                let obu_type = (hdr >> 3) & 0x0F;
+                let has_ext = (hdr & 0x04) != 0;
+                let has_size = (hdr & 0x02) != 0;
+                if obu_type == 1 {
+                    return true;
+                }
+                pos += 1 + usize::from(has_ext);
+                if !has_size {
+                    break;
+                }
+                let mut obu_size = 0usize;
+                let mut shift = 0u32;
+                let mut valid = false;
+                for _ in 0..8 {
+                    if pos >= data.len() {
+                        break;
+                    }
+                    let b = data[pos];
+                    pos += 1;
+                    obu_size |= ((b & 0x7F) as usize) << shift;
+                    if (b & 0x80) == 0 {
+                        valid = true;
+                        break;
+                    }
+                    shift += 7;
+                }
+                if !valid {
+                    break;
+                }
+                pos = pos.saturating_add(obu_size);
+            }
+            return false;
+        }
+
         let len = data.len();
         let mut i = 0;
         while i + 4 < len {
@@ -111,13 +155,44 @@ pub mod mf_hardware {
 
     impl MfHardwareEncoder {
         pub fn new(device: &ID3D11Device, cfg: &EncoderConfig) -> Result<Self> {
+            let candidates: &[Codec] = match cfg.codec {
+                Codec::Av1 => &[Codec::Av1, Codec::Hevc, Codec::H264],
+                Codec::Hevc => &[Codec::Hevc, Codec::H264],
+                Codec::H264 => &[Codec::H264],
+            };
+            let mut last_err = anyhow!("no hardware encoder available");
+            for &candidate in candidates {
+                match Self::try_init_codec(device, cfg, candidate) {
+                    Ok(enc) => {
+                        if candidate != cfg.codec {
+                            warn!(
+                                "requested {:?} hardware encoder unavailable; fell back cleanly to {:?} ({})",
+                                cfg.codec, candidate, enc.encoder_name
+                            );
+                        }
+                        return Ok(enc);
+                    }
+                    Err(e) => {
+                        warn!("hardware encoder init failed for {:?}: {e}", candidate);
+                        last_err = e;
+                    }
+                }
+            }
+            Err(last_err)
+        }
+
+        fn try_init_codec(
+            device: &ID3D11Device,
+            cfg: &EncoderConfig,
+            codec: Codec,
+        ) -> Result<Self> {
             unsafe {
                 MFStartup(MF_VERSION, MF_STARTUP_FULL)?;
 
-                let subtype: GUID = match cfg.codec {
+                let subtype: GUID = match codec {
                     Codec::H264 => MFVideoFormat_H264,
                     Codec::Hevc => MFVideoFormat_HEVC,
-                    Codec::Av1 => MFVideoFormat_H264, // Fallback to H264 for MF hardware compat
+                    Codec::Av1 => MF_VIDEO_FORMAT_AV1_GUID,
                 };
 
                 let output_info = MFT_REGISTER_TYPE_INFO {
@@ -239,7 +314,7 @@ pub mod mf_hardware {
                     output_buf_size,
                     width: cfg.width,
                     height: cfg.height,
-                    codec: cfg.codec,
+                    codec,
                 })
             }
         }
@@ -256,6 +331,10 @@ pub mod mf_hardware {
     impl VideoEncoder for MfHardwareEncoder {
         fn name(&self) -> &str {
             &self.encoder_name
+        }
+
+        fn codec(&self) -> Codec {
+            self.codec
         }
 
         fn encode_nv12_texture(
@@ -414,5 +493,176 @@ pub mod mf_hardware {
             .ok()?;
         let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         Some(String::from_utf16_lossy(&buf[..nul]))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::hdr::win_hdr::{HdrDisplayInfo, HdrToneMapper};
+        use clippy_core::media::{find_ffmpeg, new_hidden_cmd};
+        use std::io::Write;
+        use windows::Win32::Graphics::Direct3D::{
+            D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+        };
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11CreateDevice, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_NV12, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+        };
+
+        #[test]
+        #[ignore = "requires physical Windows 11 GPU with AV1 hardware encoder"]
+        fn verify_live_av1_hardware_encode_and_hdr_shader() {
+            unsafe {
+                let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+                let mut dev_opt = None;
+                let mut ctx_opt = None;
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev_opt),
+                    None,
+                    Some(&mut ctx_opt),
+                )
+                .expect("D3D11CreateDevice");
+                let device = dev_opt.unwrap();
+                let context = ctx_opt.unwrap();
+
+                // 1. Verify HLSL HDR tone-mapper compiles and runs on FP16 texture on live GPU
+                let mut tm = HdrToneMapper::new(
+                    &device,
+                    HdrDisplayInfo {
+                        is_hdr: true,
+                        sdr_white_nits: 240.0,
+                        max_luminance_nits: 1000.0,
+                    },
+                )
+                .expect("HdrToneMapper::new");
+                let fp16_desc = D3D11_TEXTURE2D_DESC {
+                    Width: 1280,
+                    Height: 720,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    ..Default::default()
+                };
+                let mut fp16_opt = None;
+                device
+                    .CreateTexture2D(&fp16_desc, None, Some(&mut fp16_opt))
+                    .expect("FP16 tex");
+                let mapped = tm
+                    .tone_map(&device, &context, &fp16_opt.unwrap(), 1280, 720)
+                    .expect("tone_map execution");
+                let mut out_desc = D3D11_TEXTURE2D_DESC::default();
+                mapped.GetDesc(&mut out_desc);
+                assert_eq!(out_desc.Width, 1280);
+                assert_eq!(out_desc.Height, 720);
+                println!("HDR GPU HLSL tone-mapper PASSED (FP16 -> BGRA8 1280x720)");
+
+                // 2. Verify live AV1 hardware MFT encode + IVF -> MP4 muxing
+                let nv12_desc = D3D11_TEXTURE2D_DESC {
+                    Width: 1280,
+                    Height: 720,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                    ..Default::default()
+                };
+                let mut nv12_opt = None;
+                device
+                    .CreateTexture2D(&nv12_desc, None, Some(&mut nv12_opt))
+                    .expect("NV12 tex");
+                let nv12 = nv12_opt.unwrap();
+
+                let mut enc = MfHardwareEncoder::new(
+                    &device,
+                    &EncoderConfig {
+                        width: 1280,
+                        height: 720,
+                        fps: 60,
+                        bitrate_kbps: 8000,
+                        codec: Codec::Av1,
+                    },
+                )
+                .expect("MfHardwareEncoder AV1");
+                println!("Initialized encoder: {} (codec={:?})", enc.name(), enc.codec());
+                assert_eq!(enc.codec(), Codec::Av1);
+
+                let mut packets = Vec::new();
+                for i in 0..20i64 {
+                    let pts = i * (10_000_000 / 60);
+                    let pkts = enc
+                        .encode_nv12_texture(&nv12, pts, 10_000_000 / 60)
+                        .expect("encode_nv12_texture");
+                    packets.extend(pkts);
+                }
+                println!(
+                    "Encoded {} AV1 packets (keyframes: {})",
+                    packets.len(),
+                    packets.iter().filter(|p| p.is_keyframe).count()
+                );
+                assert!(!packets.is_empty(), "expected encoded AV1 packets");
+                assert!(
+                    packets.iter().any(|p| p.is_keyframe),
+                    "expected at least one AV1 keyframe"
+                );
+
+                // Write IVF + mux into MP4 via FFmpeg to verify 100% standards compliance
+                let tmp = std::env::temp_dir().join("clippy_av1_verify");
+                let _ = std::fs::create_dir_all(&tmp);
+                let ivf_path = tmp.join("test.ivf");
+                let mp4_path = tmp.join("test.mp4");
+                {
+                    let mut f = std::fs::File::create(&ivf_path).unwrap();
+                    f.write_all(b"DKIF").unwrap();
+                    f.write_all(&0u16.to_le_bytes()).unwrap();
+                    f.write_all(&32u16.to_le_bytes()).unwrap();
+                    f.write_all(b"AV01").unwrap();
+                    f.write_all(&1280u16.to_le_bytes()).unwrap();
+                    f.write_all(&720u16.to_le_bytes()).unwrap();
+                    f.write_all(&60u32.to_le_bytes()).unwrap();
+                    f.write_all(&1u32.to_le_bytes()).unwrap();
+                    f.write_all(&(packets.len() as u32).to_le_bytes()).unwrap();
+                    f.write_all(&0u32.to_le_bytes()).unwrap();
+                    for (idx, p) in packets.iter().enumerate() {
+                        f.write_all(&(p.data.len() as u32).to_le_bytes()).unwrap();
+                        f.write_all(&(idx as u64).to_le_bytes()).unwrap();
+                        f.write_all(&p.data).unwrap();
+                    }
+                }
+                let out = new_hidden_cmd(find_ffmpeg())
+                    .args([
+                        "-y",
+                        "-f",
+                        "ivf",
+                        "-i",
+                        &ivf_path.to_string_lossy(),
+                        "-c:v",
+                        "copy",
+                        "-movflags",
+                        "+faststart",
+                        &mp4_path.to_string_lossy(),
+                    ])
+                    .output()
+                    .expect("ffmpeg");
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let _ = std::fs::remove_dir_all(&tmp);
+                assert!(out.status.success(), "ffmpeg AV1 IVF->MP4 mux failed: {stderr}");
+                println!("AV1 IVF -> MP4 stream-copy mux PASSED!");
+            }
+        }
     }
 }

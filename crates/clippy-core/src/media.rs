@@ -168,6 +168,97 @@ pub fn generate_filmstrip(clip_id: &str, video_path: &Path, duration_secs: f64) 
     Ok(out_jpg)
 }
 
+/// Computes and caches normalized audio waveform amplitude peaks (`0.0..=1.0`)
+/// for Track 0 (Full Mix) so the timeline trimmer visually shows loud moments.
+pub fn generate_waveform_peaks(clip_id: &str, video_path: &Path, bars: usize) -> Result<Vec<f32>> {
+    let bars = bars.clamp(32, 320);
+    let out_dir = AppConfig::cache_dir().join("waveforms");
+    fs::create_dir_all(&out_dir)?;
+    let cache_path = out_dir.join(format!("{clip_id}_{bars}.json"));
+
+    if cache_path.exists() {
+        if let Ok(raw) = fs::read_to_string(&cache_path) {
+            if let Ok(cached) = serde_json::from_str::<Vec<f32>>(&raw) {
+                if cached.len() == bars {
+                    return Ok(cached);
+                }
+            }
+        }
+    }
+
+    let ffmpeg = find_ffmpeg();
+    let output = new_hidden_cmd(&ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-i",
+            &video_path.to_string_lossy(),
+            "-map",
+            "0:a:0",
+            "-ac",
+            "1",
+            "-ar",
+            "4000",
+            "-f",
+            "f32le",
+            "pipe:1",
+        ])
+        .output()
+        .context("failed spawning ffmpeg for audio waveform")?;
+
+    if !output.status.success() || output.stdout.len() < 4 {
+        return Ok(vec![0.08; bars]);
+    }
+
+    let sample_count = output.stdout.len() / 4;
+    let mut samples = Vec::with_capacity(sample_count);
+    for chunk in output.stdout.chunks_exact(4) {
+        let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        samples.push(if s.is_finite() { s.abs() } else { 0.0 });
+    }
+
+    if samples.is_empty() {
+        return Ok(vec![0.08; bars]);
+    }
+
+    let mut raw_bars = Vec::with_capacity(bars);
+    let mut global_max = 0.0001f32;
+    for i in 0..bars {
+        let start = (i * samples.len()) / bars;
+        let end = (((i + 1) * samples.len()) / bars).max(start + 1).min(samples.len());
+        let slice = &samples[start..end];
+        let mut sum_sq = 0.0f32;
+        let mut peak = 0.0f32;
+        for &v in slice {
+            sum_sq += v * v;
+            if v > peak {
+                peak = v;
+            }
+        }
+        let rms = (sum_sq / slice.len().max(1) as f32).sqrt();
+        // Blend RMS and transient peaks so both speech and sudden spikes pop clearly
+        let level = rms * 0.65 + peak * 0.35;
+        if level > global_max {
+            global_max = level;
+        }
+        raw_bars.push(level);
+    }
+
+    let peaks: Vec<f32> = raw_bars
+        .into_iter()
+        .map(|v| {
+            let norm = (v / global_max).clamp(0.0, 1.0);
+            let shaped = norm.powf(0.72);
+            ((shaped.clamp(0.04, 1.0)) * 1000.0).round() / 1000.0
+        })
+        .collect();
+
+    if let Ok(json) = serde_json::to_string(&peaks) {
+        let _ = fs::write(&cache_path, json);
+    }
+    Ok(peaks)
+}
+
 /// Demuxes each isolated audio track (Game, Discord, Mic, etc.) into cached `.m4a`
 /// files using `-c:a copy` (zero re-encoding, ~30ms) so the UI's Web Audio mixer
 /// can independently mute and adjust every track in real time.

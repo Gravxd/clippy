@@ -71,6 +71,7 @@ export function ClipEditor({
 
   const [title, setTitle] = useState(clip.title);
   const [filmstripUrl, setFilmstripUrl] = useState<string | null>(null);
+  const [waveform, setWaveform] = useState<number[]>([]);
   const [tracks, setTracks] = useState<ExtractedTrackFile[]>([]);
   const [loadingTracks, setLoadingTracks] = useState(true);
   const [multiTrackReady, setMultiTrackReady] = useState(false);
@@ -99,14 +100,21 @@ export function ClipEditor({
     setTitle(clip.title);
   }, [clip.title]);
 
-  // Generate/load cached 10-frame horizontal filmstrip for the trim bar
+  // Generate/load cached 10-frame horizontal filmstrip + audio waveform peaks
   useEffect(() => {
     let cancelled = false;
     setFilmstripUrl(null);
+    setWaveform([]);
     api
       .prepareClipFilmstrip(clip.id)
       .then((path) => {
         if (!cancelled) setFilmstripUrl(api.mediaUrl(path));
+      })
+      .catch(() => {});
+    api
+      .prepareClipWaveform(clip.id, 140)
+      .then((peaks) => {
+        if (!cancelled) setWaveform(peaks);
       })
       .catch(() => {});
     return () => {
@@ -536,6 +544,7 @@ export function ClipEditor({
               trimStart={trimStart}
               trimEnd={trimEnd}
               filmstripUrl={filmstripUrl}
+              waveform={waveform}
               bookmarks={clip.bookmarks ?? []}
               onSeek={seekTo}
               onChangeTrim={(start, end) =>

@@ -74,6 +74,8 @@ pub struct CaptureSettings {
     pub show_clip_notification: bool,
     #[serde(default)]
     pub display_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub hdr_tone_mapping: bool,
 }
 
 fn default_true() -> bool {
@@ -95,6 +97,7 @@ impl Default for CaptureSettings {
             save_sound: true,
             show_clip_notification: true,
             display_id: None,
+            hdr_tone_mapping: true,
         }
     }
 }
