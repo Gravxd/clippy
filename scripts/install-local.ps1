@@ -10,7 +10,7 @@ $repoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $installDir = Join-Path $env:LOCALAPPDATA "Programs\Clippy"
 $releaseDir = Join-Path $repoRoot "target\release"
 $iconSrc = Join-Path $repoRoot "apps\ui\src-tauri\icons\icon.ico"
-$version = "0.1.1"
+$version = "0.1.2"
 
 if ($Rebuild) {
     $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
@@ -56,6 +56,13 @@ Copy-Item $uiSrc (Join-Path $installDir "clippy-ui.exe") -Force
 Copy-Item $bgSrc (Join-Path $installDir "clippy-background.exe") -Force
 if (Test-Path $iconSrc) {
     Copy-Item $iconSrc (Join-Path $installDir "icon.ico") -Force
+}
+$ffCmd = Get-Command ffmpeg -ErrorAction SilentlyContinue
+$ffDst = Join-Path $installDir "ffmpeg.exe"
+if ($ffCmd -and (Test-Path $ffCmd.Source)) {
+    if (-not (Test-Path $ffDst) -or (Get-Item $ffDst).Length -ne (Get-Item $ffCmd.Source).Length) {
+        Copy-Item $ffCmd.Source $ffDst -Force
+    }
 }
 
 # Remove old clippy-daemon.exe binary if upgrading from an earlier build

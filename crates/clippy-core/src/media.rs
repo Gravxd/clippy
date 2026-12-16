@@ -1,5 +1,6 @@
 use crate::config::AppConfig;
 use crate::db::{AudioTrackKind, AudioTrackMeta, ClipEdits, ClipRecord, ClippyDb};
+use crate::subtitles::{write_capcut_ass_file, SubtitleExportPayload};
 use anyhow::{bail, Context, Result};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,8 @@ pub struct ExportOptions {
     pub aspect_ratio: AspectRatio,
     #[serde(default = "default_speed")]
     pub speed: f32,
+    #[serde(default)]
+    pub subtitles: Option<SubtitleExportPayload>,
     pub copy_to_clipboard: bool,
     pub output_path: Option<PathBuf>,
 }
@@ -464,20 +467,43 @@ pub fn export_edited_clip(
 
     let is_trimmed = start > 0.05 || (clip.duration_secs - end) > 0.05;
     let mut vf_parts: Vec<String> = Vec::new();
-    match options.aspect_ratio {
-        AspectRatio::Original => {}
+    let (play_res_x, play_res_y) = match options.aspect_ratio {
+        AspectRatio::Original => (clip.width.max(1280), clip.height.max(720)),
         AspectRatio::Vertical9x16 => {
             vf_parts.push("crop=trunc(ih*9/16/2)*2:ih,scale=720:1280".to_string());
+            (720, 1280)
         }
         AspectRatio::Square1x1 => {
             vf_parts.push(
                 "crop=trunc(min(iw\\,ih)/2)*2:trunc(min(iw\\,ih)/2)*2,scale=1080:1080".to_string(),
             );
+            (1080, 1080)
         }
-    }
+    };
     if speed_changed {
         vf_parts.push(format!("setpts=PTS/{speed:.4}"));
     }
+
+    let mut temp_ass_path: Option<PathBuf> = None;
+    if let Some(subs) = options.subtitles.as_ref() {
+        if subs.style.enabled && !subs.words.is_empty() {
+            let subs_dir = AppConfig::cache_dir().join("subtitles");
+            let _ = fs::create_dir_all(&subs_dir);
+            let ass_file = subs_dir.join(format!("export_{}.ass", Uuid::new_v4()));
+            if write_capcut_ass_file(&ass_file, subs, play_res_x, play_res_y, start, end, speed)
+                .is_ok()
+            {
+                let escaped = ass_file
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .replace(':', "\\:")
+                    .replace('\'', "\\'");
+                vf_parts.push(format!("ass='{escaped}'"));
+                temp_ass_path = Some(ass_file);
+            }
+        }
+    }
+
     let has_vf = !vf_parts.is_empty();
     let audio_kbps = if has_audio { 128u32 } else { 0u32 };
 
@@ -536,6 +562,9 @@ pub fn export_edited_clip(
     cmd.arg(&out_path);
 
     let output = cmd.output().context("failed running ffmpeg export")?;
+    if let Some(ass_p) = temp_ass_path {
+        let _ = fs::remove_file(ass_p);
+    }
     if !output.status.success() {
         bail!(
             "ffmpeg export failed: {}",

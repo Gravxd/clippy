@@ -72,6 +72,23 @@ pub struct ClippyDb {
     conn: Connection,
 }
 
+fn safe_remove_media_file(raw: &str, allowed_exts: &[&str]) {
+    let p = Path::new(raw);
+    let ext_ok = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| allowed_exts.iter().any(|a| e.eq_ignore_ascii_case(a)))
+        .unwrap_or(false);
+    if !ext_ok {
+        return;
+    }
+    if let Ok(meta) = fs::symlink_metadata(p) {
+        if meta.file_type().is_file() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
 impl ClippyDb {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -221,9 +238,9 @@ impl ClippyDb {
         self.conn
             .execute("DELETE FROM clips WHERE id = ?1", params![id])?;
         if delete_file {
-            let _ = fs::remove_file(&clip.file_path);
+            safe_remove_media_file(&clip.file_path, &["mp4", "mkv", "webm"]);
             if let Some(thumb) = clip.thumbnail_path {
-                let _ = fs::remove_file(thumb);
+                safe_remove_media_file(&thumb, &["jpg", "jpeg", "png"]);
             }
         }
         Ok(true)
@@ -331,7 +348,7 @@ impl ClippyDb {
         self.conn
             .execute("DELETE FROM screenshots WHERE id = ?1", params![id])?;
         if delete_file {
-            let _ = fs::remove_file(file_path);
+            safe_remove_media_file(&file_path, &["png", "jpg", "jpeg"]);
         }
         Ok(true)
     }

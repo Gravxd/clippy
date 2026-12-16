@@ -157,8 +157,9 @@ mod win_audio {
         IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
         AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS,
         AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-        AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-        VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+        AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+        PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+        WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
     };
     use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
     use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
@@ -193,13 +194,18 @@ mod win_audio {
         }
     }
 
-    unsafe fn activate_process_loopback(pid: u32) -> Result<IAudioClient> {
+    unsafe fn activate_process_loopback(pid: u32, exclude: bool) -> Result<IAudioClient> {
+        let mode = if exclude {
+            PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+        } else {
+            PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+        };
         let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
                 ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
                     TargetProcessId: pid,
-                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                    ProcessLoopbackMode: mode,
                 },
             },
         };
@@ -354,6 +360,7 @@ mod win_audio {
 
     pub fn run_process_loopback_thread(
         pid: u32,
+        exclude: bool,
         track_id: String,
         buffer: ReplayBuffer,
         epoch: Instant,
@@ -361,10 +368,13 @@ mod win_audio {
     ) {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let client = match activate_process_loopback(pid) {
+            let client = match activate_process_loopback(pid, exclude) {
                 Ok(c) => c,
                 Err(e) => {
-                    warn!("process loopback activation failed for pid {pid} ({track_id}): {e}");
+                    warn!(
+                        "process loopback ({}) activation failed for pid {pid} ({track_id}): {e}",
+                        if exclude { "exclude" } else { "include" }
+                    );
                     return;
                 }
             };
@@ -391,7 +401,10 @@ mod win_audio {
                 return;
             }
 
-            info!("started WASAPI process loopback for pid {pid} ({track_id})");
+            info!(
+                "started WASAPI process loopback ({}) for pid {pid} ({track_id})",
+                if exclude { "exclude" } else { "include" }
+            );
             let _ = run_capture_loop(
                 client,
                 AUDIO_SAMPLE_RATE,
@@ -502,8 +515,9 @@ fn short_device_label(raw: &str) -> String {
 
 pub fn start_multi_track_audio(
     settings: &AudioSettings,
-    _game_pid: Option<u32>,
+    game_pid: Option<u32>,
     comms_pid: Option<u32>,
+    excluded_pids: &[u32],
     buffer: ReplayBuffer,
     epoch: Instant,
     mic_muted: Arc<AtomicBool>,
@@ -517,6 +531,18 @@ pub fn start_multi_track_audio(
         .into_iter()
         .map(|d| (d.id, (d.name, d.kind)))
         .collect();
+
+    // Determine whether to use Windows 11 Process Loopback for Game-Only or App Exclusion:
+    // - If `game_audio_only` is enabled and a game is active -> INCLUDE(game_pid) only.
+    // - Else if 2+ muted apps are running and a game is active -> INCLUDE(game_pid) so none leak in.
+    // - Else if 1 muted app is running -> EXCLUDE(excluded_pid) directly on the primary output stream.
+    let use_game_only = game_pid.is_some()
+        && (settings.game_audio_only || excluded_pids.len() >= 2);
+    let single_excluded_pid = if !use_game_only && excluded_pids.len() == 1 {
+        Some(excluded_pids[0])
+    } else {
+        None
+    };
 
     // Resolve output devices: multi-select `output_device_ids`, falling back to legacy single or Windows Default
     let outputs: Vec<Option<String>> = if !settings.output_device_ids.is_empty() {
@@ -547,44 +573,67 @@ pub fn start_multi_track_audio(
     };
 
     // Register TrackSpecs in ReplayBuffer before spawning threads
-    let mut output_jobs = Vec::new();
-    for (idx, dev_id) in outputs.into_iter().enumerate() {
-        let track_id = format!("out_{idx}");
-        let label = match dev_id
-            .as_ref()
-            .and_then(|id| device_names.get(id))
-            .map(|(n, _)| short_device_label(n))
-        {
-            Some(name) => name,
-            None => {
-                if idx == 0 {
-                    "Game / Desktop Audio".to_string()
-                } else {
-                    format!("Output {}", idx + 1)
-                }
-            }
-        };
-        let kind = if label.to_lowercase().contains("chat")
-            || label.to_lowercase().contains("discord")
-        {
-            AudioTrackKind::Comms
-        } else {
-            AudioTrackKind::Game
-        };
-        let gain = dev_id
-            .as_ref()
-            .and_then(|id| settings.device_gains.get(id).copied())
-            .unwrap_or(settings.game_gain);
+    let mut output_jobs: Vec<(String, Option<String>)> = Vec::new();
+    let mut loopback_jobs: Vec<(String, u32, bool)> = Vec::new();
+
+    if use_game_only {
+        if let Some(gpid) = game_pid {
+            let track_id = "game_only".to_string();
+            specs.push(TrackSpec {
+                id: track_id.clone(),
+                label: "Game Audio".to_string(),
+                kind: AudioTrackKind::Game,
+                gain: settings.game_gain,
+            });
+            loopback_jobs.push((track_id, gpid, false));
+        }
+    } else if let Some(excl_pid) = single_excluded_pid {
+        let track_id = "out_filtered".to_string();
         specs.push(TrackSpec {
             id: track_id.clone(),
-            label,
-            kind,
-            gain,
+            label: "Game / Desktop (Filtered)".to_string(),
+            kind: AudioTrackKind::Game,
+            gain: settings.game_gain,
         });
-        output_jobs.push((track_id, dev_id));
+        loopback_jobs.push((track_id, excl_pid, true));
+    } else {
+        for (idx, dev_id) in outputs.into_iter().enumerate() {
+            let track_id = format!("out_{idx}");
+            let label = match dev_id
+                .as_ref()
+                .and_then(|id| device_names.get(id))
+                .map(|(n, _)| short_device_label(n))
+            {
+                Some(name) => name,
+                None => {
+                    if idx == 0 {
+                        "Game / Desktop Audio".to_string()
+                    } else {
+                        format!("Output {}", idx + 1)
+                    }
+                }
+            };
+            let kind = if label.to_lowercase().contains("chat")
+                || label.to_lowercase().contains("discord")
+            {
+                AudioTrackKind::Comms
+            } else {
+                AudioTrackKind::Game
+            };
+            let gain = dev_id
+                .as_ref()
+                .and_then(|id| settings.device_gains.get(id).copied())
+                .unwrap_or(settings.game_gain);
+            specs.push(TrackSpec {
+                id: track_id.clone(),
+                label,
+                kind,
+                gain,
+            });
+            output_jobs.push((track_id, dev_id));
+        }
     }
 
-    let mut discord_job = None;
     if settings.capture_comms_track {
         if let Some(pid) = comms_pid {
             let track_id = "discord".to_string();
@@ -594,7 +643,7 @@ pub fn start_multi_track_audio(
                 kind: AudioTrackKind::Comms,
                 gain: settings.comms_gain,
             });
-            discord_job = Some((track_id, pid));
+            loopback_jobs.push((track_id, pid, false));
         }
     }
 
@@ -640,11 +689,11 @@ pub fn start_multi_track_audio(
             }));
         }
 
-        if let Some((track_id, pid)) = discord_job {
+        for (track_id, pid, exclude) in loopback_jobs {
             let b = buffer.clone();
             let s = stop.clone();
             handles.push(std::thread::spawn(move || {
-                win_audio::run_process_loopback_thread(pid, track_id, b, epoch, s);
+                win_audio::run_process_loopback_thread(pid, exclude, track_id, b, epoch, s);
             }));
         }
 

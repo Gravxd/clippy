@@ -1,6 +1,6 @@
 ; Clippy Windows 11 Per-User Installer (no UAC admin prompt required)
 #ifndef AppVersion
-  #define AppVersion "0.1.1"
+  #define AppVersion "0.1.2"
 #endif
 
 [Setup]
@@ -40,6 +40,7 @@ Name: "startup"; Description: "Start Clippy automatically when Windows starts"; 
 [Files]
 Source: "..\release-stage\clippy-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\release-stage\clippy-background.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\release-stage\ffmpeg.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\release-stage\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

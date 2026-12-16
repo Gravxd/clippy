@@ -109,6 +109,7 @@ export function SettingsView({
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [runningApps, setRunningApps] = useState<RunningApp[]>([]);
   const [newGameApp, setNewGameApp] = useState("");
+  const [newExcludedApp, setNewExcludedApp] = useState("");
   const [ovExe, setOvExe] = useState("");
   const [ovRes, setOvRes] = useState<AppConfig["capture"]["resolution"]>("p1080");
   const [ovFps, setOvFps] = useState<number>(60);
@@ -571,7 +572,7 @@ export function SettingsView({
           {/* AUDIO — Clean Input & Output Device Sections */}
           {showSection("audio") &&
             matchesSearch(
-              "audio input output mic microphone speaker headset volume device track"
+              "audio input output mic microphone speaker headset volume device track mute youtube music spotify chrome browser exclude app game only discord"
             ) && (
               <section className="space-y-4">
                 <div>
@@ -599,7 +600,6 @@ export function SettingsView({
                         ...draft.audio,
                         output_device_ids,
                         output_device_id: output_device_ids[0] ?? null,
-                        capture_comms_track: false,
                       },
                     })
                   }
@@ -647,6 +647,199 @@ export function SettingsView({
                     })
                   }
                 />
+
+                {/* App Audio Filtering — Mute YouTube Music / Spotify / Chrome or record Game Only */}
+                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-4">
+                  <div>
+                    <div className="text-sm font-semibold text-zinc-100">
+                      App Audio Filtering
+                    </div>
+                    <div className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
+                      Keep background music or browsers (like YouTube Music or
+                      Spotify) out of your clips without needing virtual audio
+                      cables.
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl bg-surface-0/70 border border-zinc-800/80 divide-y divide-zinc-800/70">
+                    <div className="flex items-center justify-between gap-4 px-3.5 py-3">
+                      <div>
+                        <div className="text-xs font-semibold text-zinc-100">
+                          Record Game Audio Only
+                        </div>
+                        <div className="text-[11px] text-zinc-400 mt-0.5">
+                          Automatically records only the active game — silences
+                          YouTube Music, Spotify, browsers, and Windows alerts.
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={draft.audio.game_audio_only ?? false}
+                        onChange={(game_audio_only) =>
+                          persist({
+                            ...draft,
+                            audio: { ...draft.audio, game_audio_only },
+                          })
+                        }
+                        ariaLabel="Record Game Audio Only"
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-4 px-3.5 py-3">
+                      <div>
+                        <div className="text-xs font-semibold text-zinc-100">
+                          Isolate Discord on Separate Track
+                        </div>
+                        <div className="text-[11px] text-zinc-400 mt-0.5">
+                          Records Discord voice chat on its own track so you can
+                          mute or rebalance friends in the editor.
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={draft.audio.capture_comms_track}
+                        onChange={(capture_comms_track) =>
+                          persist({
+                            ...draft,
+                            audio: { ...draft.audio, capture_comms_track },
+                          })
+                        }
+                        ariaLabel="Isolate Discord on Separate Track"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Quick-Mute Apps (Excluded from clip audio via Windows 11 Process Loopback) */}
+                  <div className="space-y-2.5">
+                    <div className="text-xs font-semibold text-zinc-200">
+                      Mute Specific Apps in Clips
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {[
+                        { label: "YouTube Music / Chrome", exe: "chrome.exe" },
+                        { label: "Spotify", exe: "Spotify.exe" },
+                        { label: "Edge", exe: "msedge.exe" },
+                        { label: "Firefox", exe: "firefox.exe" },
+                        { label: "Brave", exe: "brave.exe" },
+                      ].map((preset) => {
+                        const list = draft.audio.excluded_apps ?? [];
+                        const active = list.some(
+                          (x) => x.toLowerCase() === preset.exe.toLowerCase()
+                        );
+                        return (
+                          <button
+                            key={preset.exe}
+                            type="button"
+                            onClick={() => {
+                              const next = active
+                                ? list.filter(
+                                    (x) =>
+                                      x.toLowerCase() !==
+                                      preset.exe.toLowerCase()
+                                  )
+                                : [...list, preset.exe];
+                              persist({
+                                ...draft,
+                                audio: { ...draft.audio, excluded_apps: next },
+                              });
+                            }}
+                            className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-all ${
+                              active
+                                ? "bg-rose-500/18 border-rose-500/45 text-rose-300"
+                                : "bg-surface-0 border-zinc-800 text-zinc-400 hover:text-zinc-100 hover:border-zinc-700"
+                            }`}
+                          >
+                            {active ? `Muted: ${preset.label}` : `+ ${preset.label}`}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {(draft.audio.excluded_apps ?? []).filter(
+                      (e) =>
+                        ![
+                          "chrome.exe",
+                          "spotify.exe",
+                          "msedge.exe",
+                          "firefox.exe",
+                          "brave.exe",
+                        ].includes(e.toLowerCase())
+                    ).length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 pt-0.5">
+                        {(draft.audio.excluded_apps ?? [])
+                          .filter(
+                            (e) =>
+                              ![
+                                "chrome.exe",
+                                "spotify.exe",
+                                "msedge.exe",
+                                "firefox.exe",
+                                "brave.exe",
+                              ].includes(e.toLowerCase())
+                          )
+                          .map((exe) => (
+                            <span
+                              key={exe}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/35 text-xs text-rose-200"
+                            >
+                              {exe}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  persist({
+                                    ...draft,
+                                    audio: {
+                                      ...draft.audio,
+                                      excluded_apps: (
+                                        draft.audio.excluded_apps ?? []
+                                      ).filter((x) => x !== exe),
+                                    },
+                                  })
+                                }
+                                className="text-rose-300/70 hover:text-rose-200"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </span>
+                          ))}
+                      </div>
+                    )}
+
+                    <div className="flex gap-2">
+                      <input
+                        list="running-apps-list"
+                        placeholder="Add custom app to mute (e.g. YouTube Music.exe)"
+                        value={newExcludedApp}
+                        onChange={(e) => setNewExcludedApp(e.target.value)}
+                        className="flex-1 bg-surface-0 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-accent"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const clean = newExcludedApp.trim();
+                          const list = draft.audio.excluded_apps ?? [];
+                          if (
+                            !clean ||
+                            list.some(
+                              (x) => x.toLowerCase() === clean.toLowerCase()
+                            )
+                          ) {
+                            return;
+                          }
+                          setNewExcludedApp("");
+                          persist({
+                            ...draft,
+                            audio: {
+                              ...draft.audio,
+                              excluded_apps: [...list, clean],
+                            },
+                          });
+                        }}
+                        className="px-3.5 py-2 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-700 text-xs font-semibold text-white flex items-center gap-1"
+                      >
+                        <Plus className="w-3.5 h-3.5" /> Mute App
+                      </button>
+                    </div>
+                  </div>
+                </div>
               </section>
             )}
 

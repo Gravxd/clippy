@@ -28,7 +28,7 @@
 
 ## Quick Download & Install
 
-1. Click **[Download Clippy for Windows 11](https://github.com/Gravxd/clippy/releases/latest)** and grab the Windows installer from the latest release — no zip files or extraction needed.
+1. Click **[Download Clippy for Windows 11](https://github.com/Gravxd/clippy/releases/latest)** — FFmpeg is bundled inside so there are **zero extra installs or prerequisites**.
 2. Run the installer (installs quietly in seconds with no admin prompt required) and follow the quick 30-second setup wizard.
 3. Future updates download and apply automatically on startup.
 
@@ -53,8 +53,8 @@ The goal is simple: a fast, clean, performance-oriented alternative to heavier c
 ## Features
 
 - **Hardware-Accelerated GPU Capture (H.264, H.265 & AV1 + Auto HDR Tone-Mapping)** — Captures directly via Windows 11 Graphics Capture and hardware GPU scaling/encoding (NVIDIA NVENC / AMD AMF / Intel QSV), with real hardware AV1 support on RTX 40/50 / RX 7000+ / Arc GPUs, automatic DXGI HDR-to-SDR GPU tone-mapping, and Per-Monitor DPI awareness (full 1440p/4K downscaled cleanly to 720p/1080p/1440p with zero cropping).
-- **Multi-Track Audio Mixing & Timeline Waveforms** — Select one or multiple Output devices (e.g., Game + Chat/Discord outputs) and Input devices (Microphones), each recorded on its own isolated audio track alongside a universally playable full mix, with an integrated audio waveform right beneath the video filmstrip to spot loud moments instantly.
-- **Filmstrip Trim, Crop & Clip Stitching** — Drag either end of a 10-frame video filmstrip bar to trim, preview cleanly, rename clips inline (`Enter` to save), solo/mute/rebalance individual audio tracks in real time, crop for **9:16 Vertical (TikTok / Shorts / Reels)** or **1:1 Square**, stitch multiple clips into a montage, and export at original quality or compact sizes (`10 MB` / `25 MB` / `50 MB`) with 1-click clipboard file copy.
+- **Multi-Track Audio Mixing, App Filtering & Timeline Waveforms** — Select one or multiple Output devices and Input devices (Microphones), mute specific apps like **YouTube Music / Chrome / Spotify** or toggle **Game Audio Only** + isolated **Discord** track via Windows 11 Process Loopback (zero virtual cables), and spot loud moments instantly on the docked timeline waveform.
+- **Filmstrip Trim, Zoom, Subtitles, Crop & Clip Stitching** — Zoom (`1x`–`8x` or `Ctrl + Scroll`) and drag either end of a 10-frame video filmstrip + audio waveform bar, adjust playback speed (`0.25x`–`2x`), use Undo/Redo (`Ctrl+Z`/`Ctrl+Y`), generate **CapCut-style animated word-by-word subtitles** locally with Whisper (custom font, color, size & position), crop for **9:16 Vertical (TikTok / Shorts / Reels)** or **1:1 Square**, stitch clips into montages, and export at original quality or compact sizes (`10 MB` / `25 MB` / `50 MB`).
 - **Instant Replay, Long Recording & Screenshots** — Save your last `15s` up to `10m` with one keypress (or an optional **Xbox / XInput controller shortcut**), bind an optional **Hold / Tap Long Recording** hotkey for full sessions, or snap lossless PNGs into a dedicated **Screenshots** tab.
 - **Smart Game Detection & Per-Game Overrides** — Automatically detects Steam, Epic, Riot, FiveM, and fullscreen games (staying locked onto your game even when you alt-tab, and cleanly falling back to your chosen Desktop display when no game is running), with auto-generated game filter pills and per-game quality/duration overrides.
 - **Clean In-Game Feedback** — Subtle, click-through dark-glass pill toast overlay with smooth slide & fade animations and a soft confirmation chime (toggleable in one click).
