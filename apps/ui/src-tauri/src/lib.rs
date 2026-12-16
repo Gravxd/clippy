@@ -220,6 +220,7 @@ fn get_whisper_status() -> WhisperStatus {
 async fn generate_clip_subtitles(
     clip_id: String,
     stream_index: usize,
+    model: Option<String>,
 ) -> Result<Vec<SubtitleWord>, String> {
     tokio::task::spawn_blocking(move || {
         let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
@@ -227,7 +228,8 @@ async fn generate_clip_subtitles(
             .get_clip(&clip_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "clip not found".to_string())?;
-        transcribe_clip_subtitles(&clip.id, &PathBuf::from(&clip.file_path), stream_index)
+        let tier = model.as_deref().unwrap_or("base");
+        transcribe_clip_subtitles(&clip.id, &PathBuf::from(&clip.file_path), stream_index, tier)
             .map_err(|e| e.to_string())
     })
     .await

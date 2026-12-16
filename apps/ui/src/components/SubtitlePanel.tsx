@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Captions, Loader2, Sparkles, Trash2 } from "lucide-react";
+import { Captions, Loader2, Sparkles, Trash2, X } from "lucide-react";
 import type {
   AudioTrackMeta,
   SubtitleStyle,
@@ -163,8 +163,17 @@ export function SubtitlePanel({
   onNotify,
 }: SubtitlePanelProps) {
   const [whisperStatus, setWhisperStatus] = useState<WhisperStatus | null>(null);
-  const [selectedStream, setSelectedStream] = useState<number>(0);
+  const [selectedStream, setSelectedStream] = useState<number>(() => {
+    const mic = tracks.find((t) => t.kind === "mic");
+    return mic ? mic.stream_index : 0;
+  });
+  const [modelTier, setModelTier] = useState<"base" | "small">("base");
   const [generating, setGenerating] = useState(false);
+
+  useEffect(() => {
+    const mic = tracks.find((t) => t.kind === "mic");
+    if (mic) setSelectedStream(mic.stream_index);
+  }, [clipId]);
 
   useEffect(() => {
     api.getWhisperStatus().then(setWhisperStatus).catch(() => {});
@@ -176,7 +185,11 @@ export function SubtitlePanel({
       if (whisperStatus && !whisperStatus.installed) {
         onNotify("Downloading local Whisper model (first time only)...");
       }
-      const generated = await api.generateClipSubtitles(clipId, selectedStream);
+      const generated = await api.generateClipSubtitles(
+        clipId,
+        selectedStream,
+        modelTier
+      );
       onChangeWords(generated);
       onChangeStyle({ ...style, enabled: true });
       api.getWhisperStatus().then(setWhisperStatus).catch(() => {});
@@ -192,11 +205,28 @@ export function SubtitlePanel({
     }
   };
 
+  const cleanLabel = (raw: string) => {
+    const open = raw.indexOf("(");
+    if (open > 0) {
+      const close = raw.lastIndexOf(")");
+      const inner = (
+        close > open + 1
+          ? raw.slice(open + 1, close)
+          : raw.slice(open + 1).replace(/\.{3}$/, "")
+      )
+        .trim()
+        .replace(/^\d+-\s*/, "");
+      if (inner) return inner;
+    }
+    return raw;
+  };
+
   const trackOptions =
     tracks.length > 0
       ? tracks.map((t) => ({
           value: t.stream_index,
-          label: t.label,
+          label: cleanLabel(t.label),
+          hint: t.kind === "mic" ? "Recommended (cleanest speech)" : undefined,
         }))
       : [{ value: 0, label: "Full Mix" }];
 
@@ -227,11 +257,25 @@ export function SubtitlePanel({
         </p>
 
         <div className="space-y-2">
-          <Select<number>
-            value={selectedStream}
-            onChange={setSelectedStream}
-            options={trackOptions}
-          />
+          <div className="grid grid-cols-2 gap-2">
+            <Select<number>
+              value={selectedStream}
+              onChange={setSelectedStream}
+              options={trackOptions}
+            />
+            <Select<"base" | "small">
+              value={modelTier}
+              onChange={setModelTier}
+              options={[
+                { value: "base", label: "Fast (Base)", hint: "148 MB · ~2s" },
+                {
+                  value: "small",
+                  label: "Accurate (Small)",
+                  hint: "465 MB · sharpest",
+                },
+              ]}
+            />
+          </div>
           <button
             type="button"
             disabled={generating}
@@ -415,19 +459,33 @@ export function SubtitlePanel({
             </div>
             <div className="max-h-40 overflow-y-auto rounded-xl bg-surface-0/80 border border-zinc-800 p-2 flex flex-wrap gap-1.5">
               {words.map((w, idx) => (
-                <input
+                <div
                   key={`${w.start_secs}-${idx}`}
-                  type="text"
-                  value={w.text}
-                  onFocus={() => onSeek(w.start_secs)}
-                  onChange={(e) => {
-                    const next = [...words];
-                    next[idx] = { ...next[idx], text: e.target.value };
-                    onChangeWords(next);
-                  }}
-                  style={{ width: `${Math.max(3, w.text.length + 1.5)}ch` }}
-                  className="px-1.5 py-0.5 rounded-md bg-surface-2/90 border border-zinc-800 focus:border-accent text-[11px] text-zinc-100 focus:outline-none text-center"
-                />
+                  className="group inline-flex items-center rounded-md bg-surface-2/90 border border-zinc-800 focus-within:border-accent"
+                >
+                  <input
+                    type="text"
+                    value={w.text}
+                    onFocus={() => onSeek(w.start_secs)}
+                    onChange={(e) => {
+                      const next = [...words];
+                      next[idx] = { ...next[idx], text: e.target.value };
+                      onChangeWords(next);
+                    }}
+                    style={{ width: `${Math.max(3, w.text.length + 1.5)}ch` }}
+                    className="px-1.5 py-0.5 bg-transparent text-[11px] text-zinc-100 focus:outline-none text-center"
+                  />
+                  <button
+                    type="button"
+                    title="Remove word"
+                    onClick={() =>
+                      onChangeWords(words.filter((_, i) => i !== idx))
+                    }
+                    className="pr-1 text-zinc-500 hover:text-rose-400 transition-colors"
+                  >
+                    <X className="w-2.5 h-2.5" />
+                  </button>
+                </div>
               ))}
             </div>
           </div>
