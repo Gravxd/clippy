@@ -1,6 +1,6 @@
 ; Clippy Windows 11 Per-User Installer (no UAC admin prompt required)
 #ifndef AppVersion
-  #define AppVersion "0.1.2"
+  #define AppVersion "0.1.3"
 #endif
 
 [Setup]
