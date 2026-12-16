@@ -54,6 +54,34 @@ interface TrackAudioNode {
   gain: GainNode;
 }
 
+function cleanTrackLabel(raw: string): string {
+  const trimmed = raw.trim();
+  const open = trimmed.indexOf("(");
+  if (open > 0) {
+    const prefix = trimmed.slice(0, open).trim().toLowerCase();
+    if (
+      [
+        "headphones",
+        "headset earphone",
+        "headset microphone",
+        "speakers",
+        "microphone",
+        "line",
+        "line in",
+      ].includes(prefix)
+    ) {
+      const close = trimmed.lastIndexOf(")");
+      const rawInner =
+        close > open + 1
+          ? trimmed.slice(open + 1, close)
+          : trimmed.slice(open + 1).replace(/\.{3}$/, "");
+      const inner = rawInner.trim().replace(/^\d+-\s*/, "");
+      if (inner) return inner;
+    }
+  }
+  return trimmed;
+}
+
 function trackAccent(kind: AudioTrackKind) {
   switch (kind) {
     case "game":
@@ -544,7 +572,7 @@ export function ClipEditor({
       </header>
 
       {/* Main split */}
-      <div className="flex-1 overflow-hidden grid grid-cols-1 lg:grid-cols-[1fr_360px]">
+      <div className="flex-1 overflow-hidden grid grid-cols-1 lg:grid-cols-[1fr_390px]">
         {/* Left: Video preview + trimmer */}
         <div className="flex flex-col p-6 gap-4 overflow-y-auto">
           <div
@@ -775,8 +803,11 @@ export function ClipEditor({
                           <Icon className="w-3.5 h-3.5" />
                         </div>
                         <div className="min-w-0">
-                          <div className="text-xs font-semibold text-zinc-100 truncate">
-                            {track.label}
+                          <div
+                            title={track.label}
+                            className="text-xs font-semibold text-zinc-100 leading-snug line-clamp-2"
+                          >
+                            {cleanTrackLabel(track.label)}
                           </div>
                           <div className="text-[11px] text-zinc-400">
                             {muted ? "Muted" : `${pct}%`}

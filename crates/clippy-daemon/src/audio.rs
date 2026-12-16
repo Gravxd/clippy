@@ -504,13 +504,39 @@ impl MultiTrackAudioHandle {
     }
 }
 
+/// Turns verbose Windows endpoint names like `"Headphones (3- A50 Game)"` or
+/// `"Headset Earphone (2- A50 Voice)"` into crisp mixer labels (`"A50 Game"`, `"A50 Voice"`).
 fn short_device_label(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.len() <= 28 {
-        trimmed.to_string()
-    } else {
-        format!("{}...", &trimmed[..25])
+    if let (Some(open), Some(close)) = (trimmed.find('('), trimmed.rfind(')')) {
+        if close > open + 1 {
+            let prefix = trimmed[..open].trim().to_lowercase();
+            let generic_prefix = matches!(
+                prefix.as_str(),
+                "headphones"
+                    | "headset earphone"
+                    | "headset microphone"
+                    | "speakers"
+                    | "microphone"
+                    | "line"
+                    | "line in"
+                    | "digital audio (s/pdif)"
+            );
+            if generic_prefix {
+                let mut inner = trimmed[open + 1..close].trim();
+                // Strip Windows numeric USB port prefixes like "2- " or "3- "
+                if let Some(dash) = inner.find("- ") {
+                    if inner[..dash].chars().all(|c| c.is_ascii_digit()) {
+                        inner = inner[dash + 2..].trim();
+                    }
+                }
+                if !inner.is_empty() {
+                    return inner.to_string();
+                }
+            }
+        }
     }
+    trimmed.to_string()
 }
 
 pub fn start_multi_track_audio(
