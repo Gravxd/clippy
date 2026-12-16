@@ -278,6 +278,14 @@ export function App() {
         ) : activeTab === "settings" ? (
           <SettingsView
             config={config}
+            updateState={updateState}
+            onInstallUpdate={async () => {
+              try {
+                await api.installUpdate();
+              } catch (e) {
+                notify(`Update failed: ${String(e)}`);
+              }
+            }}
             onConfigSaved={setConfig}
             onRerunWizard={() => setShowWizard(true)}
           />

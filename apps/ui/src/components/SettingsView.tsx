@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Accessibility,
+  ArrowDownCircle,
   Check,
   FileText,
   FolderOpen,
@@ -8,8 +9,10 @@ import {
   HardDrive,
   Headphones,
   Keyboard,
+  Loader2,
   Monitor,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   Sparkles,
@@ -26,6 +29,7 @@ import type {
   ResourceEstimate,
   RunningApp,
   StorageOverview,
+  UpdateState,
 } from "../types";
 import { api, formatBytes } from "../api";
 import { DriveBar } from "./DriveBar";
@@ -37,6 +41,8 @@ import { formatLengthLabel } from "./OnboardingWizard";
 
 interface SettingsViewProps {
   config: AppConfig;
+  updateState: UpdateState;
+  onInstallUpdate: () => void;
   onConfigSaved: (next: AppConfig) => void;
   onRerunWizard: () => void;
 }
@@ -99,6 +105,8 @@ function describeBitrate(
 
 export function SettingsView({
   config: initial,
+  updateState,
+  onInstallUpdate,
   onConfigSaved,
   onRerunWizard,
 }: SettingsViewProps) {
@@ -110,6 +118,10 @@ export function SettingsView({
   const [displays, setDisplays] = useState<DisplayInfo[]>([]);
   const [hwCaps, setHwCaps] = useState<HardwareCapabilities | null>(null);
   const [appVersion, setAppVersion] = useState<string>("");
+  const [manualCheckPhase, setManualCheckPhase] = useState<
+    "idle" | "checking" | "checked"
+  >("idle");
+  const checkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [runningApps, setRunningApps] = useState<RunningApp[]>([]);
   const [newGameApp, setNewGameApp] = useState("");
@@ -143,6 +155,37 @@ export function SettingsView({
     api.getAudioDevices().then(setDevices).catch(() => {});
     api.getRunningApps().then(setRunningApps).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (
+      manualCheckPhase === "checking" &&
+      updateState.state !== "checking" &&
+      updateState.state !== "idle"
+    ) {
+      if (checkTimerRef.current) clearTimeout(checkTimerRef.current);
+      checkTimerRef.current = setTimeout(() => {
+        setManualCheckPhase("checked");
+        if (updateState.state === "up_to_date") {
+          checkTimerRef.current = setTimeout(
+            () => setManualCheckPhase("idle"),
+            3200
+          );
+        }
+      }, 450);
+    }
+  }, [updateState.state, manualCheckPhase]);
+
+  const handleCheckUpdates = () => {
+    if (
+      manualCheckPhase === "checking" ||
+      updateState.state === "checking" ||
+      updateState.state === "downloading"
+    ) {
+      return;
+    }
+    setManualCheckPhase("checking");
+    api.checkForUpdates().catch(() => setManualCheckPhase("idle"));
+  };
 
   const persist = async (next: AppConfig) => {
     setDraft(next);
@@ -1394,43 +1437,105 @@ export function SettingsView({
                 </div>
 
                 {/* About & Version */}
-                <div className="flex items-center justify-between gap-3 rounded-2xl bg-surface-1 border border-zinc-800/90 px-4 py-4">
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2">
-                      <span className="text-sm font-semibold text-white">
-                        Clippy
-                      </span>
-                      {appVersion && (
-                        <span className="px-2 py-0.5 rounded-full bg-accent/15 border border-accent/35 text-accent text-[11px] font-semibold tabular-nums">
-                          v{appVersion}
+                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 px-4 py-4 space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-semibold text-white">
+                          Clippy
                         </span>
+                        {appVersion && (
+                          <span className="px-2 py-0.5 rounded-full bg-accent/15 border border-accent/35 text-accent text-[11px] font-semibold tabular-nums">
+                            v{appVersion}
+                          </span>
+                        )}
+                        <span className="text-xs text-zinc-500">
+                          · Published by Grav
+                        </span>
+                      </div>
+                      <div className="text-xs text-zinc-400">
+                        {updateState.state === "error"
+                          ? updateState.message
+                          : updateState.state === "ready"
+                            ? `Version v${updateState.version} is downloaded and ready to install.`
+                            : updateState.state === "downloading"
+                              ? `Downloading Clippy v${updateState.version} (${updateState.percent}%)...`
+                              : manualCheckPhase === "checked" &&
+                                  updateState.state === "up_to_date"
+                                ? "You're running the latest version of Clippy."
+                                : "Checks for updates automatically on startup from GitHub Releases."}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {updateState.state === "ready" ? (
+                        <button
+                          type="button"
+                          onClick={onInstallUpdate}
+                          className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-semibold flex items-center gap-1.5 shadow-sm shadow-emerald-500/25 transition-all"
+                        >
+                          <ArrowDownCircle className="w-3.5 h-3.5" />
+                          Restart &amp; Update v{updateState.version}
+                        </button>
+                      ) : updateState.state === "downloading" ? (
+                        <button
+                          type="button"
+                          disabled
+                          className="px-3.5 py-2 rounded-xl bg-accent/15 border border-accent/40 text-accent text-xs font-semibold flex items-center gap-1.5 tabular-nums transition-all"
+                        >
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          Downloading {updateState.percent}%
+                        </button>
+                      ) : manualCheckPhase === "checking" ||
+                        updateState.state === "checking" ? (
+                        <button
+                          type="button"
+                          disabled
+                          className="px-3.5 py-2 rounded-xl bg-surface-2 border border-zinc-700 text-zinc-200 text-xs font-semibold flex items-center gap-1.5 transition-all"
+                        >
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-accent" />
+                          Checking...
+                        </button>
+                      ) : manualCheckPhase === "checked" &&
+                        updateState.state === "up_to_date" ? (
+                        <button
+                          type="button"
+                          onClick={handleCheckUpdates}
+                          className="px-3.5 py-2 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-xs font-semibold flex items-center gap-1.5 transition-all"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          Up to Date
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={handleCheckUpdates}
+                          className="px-3.5 py-2 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-700 text-xs font-semibold text-zinc-100 flex items-center gap-1.5 transition-all"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5 text-zinc-400" />
+                          {updateState.state === "error"
+                            ? "Retry Update"
+                            : "Check for Updates"}
+                        </button>
                       )}
-                      <span className="text-xs text-zinc-500">
-                        · Published by Grav
-                      </span>
-                    </div>
-                    <div className="text-xs text-zinc-400">
-                      Checks for updates automatically on startup from GitHub
-                      Releases.
+                      <button
+                        type="button"
+                        onClick={onRerunWizard}
+                        className="px-3.5 py-2 rounded-xl bg-surface-0 hover:bg-surface-2 border border-zinc-800 text-xs font-medium text-zinc-300 flex items-center gap-1.5 transition-colors"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        Setup Wizard
+                      </button>
                     </div>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => api.checkForUpdates().catch(() => {})}
-                      className="px-3.5 py-2 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-700 text-xs font-semibold text-zinc-100 transition-colors"
-                    >
-                      Check for Updates
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onRerunWizard}
-                      className="px-3.5 py-2 rounded-xl bg-surface-0 hover:bg-surface-2 border border-zinc-800 text-xs font-medium text-zinc-300 flex items-center gap-1.5 transition-colors"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      Setup Wizard
-                    </button>
-                  </div>
+
+                  {updateState.state === "downloading" && (
+                    <div className="h-1.5 rounded-full bg-surface-0 overflow-hidden">
+                      <div
+                        className="h-full bg-accent transition-all duration-200"
+                        style={{ width: `${updateState.percent}%` }}
+                      />
+                    </div>
+                  )}
                 </div>
               </section>
             )}
