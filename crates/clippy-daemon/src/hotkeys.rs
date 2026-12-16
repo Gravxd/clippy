@@ -362,3 +362,34 @@ pub fn spawn_hotkey_thread(
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(|| {})
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_win_alt_s_and_standard_hotkeys() {
+        let b = parse_hotkey("Win+Alt+S", HotkeyTriggerMode::Tap, HotkeyAction::TakeScreenshot)
+            .expect("Win+Alt+S should parse");
+        assert!(b.win);
+        assert!(b.alt);
+        assert!(!b.ctrl);
+        assert!(!b.shift);
+        assert_eq!(b.vk, b'S' as u16);
+
+        let f12 = parse_hotkey("F12", HotkeyTriggerMode::Tap, HotkeyAction::SaveClip)
+            .expect("F12 should parse");
+        assert!(!f12.win && !f12.ctrl && !f12.alt && !f12.shift);
+
+        let combo = parse_hotkey(
+            "Ctrl+Shift+1",
+            HotkeyTriggerMode::Hold,
+            HotkeyAction::ToggleLongRecording,
+        )
+        .expect("Ctrl+Shift+1 should parse");
+        assert!(combo.ctrl && combo.shift && !combo.alt && !combo.win);
+        assert_eq!(combo.vk, b'1' as u16);
+
+        assert!(parse_hotkey("", HotkeyTriggerMode::Tap, HotkeyAction::BookmarkMoment).is_none());
+    }
+}

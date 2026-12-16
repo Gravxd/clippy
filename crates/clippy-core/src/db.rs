@@ -504,3 +504,86 @@ impl ClippyDb {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::subtitles::{SubtitleExportPayload, SubtitleStyle, SubtitleWord};
+
+    #[test]
+    fn clip_edits_and_subtitles_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("clippy-db-test-{}", uuid::Uuid::new_v4()));
+        let db = ClippyDb::open(&dir.join("test.db")).expect("open test db");
+        let clip = ClipRecord {
+            id: "clip-1".to_string(),
+            title: "Test Clip".to_string(),
+            game_name: "Rocket League".to_string(),
+            process_name: "RocketLeague.exe".to_string(),
+            file_path: "C:\\fake\\clip.mp4".to_string(),
+            thumbnail_path: None,
+            created_at: "2026-12-16T00:00:00Z".to_string(),
+            duration_secs: 30.0,
+            file_size_bytes: 1024,
+            width: 2560,
+            height: 1440,
+            fps: 120,
+            codec: "h264".to_string(),
+            favorite: false,
+            clip_type: "clip".to_string(),
+            tags: vec![],
+            tracks: vec![],
+            edits: ClipEdits::default(),
+            bookmarks: vec![],
+        };
+        db.insert_clip(&clip).expect("insert clip");
+
+        let mut volumes = HashMap::new();
+        volumes.insert("comms".to_string(), 0.5);
+        let mut mutes = HashMap::new();
+        mutes.insert("mic".to_string(), true);
+
+        let edits = ClipEdits {
+            trim_start: 2.5,
+            trim_end: Some(25.0),
+            track_volumes: volumes,
+            track_mutes: mutes,
+            cut_ranges: vec![CutRange {
+                start: 10.0,
+                end: 12.5,
+            }],
+            subtitles: Some(SubtitleExportPayload {
+                words: vec![SubtitleWord {
+                    text: "Nice".to_string(),
+                    start_secs: 1.0,
+                    end_secs: 1.4,
+                }],
+                style: SubtitleStyle {
+                    enabled: true,
+                    ..SubtitleStyle::default()
+                },
+            }),
+        };
+        db.save_clip_edits("clip-1", &edits).expect("save edits");
+
+        let loaded = db.get_clip("clip-1").expect("get").expect("exists");
+        assert_eq!(loaded.edits.trim_start, 2.5);
+        assert_eq!(loaded.edits.trim_end, Some(25.0));
+        assert_eq!(loaded.edits.cut_ranges.len(), 1);
+        assert_eq!(loaded.edits.track_mutes.get("mic"), Some(&true));
+        let subs = loaded.edits.subtitles.expect("subtitles persisted");
+        assert!(subs.style.enabled);
+        assert_eq!(subs.words.len(), 1);
+        assert_eq!(subs.words[0].text, "Nice");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_edits_json_without_subtitles_loads_cleanly() {
+        let raw = r#"{"trim_start":1.0,"trim_end":20.0,"track_volumes":{},"track_mutes":{}}"#;
+        let parsed: ClipEdits = serde_json::from_str(raw).expect("deserialize legacy edits");
+        assert_eq!(parsed.trim_start, 1.0);
+        assert!(parsed.cut_ranges.is_empty());
+        assert!(parsed.subtitles.is_none());
+    }
+}

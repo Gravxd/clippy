@@ -632,3 +632,86 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running Clippy UI");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+
+    fn collect_ts_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_ts_files(&path, out);
+            } else if matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("ts" | "tsx")
+            ) {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn tauri_capabilities_cover_all_frontend_window_apis() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let cap_raw = fs::read_to_string(manifest_dir.join("capabilities/default.json"))
+            .expect("read capabilities/default.json");
+        let cap_json: serde_json::Value =
+            serde_json::from_str(&cap_raw).expect("parse capabilities/default.json");
+        let perms: Vec<&str> = cap_json["permissions"]
+            .as_array()
+            .expect("permissions array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+
+        let mut files = Vec::new();
+        collect_ts_files(&manifest_dir.join("../src"), &mut files);
+        let mut all_src = String::new();
+        for f in files {
+            if let Ok(text) = fs::read_to_string(f) {
+                all_src.push_str(&text);
+                all_src.push('\n');
+            }
+        }
+
+        // Prevent silent Tauri v2 capability rejections (like onCloseRequested blocking X)
+        let checks = [
+            ("onCloseRequested(", "core:window:allow-destroy"),
+            (".destroy(", "core:window:allow-destroy"),
+            (".close(", "core:window:allow-close"),
+            (".minimize(", "core:window:allow-minimize"),
+            (".toggleMaximize(", "core:window:allow-toggle-maximize"),
+            (".isMaximized(", "core:window:allow-is-maximized"),
+        ];
+        for (needle, required_perm) in checks {
+            if all_src.contains(needle) {
+                assert!(
+                    perms.contains(&required_perm),
+                    "Frontend calls `{needle}` but capabilities/default.json is missing `{required_perm}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stream_deck_bundled_version_matches_manifest() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let raw = fs::read_to_string(
+            manifest_dir.join("../../../plugins/stream-deck/com.grav.clippy.sdPlugin/manifest.json"),
+        )
+        .expect("read Stream Deck manifest.json");
+        let json: serde_json::Value = serde_json::from_str(&raw).expect("parse manifest");
+        let ver = json["Version"].as_str().expect("Version string");
+        assert_eq!(
+            ver,
+            stream_deck::BUNDLED_PLUGIN_VERSION,
+            "BUNDLED_PLUGIN_VERSION in stream_deck.rs must match Stream Deck manifest.json"
+        );
+    }
+}

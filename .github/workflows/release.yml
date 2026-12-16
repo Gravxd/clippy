@@ -87,6 +87,9 @@ jobs:
           bun install --frozen-lockfile
           bun run build
 
+      - name: Run Automated Regression Tests
+        run: cargo test --workspace
+
       - name: Build Windows Release Binaries
         run: cargo build --release -p clippy-daemon -p clippy-ui --features clippy-ui/custom-protocol
 

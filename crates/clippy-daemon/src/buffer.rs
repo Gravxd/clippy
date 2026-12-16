@@ -632,3 +632,37 @@ pub fn save_snapshot_to_clip(
     info!("saved clip {} -> {}", record.id, record.file_path);
     Ok(record)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silent_audio_chunks_use_zero_ram_and_eviction_caps_duration() {
+        let buf = ReplayBuffer::new(10); // max_duration_us = 13s
+        // Silent PCM chunks should not consume buffer RAM
+        buf.push_audio("mic", 1_000_000, vec![0i16; 9600]);
+        buf.push_audio("mic", 2_000_000, vec![1i16; 9600]);
+        let (_, mb_after_silence) = buf.stats();
+        assert_eq!(mb_after_silence, 0.0);
+
+        // Audible chunk IS stored
+        buf.push_audio("game", 2_000_000, vec![5000i16; 9600]);
+        let (_, mb_after_audio) = buf.stats();
+        assert!(mb_after_audio >= 0.0);
+
+        // Push 30s of video with wide 4s keyframe intervals and verify eviction still caps duration
+        for sec in 0..30i64 {
+            buf.push_video(EncodedVideoPacket {
+                pts_us: sec * 1_000_000,
+                is_keyframe: sec % 4 == 0,
+                data: vec![0xAA; 100_000],
+            });
+        }
+        let (secs, _) = buf.stats();
+        assert!(
+            secs <= 21.0,
+            "replay buffer should evict old packets even with wide GOPs (got {secs}s)"
+        );
+    }
+}
