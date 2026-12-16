@@ -141,11 +141,6 @@ fn render_pill_backdrop(buf: &mut [u8], w: usize, h: usize, pad: f32) {
     let logo_half = 15.0;
     let logo_r = 8.0;
 
-    // Emerald live pip on top-right of logo
-    let pip_cx = logo_cx + 10.5;
-    let pip_cy = logo_cy - 10.5;
-    let pip_r = 3.2;
-
     for y in 0..h {
         for x in 0..w {
             let px = x as f32 + 0.5;
@@ -180,19 +175,45 @@ fn render_pill_backdrop(buf: &mut [u8], w: usize, h: usize, pad: f32) {
                 }
             }
 
-            // 3. Clippy violet squircle logo inside left side of pill
+            // 3. Clippy violet squircle logo (Option B: bold white "C" ring + emerald nested play mark)
             let ld = sdf_round_rect(px, py, logo_cx, logo_cy, logo_half, logo_half, logo_r);
             if ld < 1.0 {
                 let lcov = (0.5 - ld).clamp(0.0, 1.0);
                 let lt = (((px - (logo_cx - logo_half)) + (py - (logo_cy - logo_half)))
                     / (logo_half * 4.0))
                     .clamp(0.0, 1.0);
-                let lr = 155.0 + (62.0 - 155.0) * lt;
-                let lg = 123.0 + (34.0 - 123.0) * lt;
-                let lb = 255.0 + (212.0 - 255.0) * lt;
+                let lr = 155.0 + (74.0 - 155.0) * lt;
+                let lg = 123.0 + (44.0 - 123.0) * lt;
+                let lb = 255.0 + (224.0 - 255.0) * lt;
                 blend_premul(pixel, lr, lg, lb, lcov);
 
-                // Supersampled crisp white play triangle inside logo
+                // Bold white "C" arc (radius ~7.8, stroke ~2.9, opening to the right +/- 48 deg)
+                let dx = px - logo_cx;
+                let dy = py - logo_cy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let ang = dy.atan2(dx).abs(); // 0 = right, pi = left
+                if ang > 0.80 {
+                    let ring_d = (dist - 7.6).abs() - 1.55;
+                    if ring_d < 1.0 {
+                        let rcov = (0.5 - ring_d).clamp(0.0, 1.0) * lcov;
+                        blend_premul(pixel, 255.0, 255.0, 255.0, rcov);
+                    }
+                } else {
+                    // Round caps at +/- 0.80 rad
+                    let cap_x = logo_cx + 7.6 * 0.80f32.cos();
+                    let cap_y1 = logo_cy - 7.6 * 0.80f32.sin();
+                    let cap_y2 = logo_cy + 7.6 * 0.80f32.sin();
+                    let cd = ((px - cap_x).powi(2) + (py - cap_y1).powi(2))
+                        .sqrt()
+                        .min(((px - cap_x).powi(2) + (py - cap_y2).powi(2)).sqrt())
+                        - 1.55;
+                    if cd < 1.0 {
+                        let ccov = (0.5 - cd).clamp(0.0, 1.0) * lcov;
+                        blend_premul(pixel, 255.0, 255.0, 255.0, ccov);
+                    }
+                }
+
+                // Supersampled crisp emerald play triangle neatly nestled inside the C
                 let mut hits = 0;
                 for sy in 0..2 {
                     for sx in 0..2 {
@@ -201,27 +222,20 @@ fn render_pill_backdrop(buf: &mut [u8], w: usize, h: usize, pad: f32) {
                         if point_in_triangle(
                             spx,
                             spy,
-                            logo_cx - 4.2,
-                            logo_cy - 6.0,
-                            logo_cx + 6.6,
+                            logo_cx - 1.6,
+                            logo_cy - 3.6,
+                            logo_cx + 4.4,
                             logo_cy,
-                            logo_cx - 4.2,
-                            logo_cy + 6.0,
+                            logo_cx - 1.6,
+                            logo_cy + 3.6,
                         ) {
                             hits += 1;
                         }
                     }
                 }
                 if hits > 0 {
-                    blend_premul(pixel, 255.0, 255.0, 255.0, (hits as f32 / 4.0) * lcov);
+                    blend_premul(pixel, 52.0, 211.0, 153.0, (hits as f32 / 4.0) * lcov);
                 }
-            }
-
-            // 4. Emerald saved indicator pip
-            let pd = ((px - pip_cx).powi(2) + (py - pip_cy).powi(2)).sqrt() - pip_r;
-            if pd < 1.0 {
-                let pcov = (0.5 - pd).clamp(0.0, 1.0);
-                blend_premul(pixel, 52.0, 211.0, 153.0, pcov);
             }
         }
     }

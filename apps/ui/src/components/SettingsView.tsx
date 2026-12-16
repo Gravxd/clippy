@@ -112,6 +112,16 @@ function recommendedBitrateKbps(
   return Math.max(4_000, Math.min(80_000, Math.round(raw / 2_000) * 2_000));
 }
 
+function overrideBitrateKbps(
+  resolution: AppConfig["capture"]["resolution"],
+  fps: number,
+  tier: "standard" | "high" | "ultra"
+): number {
+  const base = recommendedBitrateKbps(resolution, fps);
+  const mult = tier === "ultra" ? 1.55 : tier === "high" ? 1.25 : 1.0;
+  return Math.max(4_000, Math.min(80_000, Math.round((base * mult) / 2_000) * 2_000));
+}
+
 function describeBitrate(
   kbps: number,
   resolution: AppConfig["capture"]["resolution"],
@@ -157,6 +167,7 @@ export function SettingsView({
   const [ovRes, setOvRes] = useState<AppConfig["capture"]["resolution"]>("p1080");
   const [ovFps, setOvFps] = useState<number>(60);
   const [ovDur, setOvDur] = useState<number>(60);
+  const [ovTier, setOvTier] = useState<"standard" | "high" | "ultra">("standard");
   const [customLimitActive, setCustomLimitActive] = useState<boolean>(() => {
     const cap = initial.storage.max_storage_gb;
     return (
@@ -1829,6 +1840,7 @@ export function SettingsView({
                                   ? "4K (2160p)"
                                   : `${ov.resolution.replace("p", "")}p`}{" "}
                               · {ov.fps}fps ·{" "}
+                              {Math.round(ov.bitrate_kbps / 1000)} Mbps ·{" "}
                               {formatLengthLabel(ov.replay_duration_secs)}
                             </div>
                           </div>
@@ -1856,7 +1868,7 @@ export function SettingsView({
                     </div>
                   )}
 
-                  <div className="grid grid-cols-1 md:grid-cols-[1.5fr_1fr_1fr_1fr_auto] gap-2 items-center">
+                  <div className="grid grid-cols-1 md:grid-cols-[1.5fr_0.9fr_0.85fr_1.1fr_0.8fr_auto] gap-2 items-center">
                     <input
                       list="running-apps-list"
                       placeholder="Game exe (e.g. RocketLeague.exe)"
@@ -1884,6 +1896,27 @@ export function SettingsView({
                         { value: 120, label: "120 fps" },
                       ]}
                     />
+                    <Select<"standard" | "high" | "ultra">
+                      value={ovTier}
+                      onChange={setOvTier}
+                      options={[
+                        {
+                          value: "standard",
+                          label: `Standard (${Math.round(overrideBitrateKbps(ovRes, ovFps, "standard") / 1000)}M)`,
+                          hint: "Balanced quality & file size",
+                        },
+                        {
+                          value: "high",
+                          label: `High (${Math.round(overrideBitrateKbps(ovRes, ovFps, "high") / 1000)}M)`,
+                          hint: "Crisper fast motion",
+                        },
+                        {
+                          value: "ultra",
+                          label: `Ultra (${Math.round(overrideBitrateKbps(ovRes, ovFps, "ultra") / 1000)}M)`,
+                          hint: "Maximum sharpness",
+                        },
+                      ]}
+                    />
                     <Select
                       value={ovDur}
                       onChange={setOvDur}
@@ -1903,7 +1936,7 @@ export function SettingsView({
                           resolution: ovRes,
                           fps: ovFps,
                           replay_duration_secs: ovDur,
-                          bitrate_kbps: recommendedBitrateKbps(ovRes, ovFps),
+                          bitrate_kbps: overrideBitrateKbps(ovRes, ovFps, ovTier),
                         };
                         const existing = (draft.games.overrides ?? []).filter(
                           (x) =>

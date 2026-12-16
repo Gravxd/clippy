@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { AlertTriangle } from "lucide-react";
 import { api, formatBytes } from "./api";
 import type {
   AppConfig,
@@ -47,6 +49,14 @@ export function App() {
   const [screenshots, setScreenshots] = useState<ScreenshotRecord[]>([]);
   const [gameIcons, setGameIcons] = useState<Record<string, string>>({});
   const [selectedClip, setSelectedClip] = useState<ClipRecord | null>(null);
+  const [editorMode, setEditorMode] = useState(false);
+  const [editorDirty, setEditorDirty] = useState(false);
+  const editorDirtyRef = useRef(false);
+  const bypassCloseRef = useRef(false);
+  const editorSaveRef = useRef<(() => Promise<boolean>) | null>(null);
+  const [pendingNav, setPendingNav] = useState<
+    { type: "tab"; tab: NavTab } | { type: "close" } | null
+  >(null);
   const [pendingDelete, setPendingDelete] = useState<ClipRecord | null>(null);
   const [pendingDeleteShot, setPendingDeleteShot] =
     useState<ScreenshotRecord | null>(null);
@@ -65,6 +75,30 @@ export function App() {
     setToastVisible(true);
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => setToastVisible(false), 2400);
+  }, []);
+
+  useEffect(() => {
+    editorDirtyRef.current = selectedClip !== null && editorDirty;
+  }, [selectedClip, editorDirty]);
+
+  // Prompt before closing Clippy if the clip editor has unsaved trim/cut/audio edits
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    getCurrentWindow()
+      .onCloseRequested((event) => {
+        if (bypassCloseRef.current) return;
+        if (editorDirtyRef.current) {
+          event.preventDefault();
+          setPendingNav({ type: "close" });
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
   }, []);
 
   // Suppress default browser right-click menu outside text inputs so Clippy feels native
@@ -291,8 +325,15 @@ export function App() {
       <div className="flex-1 flex overflow-hidden">
       <Sidebar
         activeTab={activeTab}
+        collapsed={selectedClip !== null && editorMode}
         onSelectTab={(tab) => {
+          if (selectedClip && editorDirty) {
+            setPendingNav({ type: "tab", tab });
+            return;
+          }
           setSelectedClip(null);
+          setEditorMode(false);
+          setEditorDirty(false);
           setActiveTab(tab);
         }}
         updateState={updateState}
@@ -314,7 +355,14 @@ export function App() {
             clip={selectedClip}
             gameIconUrl={gameIcons[selectedClip.game_name] ?? null}
             defaultExportDir={config.storage.clips_dir}
-            onBack={() => setSelectedClip(null)}
+            onBack={() => {
+              setSelectedClip(null);
+              setEditorMode(false);
+              setEditorDirty(false);
+            }}
+            onEditorModeChange={setEditorMode}
+            onDirtyChange={setEditorDirty}
+            saveActionRef={editorSaveRef}
             onUpdated={refreshClips}
             onNotify={notify}
             onRequestDelete={(clip) => setPendingDelete(clip)}
@@ -466,6 +514,92 @@ export function App() {
           notify("Screenshot deleted");
         }}
       />
+
+      {/* Unsaved Edits Prompt on Tab Switch or Window Close */}
+      {pendingNav !== null && (
+        <div
+          onClick={() => setPendingNav(null)}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl bg-surface-1 border border-zinc-800 shadow-2xl p-6 space-y-5"
+          >
+            <div className="flex items-start gap-3.5">
+              <div className="w-10 h-10 rounded-xl bg-amber-500/15 text-amber-400 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="font-brand-black text-lg text-white">
+                  {pendingNav.type === "close"
+                    ? "Unsaved edits before closing"
+                    : "Unsaved changes"}
+                </h3>
+                <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
+                  You have unsaved edits on your open clip. Save them before{" "}
+                  {pendingNav.type === "close"
+                    ? "closing Clippy?"
+                    : "leaving this clip?"}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingNav(null)}
+                className="px-3.5 py-2 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-800 text-xs font-semibold text-zinc-300 transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const action = pendingNav;
+                  setPendingNav(null);
+                  setEditorDirty(false);
+                  editorDirtyRef.current = false;
+                  if (action.type === "close") {
+                    bypassCloseRef.current = true;
+                    await getCurrentWindow().close();
+                  } else {
+                    setSelectedClip(null);
+                    setEditorMode(false);
+                    setActiveTab(action.tab);
+                  }
+                }}
+                className="px-3.5 py-2 rounded-xl bg-rose-600/15 hover:bg-rose-600/25 border border-rose-500/35 text-xs font-semibold text-rose-300 transition-colors"
+              >
+                Discard
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const action = pendingNav;
+                  const ok = editorSaveRef.current
+                    ? await editorSaveRef.current()
+                    : true;
+                  if (!ok) return;
+                  setPendingNav(null);
+                  setEditorDirty(false);
+                  editorDirtyRef.current = false;
+                  if (action.type === "close") {
+                    bypassCloseRef.current = true;
+                    await getCurrentWindow().close();
+                  } else {
+                    setSelectedClip(null);
+                    setEditorMode(false);
+                    setActiveTab(action.tab);
+                  }
+                }}
+                className="px-4 py-2 rounded-xl bg-accent hover:bg-accent-hover text-xs font-semibold text-white transition-colors shadow-sm shadow-accent/25"
+              >
+                {pendingNav.type === "close" ? "Save & Close" : "Save & Leave"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <ChangelogModal
         open={changelogOpen && !showWizard}

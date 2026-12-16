@@ -48,9 +48,9 @@ pub mod mf_hardware {
         MFVideoInterlace_Progressive, MF_E_NO_EVENTS_AVAILABLE,
         MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
         MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-        MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-        MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
-        MF_VERSION,
+        MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+        MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+        MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
     };
     use std::sync::Once;
     use windows::Win32::System::Com::CoTaskMemFree;
@@ -269,7 +269,7 @@ pub mod mf_hardware {
                 let mgr_unk = dxgi_manager.as_raw() as usize;
                 let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_unk);
 
-                // Configure output media type (H.264 / HEVC)
+                // Configure output media type (H.264 / HEVC / AV1) with High Profile + BT.709 colorimetry
                 let out_type: IMFMediaType = MFCreateMediaType()?;
                 out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
                 out_type.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
@@ -278,6 +278,12 @@ pub mod mf_hardware {
                 out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(cfg.width, cfg.height))?;
                 out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(cfg.fps, 1))?;
                 out_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))?;
+                if codec == Codec::H264 {
+                    // eAVEncH264VProfile_High (100) enables 8x8 DCT for sharper 1440p/4K game textures
+                    let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 100);
+                }
+                let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, 1); // MFVideoTransferMatrix_BT709
+                let _ = out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, 2); // MFVideoPrimaries_BT709
                 mft.SetOutputType(0, &out_type, 0)?;
 
                 // Configure input media type (NV12 GPU textures)
@@ -288,6 +294,8 @@ pub mod mf_hardware {
                 in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(cfg.width, cfg.height))?;
                 in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(cfg.fps, 1))?;
                 in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))?;
+                let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, 1);
+                let _ = in_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, 2);
                 mft.SetInputType(0, &in_type, 0)?;
 
                 let out_info = mft.GetOutputStreamInfo(0)?;

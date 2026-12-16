@@ -16,47 +16,43 @@ export const CHANGELOG: ReleaseNotes[] = [
   {
     version: "0.1.5",
     date: "Latest",
-    headline: "Multi-Track Editor Mode, 4K Capture & Smarter Audio",
+    headline: "Multi-Track Editor, Stream Deck Plugin, New Logo & 4K Capture",
     changes: [
       {
         kind: "added",
-        text: "New Plugins tab with 1-click Elgato Stream Deck plugin — includes Take Clip and Record Toggle (with live recording timer on the key).",
+        text: "New Plugins tab with 1-click Elgato Stream Deck plugin — Take Clip and Record Toggle keys with a live recording timer.",
       },
       {
         kind: "added",
-        text: "Premiere-style Editor Mode — expand any clip into stacked Video + individual Audio tracks with per-track waveforms, live playback meters, middle-section split & cut, and clickable timeline bookmarks.",
+        text: "Premiere-style Editor Mode — collapsible sidebar, resizable multi-track timeline dock, per-track waveforms, live playback meters, middle-section split & cut, fullscreen video preview, and unsaved-changes prompts.",
       },
       {
         kind: "added",
-        text: "4K (2160p) capture preset & monitor-aware resolution detection across Setup Wizard, Settings, and Per-Game Overrides.",
+        text: "4K (2160p) capture preset, Per-Game quality tiers (Standard / High / Ultra Mbps), and sharper H.264 High Profile + BT.709 color encoding.",
       },
       {
         kind: "added",
-        text: "Live audio level meters in Settings → Audio, Mic Noise Gate with adjustable threshold, and optional Push-to-Talk.",
+        text: "Library Sessions grouping, relative timestamps with full-date tooltips, All / Clips / Recordings filter, sorting, custom Clip Tags, and Multi-Select bulk actions.",
       },
       {
         kind: "added",
-        text: "Library sorting (Newest, Oldest, Largest, Longest), custom Clip Tags, and Multi-Select mode for bulk delete, bulk favorite, and stitching.",
+        text: "Live WASAPI audio meters in Settings → Audio, Mic Noise Gate, optional Push-to-Talk, and a 1-click Discord / Voice Chat toggle in the editor.",
       },
       {
         kind: "added",
-        text: "Custom storage limit (GB), Space Used by Game breakdown bar, and Manual Cleanup by game and timeframe.",
-      },
-      {
-        kind: "added",
-        text: "Native Save As browse dialog when exporting clips (defaulting to your clips storage folder) plus Smooth Audio Fade In / Out.",
-      },
-      {
-        kind: "added",
-        text: "Overlay corner position picker, Save Sound volume slider, optional Long Recording REC corner pill, and Ignored Apps list.",
+        text: "Custom storage limit (GB), Space Used by Game bar, Manual Cleanup by game & timeframe, Save As export browse dialog, and Smooth Audio Fade In / Out.",
       },
       {
         kind: "improved",
-        text: "Unclogged multi-device audio lists (like Elgato Wave Link): active devices stay pinned at the top, extra inactive channels collapse cleanly, silent clip tracks can be hidden, and a 1-click Discord / Voice toggle sits right in the mixer.",
+        text: "Refreshed Clippy Bold-C logo across the app, taskbar, system tray, in-game toast, Stream Deck icons, and Windows installer.",
       },
       {
         kind: "improved",
-        text: "Setup Wizard now auto-selects your default Windows output & microphone, Bookmark keybind starts unset, and the Windows installer has refreshed Clippy artwork.",
+        text: "Unclogged multi-device audio pickers (e.g. Wave Link), auto-selected default Windows audio in Setup Wizard, and Bookmark keybind unset by default.",
+      },
+      {
+        kind: "fixed",
+        text: "Fixed toggle switch thumb alignment across all UI scale percentages.",
       },
     ],
   },

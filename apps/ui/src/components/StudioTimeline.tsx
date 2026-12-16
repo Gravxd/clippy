@@ -4,9 +4,8 @@ import {
   Eye,
   EyeOff,
   Film,
-  Gamepad2,
-  Headphones,
-  Mic,
+  Pause,
+  Play,
   Scissors,
   Trash2,
   Undo2,
@@ -16,7 +15,9 @@ import {
   ZoomOut,
 } from "lucide-react";
 import type { AudioTrackKind, CutRange } from "../types";
+import { formatDuration } from "../api";
 import { splitDeviceLabel } from "./AudioDevicePicker";
+import { Select } from "./Select";
 
 export interface StudioTrackItem {
   track_id: string;
@@ -27,6 +28,9 @@ export interface StudioTrackItem {
 interface StudioTimelineProps {
   duration: number;
   currentTime: number;
+  playing: boolean;
+  speed: number;
+  trimmedLen: number;
   trimStart: number;
   trimEnd: number;
   cutRanges: CutRange[];
@@ -39,6 +43,9 @@ interface StudioTimelineProps {
   trackMutes: Record<string, boolean>;
   bookmarks: number[];
   videoSpec: string;
+  onTogglePlay: () => void;
+  onPreviewTrim: () => void;
+  onChangeSpeed: (speed: number) => void;
   onSeek: (time: number) => void;
   onTrimDragStart: () => void;
   onChangeTrim: (start: number, end: number) => void;
@@ -75,28 +82,24 @@ function trackColors(kind: AudioTrackKind) {
   switch (kind) {
     case "mic":
       return {
-        icon: Mic,
         badge: "bg-emerald-500/18 text-emerald-300 border-emerald-500/35",
         barActive: "bg-emerald-400/80",
         barPassed: "bg-emerald-300",
       };
     case "comms":
       return {
-        icon: Headphones,
         badge: "bg-sky-500/18 text-sky-300 border-sky-500/35",
         barActive: "bg-sky-400/80",
         barPassed: "bg-sky-300",
       };
     case "game":
       return {
-        icon: Gamepad2,
         badge: "bg-accent/20 text-violet-300 border-accent/40",
         barActive: "bg-accent/80",
         barPassed: "bg-violet-300",
       };
     default:
       return {
-        icon: Volume2,
         badge: "bg-zinc-700/40 text-zinc-300 border-zinc-700",
         barActive: "bg-zinc-400/75",
         barPassed: "bg-zinc-200",
@@ -107,6 +110,9 @@ function trackColors(kind: AudioTrackKind) {
 export function StudioTimeline({
   duration,
   currentTime,
+  playing,
+  speed,
+  trimmedLen,
   trimStart,
   trimEnd,
   cutRanges,
@@ -119,6 +125,9 @@ export function StudioTimeline({
   trackMutes,
   bookmarks,
   videoSpec,
+  onTogglePlay,
+  onPreviewTrim,
+  onChangeSpeed,
   onSeek,
   onTrimDragStart,
   onChangeTrim,
@@ -218,7 +227,6 @@ export function StudioTimeline({
     return out;
   }, [safeDur, zoom]);
 
-  // Compute interactive segments from trim bounds + split points + existing cut boundaries
   const segments = useMemo(() => {
     const boundaries = new Set<number>([trimStart, trimEnd]);
     for (const p of splitPoints) {
@@ -245,7 +253,6 @@ export function StudioTimeline({
     return out;
   }, [trimStart, trimEnd, splitPoints, cutRanges]);
 
-  // Identify silent virtual tracks from their real FFmpeg peak arrays
   const silentTrackIds = useMemo(() => {
     const set = new Set<string>();
     for (const t of tracks) {
@@ -267,10 +274,38 @@ export function StudioTimeline({
   const playheadPct = Math.max(0, Math.min(100, (currentTime / safeDur) * 100));
 
   return (
-    <div className="select-none flex flex-col gap-2.5 h-full min-h-0">
-      {/* Studio Toolbar */}
-      <div className="flex items-center justify-between gap-2 flex-wrap">
+    <div className="select-none flex flex-col gap-2 h-full min-h-0">
+      {/* Unified Single-Row Studio Transport + Tools + Zoom Bar */}
+      <div className="flex items-center justify-between gap-2 flex-wrap shrink-0">
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onTogglePlay}
+            className="w-8 h-8 rounded-lg bg-accent hover:bg-accent-hover text-white flex items-center justify-center shadow-sm shadow-accent/30 transition-colors"
+          >
+            {playing ? (
+              <Pause className="w-3.5 h-3.5" />
+            ) : (
+              <Play className="w-3.5 h-3.5 fill-white ml-0.5" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={onPreviewTrim}
+            className="px-2.5 py-1.5 rounded-lg bg-surface-2 hover:bg-surface-3 border border-zinc-800 text-xs font-semibold text-zinc-200 flex items-center gap-1.5 transition-colors"
+          >
+            <Play className="w-3 h-3 text-accent fill-accent" />
+            Preview
+          </button>
+
+          <span className="text-xs font-medium text-zinc-200 tabular-nums px-1">
+            {formatDuration(currentTime)}{" "}
+            <span className="text-zinc-500">/ {formatDuration(duration)}</span>
+          </span>
+
+          <div className="w-px h-4 bg-zinc-800 mx-0.5" />
+
           <button
             type="button"
             onClick={onSplitAtPlayhead}
@@ -325,16 +360,25 @@ export function StudioTimeline({
         </div>
 
         <div className="flex items-center gap-2 text-[11px] text-zinc-500">
-          <span className="hidden sm:inline">
-            In{" "}
-            <strong className="text-zinc-300 tabular-nums">
-              {fmtPrecise(trimStart)}
-            </strong>{" "}
-            · Out{" "}
-            <strong className="text-zinc-300 tabular-nums">
-              {fmtPrecise(trimEnd)}
-            </strong>
-          </span>
+          <Select<number>
+            className="w-20"
+            value={speed}
+            onChange={onChangeSpeed}
+            options={[
+              { value: 0.25, label: "0.25x" },
+              { value: 0.5, label: "0.5x" },
+              { value: 1, label: "1x" },
+              { value: 1.5, label: "1.5x" },
+              { value: 2, label: "2x" },
+            ]}
+          />
+          <div className="flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-lg bg-surface-2/90 border border-zinc-800">
+            <Scissors className="w-3 h-3 text-accent" />
+            <span className="font-semibold text-white tabular-nums">
+              {(trimmedLen / speed).toFixed(1)}s
+            </span>
+          </div>
+          <div className="w-px h-4 bg-zinc-800" />
           <button
             type="button"
             onClick={() => applyZoom(zoom - 0.5)}
@@ -364,7 +408,7 @@ export function StudioTimeline({
             type="button"
             onClick={() => applyZoom(1)}
             disabled={zoom === 1}
-            className="w-8 text-center tabular-nums font-semibold text-zinc-300 hover:text-white disabled:text-zinc-500"
+            className="w-7 text-center tabular-nums font-semibold text-zinc-300 hover:text-white disabled:text-zinc-500"
           >
             {zoom.toFixed(zoom % 1 === 0 ? 0 : 1)}x
           </button>
@@ -376,7 +420,7 @@ export function StudioTimeline({
         {/* Left Sticky Track Headers (V1 + A1..An) */}
         <div className="w-[216px] shrink-0 border-r border-zinc-800/90 bg-surface-1/80 flex flex-col">
           {/* Ruler corner cell */}
-          <div className="h-7 px-3 border-b border-zinc-800/80 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-zinc-500 shrink-0">
+          <div className="h-6 px-3 border-b border-zinc-800/80 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-zinc-500 shrink-0">
             <span>Tracks</span>
             <span className="tabular-nums text-zinc-400">
               {fmtPrecise(currentTime)}
@@ -384,7 +428,7 @@ export function StudioTimeline({
           </div>
 
           {/* V1 Video Track Header */}
-          <div className="h-[62px] px-3 border-b border-zinc-800/80 flex items-center justify-between gap-2 shrink-0">
+          <div className="h-[52px] px-3 border-b border-zinc-800/80 flex items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-2 min-w-0">
               <span className="px-1.5 py-0.5 rounded bg-accent/20 border border-accent/40 text-[10px] font-bold text-violet-300 shrink-0">
                 V1
@@ -420,14 +464,14 @@ export function StudioTimeline({
             return (
               <div
                 key={track.track_id}
-                className={`h-[56px] px-2.5 border-b border-zinc-800/70 flex flex-col justify-center gap-1 shrink-0 transition-opacity ${
+                className={`h-[46px] px-2.5 border-b border-zinc-800/70 flex flex-col justify-center gap-0.5 shrink-0 transition-opacity ${
                   muted ? "opacity-55" : ""
                 }`}
               >
                 <div className="flex items-center justify-between gap-1.5">
                   <div className="flex items-center gap-1.5 min-w-0">
                     <span
-                      className={`px-1.5 py-0.2 rounded border text-[9px] font-bold shrink-0 ${colors.badge}`}
+                      className={`px-1 py-0.2 rounded border text-[9px] font-bold shrink-0 ${colors.badge}`}
                     >
                       A{idx + 1}
                     </span>
@@ -444,7 +488,7 @@ export function StudioTimeline({
                       type="button"
                       onClick={() => onSoloTrack(track.track_id)}
                       title="Solo track"
-                      className="w-5 h-5 rounded bg-surface-0 hover:bg-surface-3 border border-zinc-800 text-[10px] font-bold text-zinc-400 hover:text-amber-300 flex items-center justify-center"
+                      className="w-4 h-4 rounded bg-surface-0 hover:bg-surface-3 border border-zinc-800 text-[9px] font-bold text-zinc-400 hover:text-amber-300 flex items-center justify-center"
                     >
                       S
                     </button>
@@ -452,16 +496,16 @@ export function StudioTimeline({
                       type="button"
                       onClick={() => onToggleMute(track.track_id)}
                       title={muted ? "Unmute track" : "Mute track"}
-                      className={`w-5 h-5 rounded border flex items-center justify-center ${
+                      className={`w-4 h-4 rounded border flex items-center justify-center ${
                         muted
                           ? "bg-rose-500/20 border-rose-500/40 text-rose-400"
                           : "bg-surface-0 hover:bg-surface-3 border-zinc-800 text-zinc-400 hover:text-white"
                       }`}
                     >
                       {muted ? (
-                        <VolumeX className="w-3 h-3" />
+                        <VolumeX className="w-2.5 h-2.5" />
                       ) : (
-                        <Volume2 className="w-3 h-3" />
+                        <Volume2 className="w-2.5 h-2.5" />
                       )}
                     </button>
                   </div>
@@ -483,7 +527,7 @@ export function StudioTimeline({
                     className="flex-1 clippy-slider"
                   />
                   <div
-                    className="w-10 h-1.5 rounded-full bg-zinc-900 border border-zinc-800 overflow-hidden shrink-0"
+                    className="w-9 h-1.5 rounded-full bg-zinc-900 border border-zinc-800 overflow-hidden shrink-0"
                     title="Live playback level"
                   >
                     <div
@@ -535,7 +579,7 @@ export function StudioTimeline({
                 setDrag("playhead");
                 onSeek(clientXToTime(e.clientX));
               }}
-              className="relative h-7 border-b border-zinc-800/80 bg-surface-1/40 cursor-pointer shrink-0"
+              className="relative h-6 border-b border-zinc-800/80 bg-surface-1/40 cursor-pointer shrink-0"
             >
               {ticks.map((t) => {
                 const pct = (t / safeDur) * 100;
@@ -544,7 +588,7 @@ export function StudioTimeline({
                   <div
                     key={t}
                     style={{ left: `${pct}%` }}
-                    className={`absolute top-1 flex flex-col items-center pointer-events-none ${
+                    className={`absolute top-0.5 flex flex-col items-center pointer-events-none ${
                       pct === 0
                         ? "translate-x-1 items-start"
                         : isLast
@@ -555,12 +599,11 @@ export function StudioTimeline({
                     <span className="text-[10px] font-medium text-zinc-500 tabular-nums leading-none">
                       {fmtRuler(t)}
                     </span>
-                    <span className="w-px h-1.5 bg-zinc-700 mt-1" />
+                    <span className="w-px h-1.5 bg-zinc-700 mt-0.5" />
                   </div>
                 );
               })}
 
-              {/* Clickable Bookmark Flags */}
               {bookmarks.map((bm, i) => {
                 const pct = Math.max(0, Math.min(100, (bm / safeDur) * 100));
                 return (
@@ -579,19 +622,19 @@ export function StudioTimeline({
                       onRemoveBookmark(i);
                     }}
                     title={`Bookmark at ${fmtPrecise(bm)} — click to jump, right-click to remove`}
-                    className="absolute bottom-0.5 -translate-x-1/2 z-20 w-3 h-3 rounded-full bg-amber-400 hover:scale-125 ring-2 ring-black/80 transition-transform"
+                    className="absolute bottom-0.5 -translate-x-1/2 z-20 w-2.5 h-2.5 rounded-full bg-amber-400 hover:scale-125 ring-2 ring-black/80 transition-transform"
                   />
                 );
               })}
             </div>
 
-            {/* V1 Video Filmstrip Lane + Segments + Cut Controls */}
+            {/* V1 Video Filmstrip Lane */}
             <div
               onMouseDown={(e) => {
                 setDrag("playhead");
                 onSeek(clientXToTime(e.clientX));
               }}
-              className="relative h-[62px] border-b border-zinc-800/80 cursor-pointer shrink-0"
+              className="relative h-[52px] border-b border-zinc-800/80 cursor-pointer shrink-0"
             >
               {filmstripUrl ? (
                 <div
@@ -606,7 +649,6 @@ export function StudioTimeline({
               )}
               <div className="absolute inset-0 bg-black/15 pointer-events-none" />
 
-              {/* Split segment overlays & per-segment Cut / Restore button */}
               {segments.length > 1 &&
                 segments.map((seg, idx) => {
                   const leftPct = (seg.start / safeDur) * 100;
@@ -707,12 +749,12 @@ export function StudioTimeline({
                     setDrag("playhead");
                     onSeek(clientXToTime(e.clientX));
                   }}
-                  className={`relative h-[56px] border-b border-zinc-800/70 bg-[#0b0b11] px-0.5 flex items-center cursor-pointer shrink-0 ${
+                  className={`relative h-[46px] border-b border-zinc-800/70 bg-[#0b0b11] px-0.5 flex items-center cursor-pointer shrink-0 ${
                     muted ? "opacity-35" : ""
                   }`}
                 >
                   {wf.length > 0 && !isSilent ? (
-                    <div className="w-full h-full flex items-center gap-[1.5px] py-2">
+                    <div className="w-full h-full flex items-center gap-[1.5px] py-1.5">
                       {wf.map((amp, idx) => {
                         const barPct = ((idx + 0.5) / wf.length) * 100;
                         const inSel = barPct >= startPct && barPct <= endPct;
@@ -744,7 +786,6 @@ export function StudioTimeline({
                     </div>
                   )}
 
-                  {/* Cut range shading across audio lanes */}
                   {cutRanges.map((c, idx) => {
                     const l = (c.start / safeDur) * 100;
                     const w = ((c.end - c.start) / safeDur) * 100;
@@ -764,17 +805,17 @@ export function StudioTimeline({
             {startPct > 0 && (
               <div
                 style={{ width: `${startPct}%` }}
-                className="absolute top-7 bottom-0 left-0 bg-black/65 pointer-events-none z-10"
+                className="absolute top-6 bottom-0 left-0 bg-black/65 pointer-events-none z-10"
               />
             )}
             {endPct < 100 && (
               <div
                 style={{ width: `${100 - endPct}%` }}
-                className="absolute top-7 bottom-0 right-0 bg-black/65 pointer-events-none z-10"
+                className="absolute top-6 bottom-0 right-0 bg-black/65 pointer-events-none z-10"
               />
             )}
 
-            {/* Continuous Vertical Playhead Needle spanning Ruler + V1 + A1..An */}
+            {/* Continuous Vertical Playhead Needle */}
             <div
               style={{ left: `${playheadPct}%` }}
               onMouseDown={(e) => {
@@ -783,7 +824,7 @@ export function StudioTimeline({
               }}
               className="absolute top-0 bottom-0 -translate-x-1/2 z-30 w-3 flex flex-col items-center cursor-ew-resize"
             >
-              <div className="w-3 h-3 rounded-full bg-white shadow-md shadow-black/80 ring-2 ring-accent shrink-0 mt-0.5" />
+              <div className="w-2.5 h-2.5 rounded-full bg-white shadow-md shadow-black/80 ring-2 ring-accent shrink-0 mt-0.5" />
               <div className="w-[2px] flex-1 bg-white/95 shadow-[0_0_8px_rgba(0,0,0,0.85)]" />
             </div>
           </div>

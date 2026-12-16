@@ -1,10 +1,11 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUpDown,
   Bell,
   BellOff,
   Check,
   CheckSquare,
+  Clock,
   Copy,
   Film,
   FolderOpen,
@@ -18,7 +19,6 @@ import {
   Star,
   Tag,
   Trash2,
-  Volume2,
   X,
 } from "lucide-react";
 import type { ClipRecord } from "../types";
@@ -28,6 +28,57 @@ import { Select } from "./Select";
 import { ConfirmModal } from "./ConfirmModal";
 
 type SortOption = "newest" | "oldest" | "largest" | "longest";
+
+const SESSION_GAP_MS = 45 * 60 * 1000; // 45 min gap starts a new visual gaming session
+
+function formatRelativeTime(iso: string, nowMs: number): string {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 45) return "Just now";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  if (days === 1) return "Yesterday";
+  if (days < 7) return `${days}d ago`;
+  const d = new Date(ts);
+  const sameYear = d.getFullYear() === new Date(nowMs).getFullYear();
+  return d.toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+    ...(sameYear ? {} : { year: "numeric" }),
+  });
+}
+
+function formatSessionWhen(iso: string, nowMs: number): string {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const d = new Date(ts);
+  const now = new Date(nowMs);
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const dayDiff = Math.round((startOfToday - startOfDay) / 86_400_000);
+  const timeStr = d.toLocaleTimeString(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  if (dayDiff === 0) return `Today, ${timeStr}`;
+  if (dayDiff === 1) return `Yesterday, ${timeStr}`;
+  const dateStr = d.toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+  });
+  return `${dateStr}, ${timeStr}`;
+}
+
+interface ClipSessionGroup {
+  id: string;
+  gameName: string;
+  startedAt: string;
+  clips: ClipRecord[];
+}
 
 interface ClipLibraryProps {
   clips: ClipRecord[];
@@ -86,6 +137,12 @@ export function ClipLibrary({
   const [tagModalClip, setTagModalClip] = useState<ClipRecord | null>(null);
   const [tagDraftInput, setTagDraftInput] = useState("");
   const [tagDraftList, setTagDraftList] = useState<string[]>([]);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const t = setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => clearInterval(t);
+  }, []);
 
   const baseClips = useMemo(
     () => (onlyFavorites ? clips.filter((c) => c.favorite) : clips),
@@ -150,6 +207,40 @@ export function ClipLibrary({
       }
     });
   }, [baseClips, selectedGame, selectedType, selectedTag, query, sortBy]);
+
+  const showSessions = sortBy === "newest" || sortBy === "oldest";
+
+  const sessions = useMemo<ClipSessionGroup[]>(() => {
+    if (!showSessions || filtered.length === 0) return [];
+    const groups: ClipSessionGroup[] = [];
+    for (const clip of filtered) {
+      const gameName = clip.game_name || "Desktop";
+      const ts = Date.parse(clip.created_at);
+      const prevGroup = groups[groups.length - 1];
+      if (prevGroup && prevGroup.gameName === gameName) {
+        const lastClip = prevGroup.clips[prevGroup.clips.length - 1];
+        const prevTs = Date.parse(lastClip.created_at);
+        if (
+          Number.isFinite(ts) &&
+          Number.isFinite(prevTs) &&
+          Math.abs(ts - prevTs) <= SESSION_GAP_MS
+        ) {
+          prevGroup.clips.push(clip);
+          if (ts < Date.parse(prevGroup.startedAt)) {
+            prevGroup.startedAt = clip.created_at;
+          }
+          continue;
+        }
+      }
+      groups.push({
+        id: `${gameName}-${clip.id}`,
+        gameName,
+        startedAt: clip.created_at,
+        clips: [clip],
+      });
+    }
+    return groups;
+  }, [filtered, showSessions]);
 
   const selectedBytes = useMemo(() => {
     const idSet = new Set(selectedIds);
@@ -548,7 +639,7 @@ export function ClipLibrary({
         </div>
       )}
 
-      {/* Grid */}
+      {/* Grid / Session-Grouped Grid */}
       <div className="flex-1 overflow-y-auto p-7">
         {filtered.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto">
@@ -567,14 +658,13 @@ export function ClipLibrary({
             </p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-5">
-            {filtered.map((clip) => {
-              const isolatedCount = clip.tracks.filter(
-                (t) => t.kind !== "mix"
-              ).length;
+          (() => {
+            const renderCard = (clip: ClipRecord) => {
               const isRenaming = renamingId === clip.id;
               const selectOrder = selectedIds.indexOf(clip.id);
               const isSelected = selectOrder >= 0;
+              const fullTimestamp = new Date(clip.created_at).toLocaleString();
+              const relativeTime = formatRelativeTime(clip.created_at, nowMs);
 
               return (
                 <div
@@ -658,12 +748,6 @@ export function ClipLibrary({
                           Montage
                         </span>
                       )}
-                      {isolatedCount > 1 && (
-                        <span className="px-1.5 py-0.5 rounded-md bg-accent/85 text-[11px] font-semibold text-white flex items-center gap-1">
-                          <Volume2 className="w-2.5 h-2.5" />
-                          {isolatedCount} tracks
-                        </span>
-                      )}
                     </div>
 
                     <button
@@ -684,11 +768,12 @@ export function ClipLibrary({
                     </button>
 
                     <div className="absolute bottom-2.5 left-2.5 right-2.5 flex items-center justify-between text-xs text-zinc-200 tabular-nums">
-                      <span className="px-2 py-0.5 rounded bg-black/70 font-medium">
+                      <span className="px-2 py-0.5 rounded-md bg-black/70 backdrop-blur-sm font-medium">
                         {clip.height}p{clip.fps} ·{" "}
                         {formatBytes(clip.file_size_bytes)}
                       </span>
-                      <span className="px-2 py-0.5 rounded bg-black/75 font-semibold">
+                      <span className="px-2 py-0.5 rounded-md bg-black/80 backdrop-blur-sm border border-white/10 font-semibold text-white flex items-center gap-1 shadow-sm">
+                        <Clock className="w-3 h-3 text-accent shrink-0" />
                         {formatDuration(clip.duration_secs)}
                       </span>
                     </div>
@@ -721,8 +806,11 @@ export function ClipLibrary({
                             {clip.title}
                           </div>
                         )}
-                        <div className="text-xs text-zinc-500 mt-0.5">
-                          {new Date(clip.created_at).toLocaleString()}
+                        <div
+                          title={fullTimestamp}
+                          className="text-xs text-zinc-500 mt-0.5 inline-block cursor-default"
+                        >
+                          {relativeTime}
                         </div>
                       </div>
 
@@ -771,8 +859,57 @@ export function ClipLibrary({
                   </div>
                 </div>
               );
-            })}
-          </div>
+            };
+
+            if (showSessions && sessions.length > 0) {
+              return (
+                <div className="space-y-7">
+                  {sessions.map((session) => (
+                    <section key={session.id} className="space-y-3.5">
+                      <div className="flex items-center gap-3">
+                        <div className="flex items-center gap-2 shrink-0">
+                          {gameIcons[session.gameName] ? (
+                            <img
+                              src={gameIcons[session.gameName]}
+                              alt=""
+                              className="w-4 h-4 rounded-[4px] object-contain shrink-0"
+                            />
+                          ) : (
+                            <Gamepad2 className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                          )}
+                          <span className="text-xs font-semibold text-zinc-200">
+                            {session.gameName}
+                          </span>
+                          <span className="text-xs text-zinc-600">·</span>
+                          <span
+                            title={new Date(session.startedAt).toLocaleString()}
+                            className="text-xs text-zinc-400"
+                          >
+                            {formatSessionWhen(session.startedAt, nowMs)}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full bg-surface-1 border border-zinc-800 text-[10px] font-semibold text-zinc-400 tabular-nums">
+                            {session.clips.length}{" "}
+                            {session.clips.length === 1 ? "clip" : "clips"}
+                          </span>
+                        </div>
+                        <div className="h-px flex-1 bg-gradient-to-r from-zinc-800/90 via-zinc-800/40 to-transparent" />
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-5">
+                        {session.clips.map(renderCard)}
+                      </div>
+                    </section>
+                  ))}
+                </div>
+              );
+            }
+
+            return (
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-5">
+                {filtered.map(renderCard)}
+              </div>
+            );
+          })()
         )}
       </div>
 

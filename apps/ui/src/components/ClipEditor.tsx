@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type MutableRefObject } from "react";
 import {
+  AlertTriangle,
   ArrowLeft,
   Captions,
   Copy,
@@ -10,7 +11,9 @@ import {
   Headphones,
   LayoutList,
   Loader2,
+  Maximize2,
   Mic,
+  Minimize2,
   Pause,
   Pencil,
   Play,
@@ -56,6 +59,32 @@ interface ClipEditorProps {
   onUpdated: () => void;
   onNotify: (msg: string) => void;
   onRequestDelete: (clip: ClipRecord) => void;
+  onEditorModeChange?: (active: boolean) => void;
+  onDirtyChange?: (dirty: boolean) => void;
+  saveActionRef?: MutableRefObject<(() => Promise<boolean>) | null>;
+}
+
+function serializeEditsState(e: ClipEdits, clipTitle: string): string {
+  const vols = Object.entries(e.track_volumes)
+    .filter(([, v]) => Math.abs(v - 1) > 0.001)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => [k, Number(v.toFixed(2))]);
+  const mutes = Object.entries(e.track_mutes)
+    .filter(([, v]) => Boolean(v))
+    .map(([k]) => k)
+    .sort();
+  const cuts = (e.cut_ranges ?? []).map((c) => [
+    Number(c.start.toFixed(2)),
+    Number(c.end.toFixed(2)),
+  ]);
+  return JSON.stringify({
+    t: clipTitle.trim(),
+    s: Number((e.trim_start ?? 0).toFixed(2)),
+    e: e.trim_end === null ? null : Number(e.trim_end.toFixed(2)),
+    v: vols,
+    m: mutes,
+    c: cuts,
+  });
 }
 
 interface TrackAudioNode {
@@ -113,8 +142,12 @@ export function ClipEditor({
   onUpdated,
   onNotify,
   onRequestDelete,
+  onEditorModeChange,
+  onDirtyChange,
+  saveActionRef,
 }: ClipEditorProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const videoContainerRef = useRef<HTMLDivElement | null>(null);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const trackNodesRef = useRef<Record<string, TrackAudioNode>>({});
@@ -128,6 +161,8 @@ export function ClipEditor({
   const [loadingTracks, setLoadingTracks] = useState(true);
   const [multiTrackReady, setMultiTrackReady] = useState(false);
   const [editorMode, setEditorMode] = useState(false);
+  const [dockHeight, setDockHeight] = useState<number | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [hideSilentMixer, setHideSilentMixer] = useState(false);
   const [bookmarks, setBookmarks] = useState<number[]>(() => [...(clip.bookmarks ?? [])]);
   const [splitPoints, setSplitPoints] = useState<number[]>([]);
@@ -143,6 +178,20 @@ export function ClipEditor({
     track_mutes: { ...clip.edits.track_mutes },
     cut_ranges: [...(clip.edits.cut_ranges ?? [])],
   }));
+
+  const [savedSnapshot, setSavedSnapshot] = useState<string>(() =>
+    serializeEditsState(
+      {
+        trim_start: clip.edits.trim_start ?? 0,
+        trim_end: clip.edits.trim_end ?? clip.duration_secs,
+        track_volumes: { ...clip.edits.track_volumes },
+        track_mutes: { ...clip.edits.track_mutes },
+        cut_ranges: [...(clip.edits.cut_ranges ?? [])],
+      },
+      clip.title
+    )
+  );
+  const [confirmUnsavedOpen, setConfirmUnsavedOpen] = useState(false);
 
   const [exportPreset, setExportPreset] =
     useState<ExportTargetSize>("original");
@@ -165,6 +214,51 @@ export function ClipEditor({
   useEffect(() => {
     setTitle(clip.title);
   }, [clip.title]);
+
+  useEffect(() => {
+    const initialEdits: ClipEdits = {
+      trim_start: clip.edits.trim_start ?? 0,
+      trim_end: clip.edits.trim_end ?? clip.duration_secs,
+      track_volumes: { ...clip.edits.track_volumes },
+      track_mutes: { ...clip.edits.track_mutes },
+      cut_ranges: [...(clip.edits.cut_ranges ?? [])],
+    };
+    setEdits(initialEdits);
+    setSavedSnapshot(serializeEditsState(initialEdits, clip.title));
+    setUndoStack([]);
+    setRedoStack([]);
+    setSplitPoints([]);
+  }, [clip.id]);
+
+  useEffect(() => {
+    onEditorModeChange?.(editorMode);
+  }, [editorMode, onEditorModeChange]);
+
+  useEffect(() => {
+    return () => {
+      onEditorModeChange?.(false);
+      onDirtyChange?.(false);
+      if (saveActionRef) saveActionRef.current = null;
+    };
+  }, [onEditorModeChange, onDirtyChange, saveActionRef]);
+
+  useEffect(() => {
+    const onFs = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener("fullscreenchange", onFs);
+    return () => document.removeEventListener("fullscreenchange", onFs);
+  }, []);
+
+  const toggleFullscreen = () => {
+    const el = videoContainerRef.current;
+    if (!el) return;
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    } else {
+      el.requestFullscreen().catch(() => {});
+    }
+  };
 
   useEffect(() => {
     setBookmarks([...(clip.bookmarks ?? [])]);
@@ -442,6 +536,15 @@ export function ClipEditor({
     }
     if (clean !== clip.title) {
       await api.renameClip(clip.id, clean);
+      setSavedSnapshot((prev) => {
+        try {
+          const parsed = JSON.parse(prev);
+          parsed.t = clean;
+          return JSON.stringify(parsed);
+        } catch {
+          return prev;
+        }
+      });
       onUpdated();
       onNotify("Clip renamed");
     }
@@ -557,15 +660,40 @@ export function ClipEditor({
     });
   };
 
-  const handleSaveEdits = async () => {
+  const isDirty = serializeEditsState(edits, title) !== savedSnapshot;
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  const handleSaveEdits = async (): Promise<boolean> => {
     setSaving(true);
     try {
       await commitTitle();
       await api.saveClipEdits(clip.id, edits);
+      setSavedSnapshot(serializeEditsState(edits, title.trim() || clip.title));
       onUpdated();
       onNotify("Edits saved");
+      return true;
+    } catch (e) {
+      onNotify(`Save failed: ${String(e)}`);
+      return false;
     } finally {
       setSaving(false);
+    }
+  };
+
+  useEffect(() => {
+    if (saveActionRef) {
+      saveActionRef.current = handleSaveEdits;
+    }
+  });
+
+  const handleRequestBack = () => {
+    if (isDirty) {
+      setConfirmUnsavedOpen(true);
+    } else {
+      onBack();
     }
   };
 
@@ -672,6 +800,33 @@ export function ClipEditor({
     });
   };
 
+  const startDockResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const initial = effectiveDockHeight;
+    const onMove = (ev: MouseEvent) => {
+      const delta = startY - ev.clientY;
+      const maxH = Math.max(320, Math.round(window.innerHeight * 0.62));
+      setDockHeight(Math.max(210, Math.min(maxH, initial + delta)));
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  // Auto-fit dock height so V1 + all A1..An tracks are visible with zero scrolling on 1440p+
+  const autoDockHeight = Math.max(
+    240,
+    Math.min(
+      Math.round((typeof window !== "undefined" ? window.innerHeight : 1080) * 0.46),
+      154 + displayTracks.length * 46
+    )
+  );
+  const effectiveDockHeight = dockHeight ?? autoDockHeight;
+
   return (
     <div className="h-full flex flex-col overflow-hidden bg-surface-0">
       {/* Header */}
@@ -679,7 +834,7 @@ export function ClipEditor({
         <div className="flex items-center gap-3 min-w-0 flex-1">
           <button
             type="button"
-            onClick={onBack}
+            onClick={handleRequestBack}
             className="p-2 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-800 text-zinc-300 hover:text-white transition-colors"
           >
             <ArrowLeft className="w-4 h-4" />
@@ -768,7 +923,7 @@ export function ClipEditor({
             type="button"
             disabled={saving}
             onClick={handleSaveEdits}
-            className="px-4 py-2 rounded-xl bg-accent hover:bg-accent-hover text-xs font-semibold text-white flex items-center gap-1.5 shadow-sm shadow-accent/25 transition-colors"
+            className="relative px-4 py-2 rounded-xl bg-accent hover:bg-accent-hover text-xs font-semibold text-white flex items-center gap-1.5 shadow-sm shadow-accent/25 transition-colors"
           >
             {saving ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -776,6 +931,12 @@ export function ClipEditor({
               <Save className="w-3.5 h-3.5" />
             )}
             Save
+            {!saving && isDirty && (
+              <span
+                title="Unsaved changes"
+                className="w-2 h-2 rounded-full bg-amber-300 shadow-[0_0_6px_rgba(252,211,77,0.9)]"
+              />
+            )}
           </button>
           <button
             type="button"
@@ -792,14 +953,19 @@ export function ClipEditor({
       <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
         <div
           className={`flex-1 min-h-0 overflow-hidden grid grid-cols-1 ${
-            editorMode ? "lg:grid-cols-[1fr_360px]" : "lg:grid-cols-[1fr_390px]"
+            editorMode ? "lg:grid-cols-[1fr_340px]" : "lg:grid-cols-[1fr_390px]"
           }`}
         >
           {/* Left: Video preview (+ compact trimmer in Quick View) */}
-          <div className={`flex flex-col min-h-0 ${editorMode ? "p-4 pb-3 gap-3" : "p-6 gap-4"} overflow-hidden`}>
+          <div className={`flex flex-col min-h-0 ${editorMode ? "p-3.5 pb-2.5 gap-2.5" : "p-6 gap-4"} overflow-hidden`}>
             <div
+              ref={videoContainerRef}
               onClick={togglePlay}
-              className="relative flex-1 min-h-[200px] rounded-2xl bg-black border border-zinc-800 overflow-hidden flex items-center justify-center cursor-pointer group"
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                toggleFullscreen();
+              }}
+              className="relative flex-1 min-h-[180px] rounded-2xl bg-black border border-zinc-800 overflow-hidden flex items-center justify-center cursor-pointer group"
             >
               <video
                 ref={videoRef}
@@ -809,13 +975,22 @@ export function ClipEditor({
                   const d = e.currentTarget.duration;
                   if (Number.isFinite(d) && d > 0) {
                     setDuration(d);
-                    setEdits((prev) => ({
-                      ...prev,
-                      trim_end:
+                    setEdits((prev) => {
+                      const nextEnd =
                         prev.trim_end === null
                           ? d
-                          : Math.min(prev.trim_end, d),
-                    }));
+                          : Math.min(prev.trim_end, d);
+                      if (nextEnd !== prev.trim_end) {
+                        const updated = { ...prev, trim_end: nextEnd };
+                        setSavedSnapshot((snap) =>
+                          snap === serializeEditsState(prev, title)
+                            ? serializeEditsState(updated, title)
+                            : snap
+                        );
+                        return updated;
+                      }
+                      return prev;
+                    });
                   }
                 }}
                 onTimeUpdate={handleTimeUpdate}
@@ -850,6 +1025,21 @@ export function ClipEditor({
                   </div>
                 </div>
               )}
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleFullscreen();
+                }}
+                title={isFullscreen ? "Exit fullscreen" : "Fullscreen preview (double-click video)"}
+                className="absolute bottom-3 right-3 p-2 rounded-lg bg-black/65 hover:bg-black/85 border border-white/15 text-zinc-200 hover:text-white opacity-0 group-hover:opacity-100 transition-opacity z-20"
+              >
+                {isFullscreen ? (
+                  <Minimize2 className="w-4 h-4" />
+                ) : (
+                  <Maximize2 className="w-4 h-4" />
+                )}
+              </button>
             </div>
 
             {/* Quick View Transport + Compact Filmstrip Timeline */}
@@ -928,277 +1118,351 @@ export function ClipEditor({
             )}
           </div>
 
-          {/* Right: Independently Scrollable Audio Mixer / Subtitles + ALWAYS-PINNED Export Card */}
-          <aside className="border-l border-zinc-900 bg-surface-1/60 p-4 flex flex-col gap-4 overflow-hidden min-h-0">
-            {/* Panel Tab Switcher */}
-            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-surface-0 border border-zinc-800/90 shrink-0">
-              <button
-                type="button"
-                onClick={() => setRightTab("audio")}
-                className={`py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
-                  rightTab === "audio"
-                    ? "bg-surface-2 text-white shadow-sm"
-                    : "text-zinc-400 hover:text-zinc-200"
-                }`}
-              >
-                <Sliders className="w-3.5 h-3.5 text-accent" />
-                Audio Mixer
-              </button>
-              <button
-                type="button"
-                onClick={() => setRightTab("subtitles")}
-                className={`py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
-                  rightTab === "subtitles"
-                    ? "bg-surface-2 text-white shadow-sm"
-                    : "text-zinc-400 hover:text-zinc-200"
-                }`}
-              >
-                <Captions className="w-3.5 h-3.5 text-accent" />
-                Subtitles
-                <span className="px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-500/35 text-[9px] font-bold uppercase tracking-wide text-amber-300">
-                  Beta
-                </span>
-                {subtitleWords.length > 0 && subtitleStyle.enabled && (
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                )}
-              </button>
-            </div>
-
-            {/* Scrollable Middle Content (never pushes Export off-screen!) */}
-            <div className="flex-1 min-h-0 overflow-y-auto pr-1 space-y-3">
-              {rightTab === "subtitles" ? (
-                <SubtitlePanel
-                  clipId={clip.id}
-                  tracks={clip.tracks}
-                  words={subtitleWords}
-                  style={subtitleStyle}
-                  onChangeWords={setSubtitleWords}
-                  onChangeStyle={setSubtitleStyle}
-                  onSeek={seekTo}
-                  onNotify={onNotify}
-                />
-              ) : (
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <Sliders className="w-4 h-4 text-accent" />
-                      <h2 className="font-brand-black text-sm text-white">
-                        Audio Mixer
-                      </h2>
-                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-surface-2 text-zinc-400 tabular-nums">
-                        {visibleMixerTracks.length}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {silentMixerIds.size > 0 &&
-                        silentMixerIds.size < displayTracks.length && (
-                          <button
-                            type="button"
-                            onClick={() => setHideSilentMixer((v) => !v)}
-                            className="text-[11px] font-medium text-zinc-400 hover:text-accent flex items-center gap-1 transition-colors"
-                            title="Hide tracks that recorded no audio"
-                          >
-                            {hideSilentMixer ? (
-                              <Eye className="w-3 h-3" />
-                            ) : (
-                              <EyeOff className="w-3 h-3" />
-                            )}
-                            {hideSilentMixer
-                              ? `+${silentMixerIds.size}`
-                              : `Hide ${silentMixerIds.size} silent`}
-                          </button>
-                        )}
-                      {loadingTracks ? (
-                        <span className="text-xs text-zinc-400 flex items-center gap-1">
-                          <Loader2 className="w-3 h-3 animate-spin" />
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmResetOpen(true)}
-                          className="text-xs font-medium text-zinc-400 hover:text-zinc-100 flex items-center gap-1 transition-colors"
-                          title="Reset trim and audio levels"
-                        >
-                          <RotateCcw className="w-3 h-3" />
-                          Reset
-                        </button>
-                      )}
-                    </div>
+          {/* Right: Independently Scrollable Inspector + ALWAYS-PINNED Export Card */}
+          <aside className="border-l border-zinc-900 bg-surface-1/60 p-4 flex flex-col gap-3.5 overflow-hidden min-h-0">
+            {editorMode ? (
+              <>
+                {/* Editor Mode Inspector: no duplicate track sliders (bottom timeline owns A1..An) */}
+                <div className="flex items-center justify-between gap-2 shrink-0">
+                  <div className="flex items-center gap-1.5">
+                    <Captions className="w-4 h-4 text-accent" />
+                    <span className="font-brand-black text-sm text-white">
+                      Inspector
+                    </span>
+                    <span className="px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-500/35 text-[9px] font-bold uppercase tracking-wide text-amber-300">
+                      Beta
+                    </span>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmResetOpen(true)}
+                    className="text-xs font-medium text-zinc-400 hover:text-zinc-100 flex items-center gap-1 transition-colors"
+                    title="Reset trim, cuts, and audio levels"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Reset
+                  </button>
+                </div>
 
-                  {/* Dedicated 1-click Discord / Voice Chat toggle */}
-                  {discordTracks.length > 0 ? (
-                    <div
-                      onClick={() => toggleAllDiscordTracks(!discordEnabled)}
-                      className={`rounded-xl px-3 py-2.5 border cursor-pointer flex items-center justify-between gap-3 transition-all ${
-                        discordEnabled
-                          ? "bg-sky-500/[0.10] border-sky-500/35"
-                          : "bg-surface-0/70 border-zinc-800/80 hover:border-zinc-700"
-                      }`}
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <div className="w-6 h-6 rounded-lg bg-sky-500/18 text-sky-400 flex items-center justify-center shrink-0">
-                          <Headphones className="w-3.5 h-3.5" />
+                {/* Quick 1-click Discord / Voice Chat toggle stays handy in Editor Mode */}
+                {discordTracks.length > 0 && (
+                  <div
+                    onClick={() => toggleAllDiscordTracks(!discordEnabled)}
+                    className={`rounded-xl px-3 py-2 border cursor-pointer flex items-center justify-between gap-3 transition-all shrink-0 ${
+                      discordEnabled
+                        ? "bg-sky-500/[0.10] border-sky-500/35"
+                        : "bg-surface-0/70 border-zinc-800/80 hover:border-zinc-700"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <div className="w-6 h-6 rounded-lg bg-sky-500/18 text-sky-400 flex items-center justify-center shrink-0">
+                        <Headphones className="w-3.5 h-3.5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-zinc-100 leading-tight">
+                          Discord / Voice Chat
                         </div>
-                        <div className="min-w-0">
-                          <div className="text-xs font-semibold text-zinc-100 leading-tight">
-                            Discord / Voice Chat
-                          </div>
-                          <div className="text-[10px] text-zinc-400 truncate">
-                            {discordEnabled
-                              ? "Included in clip audio"
-                              : "Muted from clip audio"}
-                          </div>
+                        <div className="text-[10px] text-zinc-400 truncate">
+                          {discordEnabled
+                            ? "Included in clip audio"
+                            : "Muted from clip audio"}
                         </div>
                       </div>
-                      <ToggleSwitch
-                        checked={discordEnabled}
-                        onChange={toggleAllDiscordTracks}
-                        ariaLabel="Toggle Discord and Voice Chat audio"
-                      />
                     </div>
+                    <ToggleSwitch
+                      checked={discordEnabled}
+                      onChange={toggleAllDiscordTracks}
+                      ariaLabel="Toggle Discord and Voice Chat audio"
+                    />
+                  </div>
+                )}
+
+                <div className="flex-1 min-h-0 overflow-y-auto pr-1">
+                  <SubtitlePanel
+                    clipId={clip.id}
+                    tracks={clip.tracks}
+                    words={subtitleWords}
+                    style={subtitleStyle}
+                    onChangeWords={setSubtitleWords}
+                    onChangeStyle={setSubtitleStyle}
+                    onSeek={seekTo}
+                    onNotify={onNotify}
+                  />
+                </div>
+              </>
+            ) : (
+              <>
+                {/* Panel Tab Switcher (Quick View) */}
+                <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-surface-0 border border-zinc-800/90 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setRightTab("audio")}
+                    className={`py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
+                      rightTab === "audio"
+                        ? "bg-surface-2 text-white shadow-sm"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    <Sliders className="w-3.5 h-3.5 text-accent" />
+                    Audio Mixer
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRightTab("subtitles")}
+                    className={`py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
+                      rightTab === "subtitles"
+                        ? "bg-surface-2 text-white shadow-sm"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    <Captions className="w-3.5 h-3.5 text-accent" />
+                    Subtitles
+                    <span className="px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-500/35 text-[9px] font-bold uppercase tracking-wide text-amber-300">
+                      Beta
+                    </span>
+                    {subtitleWords.length > 0 && subtitleStyle.enabled && (
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                    )}
+                  </button>
+                </div>
+
+                {/* Scrollable Middle Content (never pushes Export off-screen!) */}
+                <div className="flex-1 min-h-0 overflow-y-auto pr-1 space-y-3">
+                  {rightTab === "subtitles" ? (
+                    <SubtitlePanel
+                      clipId={clip.id}
+                      tracks={clip.tracks}
+                      words={subtitleWords}
+                      style={subtitleStyle}
+                      onChangeWords={setSubtitleWords}
+                      onChangeStyle={setSubtitleStyle}
+                      onSeek={seekTo}
+                      onNotify={onNotify}
+                    />
                   ) : (
-                    <div className="rounded-xl px-3 py-2 bg-surface-0/60 border border-zinc-800/70 text-[11px] text-zinc-400 flex items-center gap-2">
-                      <Headphones className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                      <span>
-                        Turn on{" "}
-                        <strong className="text-zinc-200">
-                          Isolate Discord
-                        </strong>{" "}
-                        in Settings → Audio to toggle Discord separately.
-                      </span>
-                    </div>
-                  )}
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Sliders className="w-4 h-4 text-accent" />
+                          <h2 className="font-brand-black text-sm text-white">
+                            Audio Mixer
+                          </h2>
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-surface-2 text-zinc-400 tabular-nums">
+                            {visibleMixerTracks.length}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          {silentMixerIds.size > 0 &&
+                            silentMixerIds.size < displayTracks.length && (
+                              <button
+                                type="button"
+                                onClick={() => setHideSilentMixer((v) => !v)}
+                                className="text-[11px] font-medium text-zinc-400 hover:text-accent flex items-center gap-1 transition-colors"
+                                title="Hide tracks that recorded no audio"
+                              >
+                                {hideSilentMixer ? (
+                                  <Eye className="w-3 h-3" />
+                                ) : (
+                                  <EyeOff className="w-3 h-3" />
+                                )}
+                                {hideSilentMixer
+                                  ? `+${silentMixerIds.size}`
+                                  : `Hide ${silentMixerIds.size} silent`}
+                              </button>
+                            )}
+                          {loadingTracks ? (
+                            <span className="text-xs text-zinc-400 flex items-center gap-1">
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmResetOpen(true)}
+                              className="text-xs font-medium text-zinc-400 hover:text-zinc-100 flex items-center gap-1 transition-colors"
+                              title="Reset trim and audio levels"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              Reset
+                            </button>
+                          )}
+                        </div>
+                      </div>
 
-                  <div className="space-y-2">
-                    {visibleMixerTracks.map((track) => {
-                      const muted = edits.track_mutes[track.track_id] ?? false;
-                      const vol = edits.track_volumes[track.track_id] ?? 1.0;
-                      const pct = Math.round(vol * 100);
-                      const { icon: Icon, color, bg } = trackAccent(track.kind);
-                      const { primary, secondary } = splitDeviceLabel(
-                        cleanTrackLabel(track.label)
-                      );
-                      const isSilent = silentMixerIds.has(track.track_id);
-                      const liveLvl = muted
-                        ? 0
-                        : Math.min(
-                            100,
-                            Math.round(
-                              Math.pow(
-                                Math.min(1, liveTrackLevels[track.track_id] ?? 0),
-                                0.65
-                              ) * 100
-                            )
-                          );
-
-                      return (
+                      {/* Dedicated 1-click Discord / Voice Chat toggle */}
+                      {discordTracks.length > 0 ? (
                         <div
-                          key={track.track_id}
-                          className={`rounded-xl p-2.5 border transition-all ${
-                            muted
-                              ? "bg-surface-0/70 border-zinc-800/70 opacity-60"
-                              : "bg-surface-2/80 border-zinc-800"
+                          onClick={() => toggleAllDiscordTracks(!discordEnabled)}
+                          className={`rounded-xl px-3 py-2.5 border cursor-pointer flex items-center justify-between gap-3 transition-all ${
+                            discordEnabled
+                              ? "bg-sky-500/[0.10] border-sky-500/35"
+                              : "bg-surface-0/70 border-zinc-800/80 hover:border-zinc-700"
                           }`}
                         >
-                          <div className="flex items-center justify-between gap-2 mb-2">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <div
-                                className={`w-6 h-6 rounded-lg ${bg} ${color} flex items-center justify-center shrink-0`}
-                              >
-                                <Icon className="w-3 h-3" />
+                          <div className="flex items-center gap-2 min-w-0">
+                            <div className="w-6 h-6 rounded-lg bg-sky-500/18 text-sky-400 flex items-center justify-center shrink-0">
+                              <Headphones className="w-3.5 h-3.5" />
+                            </div>
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-zinc-100 leading-tight">
+                                Discord / Voice Chat
                               </div>
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-1.5">
-                                  <span
-                                    title={track.label}
-                                    className="text-xs font-semibold text-zinc-100 truncate"
+                              <div className="text-[10px] text-zinc-400 truncate">
+                                {discordEnabled
+                                  ? "Included in clip audio"
+                                  : "Muted from clip audio"}
+                              </div>
+                            </div>
+                          </div>
+                          <ToggleSwitch
+                            checked={discordEnabled}
+                            onChange={toggleAllDiscordTracks}
+                            ariaLabel="Toggle Discord and Voice Chat audio"
+                          />
+                        </div>
+                      ) : (
+                        <div className="rounded-xl px-3 py-2 bg-surface-0/60 border border-zinc-800/70 text-[11px] text-zinc-400 flex items-center gap-2">
+                          <Headphones className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                          <span>
+                            Turn on{" "}
+                            <strong className="text-zinc-200">
+                              Isolate Discord
+                            </strong>{" "}
+                            in Settings → Audio to toggle Discord separately.
+                          </span>
+                        </div>
+                      )}
+
+                      <div className="space-y-2">
+                        {visibleMixerTracks.map((track) => {
+                          const muted = edits.track_mutes[track.track_id] ?? false;
+                          const vol = edits.track_volumes[track.track_id] ?? 1.0;
+                          const pct = Math.round(vol * 100);
+                          const { icon: Icon, color, bg } = trackAccent(track.kind);
+                          const { primary, secondary } = splitDeviceLabel(
+                            cleanTrackLabel(track.label)
+                          );
+                          const isSilent = silentMixerIds.has(track.track_id);
+                          const liveLvl = muted
+                            ? 0
+                            : Math.min(
+                                100,
+                                Math.round(
+                                  Math.pow(
+                                    Math.min(1, liveTrackLevels[track.track_id] ?? 0),
+                                    0.65
+                                  ) * 100
+                                )
+                              );
+
+                          return (
+                            <div
+                              key={track.track_id}
+                              className={`rounded-xl p-2.5 border transition-all ${
+                                muted
+                                  ? "bg-surface-0/70 border-zinc-800/70 opacity-60"
+                                  : "bg-surface-2/80 border-zinc-800"
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2 mb-2">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <div
+                                    className={`w-6 h-6 rounded-lg ${bg} ${color} flex items-center justify-center shrink-0`}
                                   >
-                                    {primary}
-                                  </span>
-                                  {isSilent && (
-                                    <span className="text-[9px] font-medium px-1 py-0.2 rounded bg-surface-0 text-zinc-500 shrink-0">
-                                      Silent
-                                    </span>
-                                  )}
+                                    <Icon className="w-3 h-3" />
+                                  </div>
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-1.5">
+                                      <span
+                                        title={track.label}
+                                        className="text-xs font-semibold text-zinc-100 truncate"
+                                      >
+                                        {primary}
+                                      </span>
+                                      {isSilent && (
+                                        <span className="text-[9px] font-medium px-1 py-0.2 rounded bg-surface-0 text-zinc-500 shrink-0">
+                                          Silent
+                                        </span>
+                                      )}
+                                    </div>
+                                    {secondary && (
+                                      <div className="text-[10px] text-zinc-500 truncate leading-tight">
+                                        {secondary}
+                                      </div>
+                                    )}
+                                  </div>
                                 </div>
-                                {secondary && (
-                                  <div className="text-[10px] text-zinc-500 truncate leading-tight">
-                                    {secondary}
+
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <span className="text-[10px] font-semibold text-zinc-400 tabular-nums w-8 text-right mr-0.5">
+                                    {muted ? "Off" : `${pct}%`}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => soloTrack(track.track_id)}
+                                    title="Solo this track"
+                                    className="px-1.5 py-0.5 rounded-md bg-surface-0 hover:bg-surface-3 border border-zinc-800 text-[10px] font-semibold text-zinc-400 hover:text-white transition-colors"
+                                  >
+                                    Solo
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleMute(track.track_id)}
+                                    title={muted ? "Unmute track" : "Mute track"}
+                                    className={`p-1 rounded-md border transition-colors ${
+                                      muted
+                                        ? "bg-rose-500/20 border-rose-500/40 text-rose-400"
+                                        : "bg-surface-0 hover:bg-surface-3 border-zinc-800 text-zinc-300"
+                                    }`}
+                                  >
+                                    {muted ? (
+                                      <VolumeX className="w-3 h-3" />
+                                    ) : (
+                                      <Volume2 className="w-3 h-3" />
+                                    )}
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="space-y-1.5">
+                                <input
+                                  type="range"
+                                  min={0}
+                                  max={2}
+                                  step={0.05}
+                                  value={muted ? 0 : vol}
+                                  onMouseDown={() => pushUndoSnapshot()}
+                                  onChange={(e) =>
+                                    setVolume(
+                                      track.track_id,
+                                      parseFloat(e.target.value)
+                                    )
+                                  }
+                                  className="w-full clippy-slider"
+                                />
+                                {playing && (
+                                  <div className="h-1 w-full rounded-full bg-zinc-900 overflow-hidden">
+                                    <div
+                                      className={`h-full transition-[width] duration-75 ${
+                                        liveLvl > 85
+                                          ? "bg-rose-400"
+                                          : liveLvl > 65
+                                            ? "bg-amber-400"
+                                            : "bg-emerald-400"
+                                      }`}
+                                      style={{ width: `${liveLvl}%` }}
+                                    />
                                   </div>
                                 )}
                               </div>
                             </div>
-
-                            <div className="flex items-center gap-1 shrink-0">
-                              <span className="text-[10px] font-semibold text-zinc-400 tabular-nums w-8 text-right mr-0.5">
-                                {muted ? "Off" : `${pct}%`}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => soloTrack(track.track_id)}
-                                title="Solo this track"
-                                className="px-1.5 py-0.5 rounded-md bg-surface-0 hover:bg-surface-3 border border-zinc-800 text-[10px] font-semibold text-zinc-400 hover:text-white transition-colors"
-                              >
-                                Solo
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => toggleMute(track.track_id)}
-                                title={muted ? "Unmute track" : "Mute track"}
-                                className={`p-1 rounded-md border transition-colors ${
-                                  muted
-                                    ? "bg-rose-500/20 border-rose-500/40 text-rose-400"
-                                    : "bg-surface-0 hover:bg-surface-3 border-zinc-800 text-zinc-300"
-                                }`}
-                              >
-                                {muted ? (
-                                  <VolumeX className="w-3 h-3" />
-                                ) : (
-                                  <Volume2 className="w-3 h-3" />
-                                )}
-                              </button>
-                            </div>
-                          </div>
-
-                          <div className="space-y-1.5">
-                            <input
-                              type="range"
-                              min={0}
-                              max={2}
-                              step={0.05}
-                              value={muted ? 0 : vol}
-                              onMouseDown={() => pushUndoSnapshot()}
-                              onChange={(e) =>
-                                setVolume(
-                                  track.track_id,
-                                  parseFloat(e.target.value)
-                                )
-                              }
-                              className="w-full clippy-slider"
-                            />
-                            {playing && (
-                              <div className="h-1 w-full rounded-full bg-zinc-900 overflow-hidden">
-                                <div
-                                  className={`h-full transition-[width] duration-75 ${
-                                    liveLvl > 85
-                                      ? "bg-rose-400"
-                                      : liveLvl > 65
-                                        ? "bg-amber-400"
-                                        : "bg-emerald-400"
-                                  }`}
-                                  style={{ width: `${liveLvl}%` }}
-                                />
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
+              </>
+            )}
 
             {/* Clean Export Section — Always Pinned at Bottom */}
             <div className="rounded-2xl bg-surface-2/80 border border-zinc-800 p-3.5 space-y-2.5 shrink-0">
@@ -1308,64 +1572,24 @@ export function ClipEditor({
 
         {/* Full-Width Bottom Multi-Track Studio Dock (Editor Mode) */}
         {editorMode && (
-          <section className="h-[320px] shrink-0 border-t border-zinc-800/90 bg-surface-1/90 px-5 py-3 flex flex-col gap-2.5 overflow-hidden">
-            {/* Compact Studio Transport Bar */}
-            <div className="flex items-center justify-between gap-3 shrink-0">
-              <div className="flex items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={togglePlay}
-                  className="w-8 h-8 rounded-lg bg-accent hover:bg-accent-hover text-white flex items-center justify-center shadow-sm shadow-accent/30"
-                >
-                  {playing ? (
-                    <Pause className="w-3.5 h-3.5" />
-                  ) : (
-                    <Play className="w-3.5 h-3.5 fill-white ml-0.5" />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={previewTrim}
-                  className="px-2.5 py-1.5 rounded-lg bg-surface-2 hover:bg-surface-3 border border-zinc-800 text-xs font-semibold text-zinc-200 flex items-center gap-1.5"
-                >
-                  <Play className="w-3 h-3 text-accent fill-accent" />
-                  Preview
-                </button>
-                <span className="text-xs font-medium text-zinc-200 tabular-nums">
-                  {formatDuration(currentTime)}{" "}
-                  <span className="text-zinc-500">
-                    / {formatDuration(duration)}
-                  </span>
-                </span>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <Select<number>
-                  className="w-24"
-                  value={speed}
-                  onChange={setSpeed}
-                  options={[
-                    { value: 0.25, label: "0.25x" },
-                    { value: 0.5, label: "0.5x" },
-                    { value: 1, label: "1x" },
-                    { value: 1.5, label: "1.5x" },
-                    { value: 2, label: "2x" },
-                  ]}
-                />
-                <div className="flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg bg-surface-2/90 border border-zinc-800">
-                  <Scissors className="w-3.5 h-3.5 text-accent" />
-                  <span className="text-zinc-400">Output:</span>
-                  <span className="font-semibold text-white tabular-nums">
-                    {(trimmedLen / speed).toFixed(1)}s
-                  </span>
-                </div>
-              </div>
+          <>
+            <div
+              onMouseDown={startDockResize}
+              title="Drag to resize timeline"
+              className="h-1.5 shrink-0 bg-zinc-900 hover:bg-accent/60 active:bg-accent cursor-ns-resize transition-colors flex items-center justify-center group"
+            >
+              <div className="w-10 h-0.5 rounded-full bg-zinc-700 group-hover:bg-white/70 transition-colors" />
             </div>
-
-            <div className="flex-1 min-h-0">
+            <section
+              style={{ height: `${effectiveDockHeight}px` }}
+              className="shrink-0 bg-surface-1/95 px-4 py-2.5 flex flex-col overflow-hidden"
+            >
               <StudioTimeline
                 duration={duration}
                 currentTime={currentTime}
+                playing={playing}
+                speed={speed}
+                trimmedLen={trimmedLen}
                 trimStart={trimStart}
                 trimEnd={trimEnd}
                 cutRanges={cutRanges}
@@ -1378,6 +1602,9 @@ export function ClipEditor({
                 trackMutes={edits.track_mutes}
                 bookmarks={bookmarks}
                 videoSpec={`${clip.height}p · ${clip.fps}fps`}
+                onTogglePlay={togglePlay}
+                onPreviewTrim={previewTrim}
+                onChangeSpeed={setSpeed}
                 onSeek={seekTo}
                 onTrimDragStart={() => pushUndoSnapshot()}
                 onChangeTrim={(start, end) =>
@@ -1398,10 +1625,68 @@ export function ClipEditor({
                 onChangeVolume={setVolume}
                 onVolumeDragStart={() => pushUndoSnapshot()}
               />
-            </div>
-          </section>
+            </section>
+          </>
         )}
       </div>
+
+      {/* Unsaved Edits Prompt when leaving clip */}
+      {confirmUnsavedOpen && (
+        <div
+          onClick={() => setConfirmUnsavedOpen(false)}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl bg-surface-1 border border-zinc-800 shadow-2xl p-6 space-y-5"
+          >
+            <div className="flex items-start gap-3.5">
+              <div className="w-10 h-10 rounded-xl bg-amber-500/15 text-amber-400 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="font-brand-black text-lg text-white">
+                  Unsaved changes
+                </h3>
+                <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
+                  You have unsaved trim, cut, or audio edits on this clip. Do you want to save them before leaving?
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmUnsavedOpen(false)}
+                className="px-3.5 py-2 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-800 text-xs font-semibold text-zinc-300 transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmUnsavedOpen(false);
+                  onBack();
+                }}
+                className="px-3.5 py-2 rounded-xl bg-rose-600/15 hover:bg-rose-600/25 border border-rose-500/35 text-xs font-semibold text-rose-300 transition-colors"
+              >
+                Discard
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const ok = await handleSaveEdits();
+                  setConfirmUnsavedOpen(false);
+                  if (ok) onBack();
+                }}
+                className="px-4 py-2 rounded-xl bg-accent hover:bg-accent-hover text-xs font-semibold text-white transition-colors shadow-sm shadow-accent/25"
+              >
+                Save & Leave
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <ConfirmModal
         open={confirmResetOpen}

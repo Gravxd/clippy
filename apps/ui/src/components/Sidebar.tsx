@@ -24,6 +24,7 @@ interface SidebarProps {
   clipCount: number;
   screenshotCount: number;
   favoriteCount: number;
+  collapsed?: boolean;
 }
 
 export function Sidebar({
@@ -34,6 +35,7 @@ export function Sidebar({
   clipCount,
   screenshotCount,
   favoriteCount,
+  collapsed = false,
 }: SidebarProps) {
   const navItems: {
     id: NavTab;
@@ -55,12 +57,18 @@ export function Sidebar({
   const settingsActive = activeTab === "settings";
 
   return (
-    <aside className="w-56 shrink-0 bg-surface-1 border-r border-zinc-900 flex flex-col justify-between p-3.5 select-none">
+    <aside
+      className={`${
+        collapsed ? "w-16 px-2" : "w-56 px-3.5"
+      } shrink-0 bg-surface-1 border-r border-zinc-900 flex flex-col justify-between py-3.5 select-none transition-[width] duration-200`}
+    >
       {/* Top: Library Navigation */}
       <div className="space-y-2 pt-1">
-        <div className="px-3 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-          Library
-        </div>
+        {!collapsed && (
+          <div className="px-3 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+            Library
+          </div>
+        )}
 
         <nav className="space-y-1">
           {navItems.map((item) => {
@@ -70,8 +78,11 @@ export function Sidebar({
               <button
                 key={item.id}
                 type="button"
+                title={collapsed ? item.label : undefined}
                 onClick={() => onSelectTab(item.id)}
-                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium transition-all ${
+                className={`w-full flex items-center ${
+                  collapsed ? "justify-center px-0" : "justify-between px-3"
+                } py-2.5 rounded-xl text-sm font-medium transition-all ${
                   active
                     ? "bg-accent-soft text-white font-semibold border border-accent/30"
                     : "text-zinc-400 hover:text-zinc-100 hover:bg-surface-2 border border-transparent"
@@ -81,9 +92,9 @@ export function Sidebar({
                   <Icon
                     className={`w-4 h-4 ${active ? "text-accent" : "text-zinc-500"}`}
                   />
-                  {item.label}
+                  {!collapsed && item.label}
                 </span>
-                {item.count !== undefined && (
+                {!collapsed && item.count !== undefined && (
                   <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-surface-0 text-zinc-400 tabular-nums">
                     {item.count}
                   </span>
@@ -94,13 +105,18 @@ export function Sidebar({
         </nav>
 
         <div className="pt-3 space-y-1">
-          <div className="px-3 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-            Integrations
-          </div>
+          {!collapsed && (
+            <div className="px-3 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+              Integrations
+            </div>
+          )}
           <button
             type="button"
+            title={collapsed ? "Plugins" : undefined}
             onClick={() => onSelectTab("plugins")}
-            className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium transition-all ${
+            className={`w-full flex items-center ${
+              collapsed ? "justify-center px-0" : "justify-between px-3"
+            } py-2.5 rounded-xl text-sm font-medium transition-all ${
               pluginsActive
                 ? "bg-accent-soft text-white font-semibold border border-accent/30"
                 : "text-zinc-400 hover:text-zinc-100 hover:bg-surface-2 border border-transparent"
@@ -110,7 +126,7 @@ export function Sidebar({
               <Puzzle
                 className={`w-4 h-4 ${pluginsActive ? "text-accent" : "text-zinc-500"}`}
               />
-              Plugins
+              {!collapsed && "Plugins"}
             </span>
           </button>
         </div>
@@ -118,7 +134,7 @@ export function Sidebar({
 
       {/* Bottom: Update status + Settings pinned cleanly */}
       <div className="space-y-2 pt-3 border-t border-zinc-900">
-        {updateState.state === "downloading" && (
+        {!collapsed && updateState.state === "downloading" && (
           <div className="rounded-xl bg-accent-soft border border-accent/35 px-3 py-2.5 space-y-1.5">
             <div className="flex items-center justify-between text-[11px] font-semibold text-zinc-100">
               <span className="flex items-center gap-1.5">
@@ -141,23 +157,35 @@ export function Sidebar({
         {updateState.state === "ready" && (
           <button
             type="button"
+            title={
+              collapsed
+                ? `Restart & Update to v${updateState.version}`
+                : undefined
+            }
             onClick={onInstallUpdate}
-            className="w-full rounded-xl bg-emerald-500/15 hover:bg-emerald-500/22 border border-emerald-500/40 px-3 py-2.5 text-left transition-colors"
+            className={`w-full rounded-xl bg-emerald-500/15 hover:bg-emerald-500/22 border border-emerald-500/40 ${
+              collapsed ? "py-2.5 flex justify-center" : "px-3 py-2.5 text-left"
+            } transition-colors`}
           >
             <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
               <ArrowDownCircle className="w-4 h-4 shrink-0" />
-              <span>Restart &amp; Update v{updateState.version}</span>
+              {!collapsed && <span>Restart &amp; Update v{updateState.version}</span>}
             </div>
-            <div className="text-[11px] text-emerald-400/75 mt-0.5 pl-6">
-              Ready — installs cleanly in seconds
-            </div>
+            {!collapsed && (
+              <div className="text-[11px] text-emerald-400/75 mt-0.5 pl-6">
+                Ready — installs cleanly in seconds
+              </div>
+            )}
           </button>
         )}
 
         <button
           type="button"
+          title={collapsed ? "Settings" : undefined}
           onClick={() => onSelectTab("settings")}
-          className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-medium transition-all ${
+          className={`w-full flex items-center ${
+            collapsed ? "justify-center px-0" : "gap-2.5 px-3"
+          } py-2.5 rounded-xl text-sm font-medium transition-all ${
             settingsActive
               ? "bg-accent-soft text-white font-semibold border border-accent/30"
               : "text-zinc-400 hover:text-zinc-100 hover:bg-surface-2 border border-transparent"
@@ -166,7 +194,7 @@ export function Sidebar({
           <Settings
             className={`w-4 h-4 ${settingsActive ? "text-accent" : "text-zinc-500"}`}
           />
-          Settings
+          {!collapsed && "Settings"}
         </button>
       </div>
     </aside>
