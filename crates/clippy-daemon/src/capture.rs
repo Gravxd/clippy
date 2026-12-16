@@ -1,7 +1,9 @@
 use crate::buffer::ReplayBuffer;
 use crate::encoder::{mf_hardware::MfHardwareEncoder, EncoderConfig, VideoEncoder};
+#[cfg(windows)]
+use crate::hdr::win_hdr::{detect_monitor_hdr, HdrToneMapper};
 use anyhow::{anyhow, Result};
-use clippy_core::config::CaptureSettings;
+use clippy_core::config::{CaptureSettings, Codec};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -16,6 +18,8 @@ pub struct CapturedFrameRgba {
 
 pub struct CaptureSessionHandle {
     pub encoder_name: String,
+    pub actual_codec: Codec,
+    pub hdr_active: bool,
     pub output_width: u32,
     pub output_height: u32,
     stop: Arc<AtomicBool>,
@@ -186,7 +190,8 @@ pub fn start_wgc_capture(
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
     use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
-    let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<(String, u32, u32)>>(1);
+    let (ready_tx, ready_rx) =
+        crossbeam_channel::bounded::<Result<(String, Codec, bool, u32, u32)>>(1);
     let (screenshot_req_tx, screenshot_req_rx): (
         Sender<Sender<Result<CapturedFrameRgba>>>,
         Receiver<Sender<Result<CapturedFrameRgba>>>,
@@ -209,6 +214,8 @@ pub fn start_wgc_capture(
             ID3D11Texture2D,
             ID3D11VideoProcessorOutputView,
             MfHardwareEncoder,
+            Option<HdrToneMapper>,
+            DirectXPixelFormat,
             i32,
             i32,
             u32,
@@ -250,11 +257,36 @@ pub fn start_wgc_capture(
                     GraphicsCaptureItem,
                     IGraphicsCaptureItemInterop,
                 >()?;
-                let item: GraphicsCaptureItem = if let Some(raw_hwnd) = target_hwnd {
-                    interop.CreateForWindow(HWND(raw_hwnd as *mut _))?
+                let (item, target_hmon): (GraphicsCaptureItem, windows::Win32::Graphics::Gdi::HMONITOR) =
+                    if let Some(raw_hwnd) = target_hwnd {
+                        let hwnd = HWND(raw_hwnd as *mut _);
+                        let hmon = windows::Win32::Graphics::Gdi::MonitorFromWindow(
+                            hwnd,
+                            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY,
+                        );
+                        (interop.CreateForWindow(hwnd)?, hmon)
+                    } else {
+                        let hmon = resolve_monitor_handle(settings.display_id.as_deref());
+                        (interop.CreateForMonitor(hmon)?, hmon)
+                    };
+
+                // Detect real Windows 11 DXGI HDR state for this monitor
+                let hdr_info = detect_monitor_hdr(&device, target_hmon);
+                let tone_mapper = if hdr_info.is_hdr && settings.hdr_tone_mapping {
+                    match HdrToneMapper::new(&device, hdr_info) {
+                        Ok(tm) => Some(tm),
+                        Err(e) => {
+                            warn!("HDR tone-mapper init failed (falling back to SDR capture): {e}");
+                            None
+                        }
+                    }
                 } else {
-                    let hmon = resolve_monitor_handle(settings.display_id.as_deref());
-                    interop.CreateForMonitor(hmon)?
+                    None
+                };
+                let pixel_format = if tone_mapper.is_some() {
+                    DirectXPixelFormat::R16G16B16A16Float
+                } else {
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized
                 };
 
                 let src_size = item.Size()?;
@@ -268,7 +300,7 @@ pub fn start_wgc_capture(
 
                 let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                     &winrt_device,
-                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    pixel_format,
                     2,
                     src_size,
                 )?;
@@ -316,13 +348,14 @@ pub fn start_wgc_capture(
                 session.StartCapture()?;
 
                 info!(
-                    "WGC capture active: {}x{} -> {}x{} @ {}fps ({})",
+                    "WGC capture active: {}x{} -> {}x{} @ {}fps ({}, hdr_tonemap={})",
                     src_w,
                     src_h,
                     out_w,
                     out_h,
                     settings.fps,
-                    encoder.name()
+                    encoder.name(),
+                    tone_mapper.is_some()
                 );
 
                 Ok((
@@ -339,6 +372,8 @@ pub fn start_wgc_capture(
                     nv12_tex,
                     out_view,
                     encoder,
+                    tone_mapper,
+                    pixel_format,
                     src_size.Width,
                     src_size.Height,
                     out_w,
@@ -361,13 +396,21 @@ pub fn start_wgc_capture(
             nv12_tex,
             mut out_view,
             mut encoder,
+            mut tone_mapper,
+            pixel_format,
             mut pool_w,
             mut pool_h,
             out_w,
             out_h,
         ) = match init_res {
             Ok(tuple) => {
-                let _ = ready_tx.send(Ok((tuple.12.name().to_string(), tuple.15, tuple.16)));
+                let _ = ready_tx.send(Ok((
+                    tuple.12.name().to_string(),
+                    tuple.12.codec(),
+                    tuple.13.is_some(),
+                    tuple.17,
+                    tuple.18,
+                )));
                 tuple
             }
             Err(e) => {
@@ -402,7 +445,7 @@ pub fn start_wgc_capture(
                         if frame_pool
                             .Recreate(
                                 &winrt_device,
-                                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                                pixel_format,
                                 2,
                                 content_size,
                             )
@@ -453,7 +496,23 @@ pub fn start_wgc_capture(
             }
 
             if !paused.load(Ordering::Relaxed) && !resized_this_tick {
-                if let Some((src_tex, cw, ch)) = &last_tex {
+                if let Some((raw_tex, cw, ch)) = &last_tex {
+                    // When capturing an HDR display (FP16 scRGB), run GPU HLSL tone-mapping into BGRA8 first
+                    let src_tex: ID3D11Texture2D = if let Some(ref mut tm) = tone_mapper {
+                        let mut rdesc = D3D11_TEXTURE2D_DESC::default();
+                        unsafe { raw_tex.GetDesc(&mut rdesc) };
+                        match tm.tone_map(&device, &context, raw_tex, rdesc.Width, rdesc.Height) {
+                            Ok(mapped) => mapped.clone(),
+                            Err(e) => {
+                                warn!("HDR tone-map frame error: {e}");
+                                raw_tex.clone()
+                            }
+                        }
+                    } else {
+                        raw_tex.clone()
+                    };
+                    let src_tex = &src_tex;
+
                     // Handle any on-demand screenshot grab cleanly via a temporary CPU-read staging texture
                     while let Ok(reply_tx) = screenshot_req_rx.try_recv() {
                         let shot_res = unsafe {
@@ -641,12 +700,14 @@ pub fn start_wgc_capture(
         info!("WGC capture stopped cleanly");
     });
 
-    let (encoder_name, output_width, output_height) = ready_rx
+    let (encoder_name, actual_codec, hdr_active, output_width, output_height) = ready_rx
         .recv_timeout(Duration::from_secs(5))
         .map_err(|_| anyhow!("WGC capture initialization timed out"))??;
 
     Ok(CaptureSessionHandle {
         encoder_name,
+        actual_codec,
+        hdr_active,
         output_width,
         output_height,
         stop,

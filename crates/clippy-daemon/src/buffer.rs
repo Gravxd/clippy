@@ -412,8 +412,28 @@ pub fn save_snapshot_to_clip(
     let raw_video = tmp_dir.join(format!("video.{video_ext}"));
     {
         let mut vf = File::create(&raw_video)?;
-        for pkt in &snapshot.video_packets {
-            vf.write_all(&pkt.data)?;
+        if codec == Codec::Av1 {
+            // Standard 32-byte On2 IVF header so FFmpeg muxes AV1 frames with exact timestamps & metadata
+            let frame_count = snapshot.video_packets.len() as u32;
+            vf.write_all(b"DKIF")?;
+            vf.write_all(&0u16.to_le_bytes())?; // version
+            vf.write_all(&32u16.to_le_bytes())?; // header length
+            vf.write_all(b"AV01")?; // FourCC
+            vf.write_all(&(width as u16).to_le_bytes())?;
+            vf.write_all(&(height as u16).to_le_bytes())?;
+            vf.write_all(&fps.max(1).to_le_bytes())?; // timebase den (fps)
+            vf.write_all(&1u32.to_le_bytes())?; // timebase num (1)
+            vf.write_all(&frame_count.to_le_bytes())?;
+            vf.write_all(&0u32.to_le_bytes())?; // reserved
+            for (idx, pkt) in snapshot.video_packets.iter().enumerate() {
+                vf.write_all(&(pkt.data.len() as u32).to_le_bytes())?;
+                vf.write_all(&(idx as u64).to_le_bytes())?;
+                vf.write_all(&pkt.data)?;
+            }
+        } else {
+            for pkt in &snapshot.video_packets {
+                vf.write_all(&pkt.data)?;
+            }
         }
     }
 
@@ -441,17 +461,28 @@ pub fn save_snapshot_to_clip(
     let rate = AUDIO_SAMPLE_RATE.to_string();
     let fps_str = fps.to_string();
 
-    let mut args: Vec<String> = vec![
-        "-y".into(),
-        "-fflags".into(),
-        "+genpts".into(),
-        "-r".into(),
-        fps_str,
-        "-f".into(),
-        video_fmt.into(),
-        "-i".into(),
-        raw_video.to_string_lossy().into(),
-        // Input 1 = Full Mix
+    let mut args: Vec<String> = vec!["-y".into()];
+    if codec == Codec::Av1 {
+        args.extend([
+            "-f".into(),
+            "ivf".into(),
+            "-i".into(),
+            raw_video.to_string_lossy().into(),
+        ]);
+    } else {
+        args.extend([
+            "-fflags".into(),
+            "+genpts".into(),
+            "-r".into(),
+            fps_str,
+            "-f".into(),
+            video_fmt.into(),
+            "-i".into(),
+            raw_video.to_string_lossy().into(),
+        ]);
+    }
+    // Input 1 = Full Mix
+    args.extend([
         "-f".into(),
         "s16le".into(),
         "-ar".into(),
@@ -460,7 +491,7 @@ pub fn save_snapshot_to_clip(
         "2".into(),
         "-i".into(),
         mix_path.to_string_lossy().into(),
-    ];
+    ]);
 
     // Inputs 2.. = each isolated track
     for (_, path) in &track_files {

@@ -11,6 +11,7 @@ import type {
   ExportOptions,
   ExportResult,
   ExtractedTrackFile,
+  HardwareCapabilities,
   ResourceEstimate,
   RunningApp,
   ScreenshotRecord,
@@ -25,6 +26,8 @@ export const api = {
   getStorageOverview: (clipsDir?: string) =>
     invoke<StorageOverview>("get_storage_overview", { clipsDir: clipsDir ?? null }),
   getDisplays: () => invoke<DisplayInfo[]>("get_displays"),
+  getHardwareCapabilities: () =>
+    invoke<HardwareCapabilities>("get_hardware_capabilities"),
   getAudioDevices: () => invoke<AudioDevice[]>("get_audio_devices"),
   getRunningApps: () => invoke<RunningApp[]>("get_running_apps"),
   listClips: () => invoke<ClipRecord[]>("list_clips"),
@@ -37,6 +40,8 @@ export const api = {
   deleteClip: (clipId: string) => invoke<boolean>("delete_clip", { clipId }),
   prepareClipFilmstrip: (clipId: string) =>
     invoke<string>("prepare_clip_filmstrip", { clipId }),
+  prepareClipWaveform: (clipId: string, bars?: number) =>
+    invoke<number[]>("prepare_clip_waveform", { clipId, bars: bars ?? 140 }),
   prepareClipAudioTracks: (clipId: string) =>
     invoke<ExtractedTrackFile[]>("prepare_clip_audio_tracks", { clipId }),
   exportClip: (clipId: string, edits: ClipEdits, options: ExportOptions) =>

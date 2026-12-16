@@ -3,10 +3,11 @@ mod updater;
 use clippy_core::audio_devices::{list_audio_devices, list_running_apps, AudioDevice, RunningApp};
 use clippy_core::config::{AppConfig, ResourceEstimate};
 use clippy_core::db::{ClipEdits, ClipRecord, ClippyDb, ScreenshotRecord};
+use clippy_core::hardware::{probe_hardware_capabilities, HardwareCapabilities};
 use clippy_core::ipc::{DaemonCommand, DaemonStatus, DAEMON_IPC_ADDR};
 use clippy_core::media::{
     copy_file_to_clipboard, export_edited_clip, extract_isolated_audio_tracks, generate_filmstrip,
-    stitch_clips, ExportOptions, ExportResult, ExtractedTrackFile,
+    generate_waveform_peaks, stitch_clips, ExportOptions, ExportResult, ExtractedTrackFile,
 };
 use clippy_core::storage::{dir_size_bytes, list_displays, list_drives, DisplayInfo, DriveInfo};
 use std::path::PathBuf;
@@ -114,6 +115,11 @@ fn get_displays() -> Result<Vec<DisplayInfo>, String> {
 }
 
 #[tauri::command]
+fn get_hardware_capabilities() -> HardwareCapabilities {
+    probe_hardware_capabilities()
+}
+
+#[tauri::command]
 fn get_audio_devices() -> Result<Vec<AudioDevice>, String> {
     list_audio_devices().map_err(|e| e.to_string())
 }
@@ -167,6 +173,21 @@ async fn prepare_clip_filmstrip(clip_id: String) -> Result<String, String> {
         let path = generate_filmstrip(&clip.id, &PathBuf::from(&clip.file_path), clip.duration_secs)
             .map_err(|e| e.to_string())?;
         Ok(path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn prepare_clip_waveform(clip_id: String, bars: Option<usize>) -> Result<Vec<f32>, String> {
+    tokio::task::spawn_blocking(move || {
+        let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+        let clip = db
+            .get_clip(&clip_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "clip not found".to_string())?;
+        generate_waveform_peaks(&clip.id, &PathBuf::from(&clip.file_path), bars.unwrap_or(160))
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -398,6 +419,7 @@ pub fn run() {
             estimate_resources,
             get_storage_overview,
             get_displays,
+            get_hardware_capabilities,
             get_audio_devices,
             get_running_apps,
             list_clips,
@@ -406,6 +428,7 @@ pub fn run() {
             toggle_favorite,
             delete_clip,
             prepare_clip_filmstrip,
+            prepare_clip_waveform,
             prepare_clip_audio_tracks,
             export_clip,
             list_screenshots,

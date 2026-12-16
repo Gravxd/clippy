@@ -16,6 +16,7 @@ export interface CaptureSettings {
   save_sound: boolean;
   show_clip_notification: boolean;
   display_id: string | null;
+  hdr_tone_mapping?: boolean;
 }
 
 export interface AudioSettings {
@@ -98,6 +99,16 @@ export interface DisplayInfo {
   width: number;
   height: number;
   is_primary: boolean;
+}
+
+export interface HardwareCapabilities {
+  h264: boolean;
+  hevc: boolean;
+  av1: boolean;
+  h264_name: string | null;
+  hevc_name: string | null;
+  av1_name: string | null;
+  hdr_display_active: boolean;
 }
 
 export interface DriveInfo {
@@ -236,6 +247,7 @@ export interface DaemonStatus {
   buffer_seconds_filled: number;
   buffer_ram_mb: number;
   encoder_name: string;
+  hdr_active?: boolean;
   last_clip_id: string | null;
   last_clip_at: string | null;
   last_screenshot_id: string | null;

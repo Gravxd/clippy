@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Gravxd/clippy/releases/latest">
-    <img alt="Download Clippy for Windows 11" src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20Download%20Clippy%20for%20Windows%2011-Latest%20Release-7C5CFF?style=for-the-badge" />
+  <a href="https://github.com/Gravxd/clippy/releases/latest/download/Clippy-Setup.exe">
+    <img alt="Download Clippy for Windows 11" src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20Download%20Clippy%20for%20Windows%2011-Clippy--Setup.exe-7C5CFF?style=for-the-badge" />
   </a>
 </p>
 
@@ -26,9 +26,9 @@
 
 ## Quick Download & Install
 
-1. Click **[Download Clippy for Windows 11](https://github.com/Gravxd/clippy/releases/latest)** and download `clippy-win64-*.zip`.
-2. Extract the zip and run **`clippy-ui.exe`** — the first-time setup wizard walks you through clip quality, storage drive, audio devices, and keybinds in under 30 seconds.
-3. Future updates check and apply automatically on startup.
+1. Click **[Download Clippy for Windows 11](https://github.com/Gravxd/clippy/releases/latest/download/Clippy-Setup.exe)** to download `Clippy-Setup.exe` directly — no zip files or extraction needed.
+2. Double-click **`Clippy-Setup.exe`** (installs quietly in seconds, no admin prompt required) and follow the quick 30-second setup wizard.
+3. Future updates download and apply automatically on startup.
 
 ---
 
@@ -50,8 +50,8 @@ The goal is simple: a fast, clean, performance-oriented alternative to heavier c
 
 ## Features
 
-- **Hardware-Accelerated GPU Capture** — Captures directly via Windows 11 Graphics Capture and hardware GPU scaling/encoding (NVIDIA NVENC / AMD AMF / Intel QSV) with Per-Monitor DPI awareness (full 1440p/4K downscaled cleanly to 720p/1080p/1440p with zero cropping).
-- **Multi-Track Audio Mixing** — Select one or multiple Output devices (e.g., Game + Chat/Discord outputs) and Input devices (Microphones), each recorded on its own isolated audio track alongside a universally playable full mix.
+- **Hardware-Accelerated GPU Capture (H.264, H.265 & AV1 + Auto HDR Tone-Mapping)** — Captures directly via Windows 11 Graphics Capture and hardware GPU scaling/encoding (NVIDIA NVENC / AMD AMF / Intel QSV), with real hardware AV1 support on RTX 40/50 / RX 7000+ / Arc GPUs, automatic DXGI HDR-to-SDR GPU tone-mapping, and Per-Monitor DPI awareness (full 1440p/4K downscaled cleanly to 720p/1080p/1440p with zero cropping).
+- **Multi-Track Audio Mixing & Timeline Waveforms** — Select one or multiple Output devices (e.g., Game + Chat/Discord outputs) and Input devices (Microphones), each recorded on its own isolated audio track alongside a universally playable full mix, with an integrated audio waveform right beneath the video filmstrip to spot loud moments instantly.
 - **Filmstrip Trim, Crop & Clip Stitching** — Drag either end of a 10-frame video filmstrip bar to trim, preview cleanly, rename clips inline (`Enter` to save), solo/mute/rebalance individual audio tracks in real time, crop for **9:16 Vertical (TikTok / Shorts / Reels)** or **1:1 Square**, stitch multiple clips into a montage, and export at original quality or compact sizes (`10 MB` / `25 MB` / `50 MB`) with 1-click clipboard file copy.
 - **Instant Replay, Long Recording & Screenshots** — Save your last `15s` up to `10m` with one keypress (or an optional **Xbox / XInput controller shortcut**), bind an optional **Hold / Tap Long Recording** hotkey for full sessions, or snap lossless PNGs into a dedicated **Screenshots** tab.
 - **Smart Game Detection & Per-Game Overrides** — Automatically detects Steam, Epic, Riot, FiveM, and fullscreen games (staying locked onto your game even when you alt-tab, and cleanly falling back to your chosen Desktop display when no game is running), with auto-generated game filter pills and per-game quality/duration overrides.

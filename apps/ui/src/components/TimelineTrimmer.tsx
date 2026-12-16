@@ -6,6 +6,7 @@ interface TimelineTrimmerProps {
   trimStart: number;
   trimEnd: number;
   filmstripUrl: string | null;
+  waveform?: number[];
   bookmarks: number[];
   onSeek: (time: number) => void;
   onChangeTrim: (start: number, end: number) => void;
@@ -35,6 +36,7 @@ export function TimelineTrimmer({
   trimStart,
   trimEnd,
   filmstripUrl,
+  waveform = [],
   bookmarks,
   onSeek,
   onChangeTrim,
@@ -139,31 +141,61 @@ export function TimelineTrimmer({
         })}
       </div>
 
-      {/* Filmstrip clip bar + trim handles */}
+      {/* Unified Filmstrip + Audio Waveform clip bar + trim handles */}
       <div
         ref={barRef}
         onMouseDown={(e) => {
           setDrag("playhead");
           onSeek(clientXToTime(e.clientX));
         }}
-        className="relative h-16 rounded-xl bg-surface-0 border border-zinc-800/90 overflow-visible cursor-pointer"
+        className="relative h-[88px] rounded-xl bg-surface-0 border border-zinc-800/90 overflow-visible cursor-pointer"
       >
-        {/* Inner clipped filmstrip & masks */}
-        <div className="absolute inset-0 rounded-xl overflow-hidden">
-          {filmstripUrl ? (
-            <div
-              className="w-full h-full bg-cover bg-center"
-              style={{
-                backgroundImage: `url("${filmstripUrl}")`,
-                backgroundSize: "100% 100%",
-              }}
-            />
-          ) : (
-            <div className="w-full h-full bg-gradient-to-r from-surface-2 via-surface-3/70 to-surface-2 animate-pulse" />
-          )}
+        {/* Inner clipped filmstrip, audio waveform lane & trim curtains */}
+        <div className="absolute inset-0 rounded-xl overflow-hidden flex flex-col">
+          {/* Top lane: Video Filmstrip */}
+          <div className="relative h-14 w-full shrink-0">
+            {filmstripUrl ? (
+              <div
+                className="w-full h-full bg-cover bg-center"
+                style={{
+                  backgroundImage: `url("${filmstripUrl}")`,
+                  backgroundSize: "100% 100%",
+                }}
+              />
+            ) : (
+              <div className="w-full h-full bg-gradient-to-r from-surface-2 via-surface-3/70 to-surface-2 animate-pulse" />
+            )}
+            <div className="absolute inset-0 bg-black/15 pointer-events-none" />
+          </div>
 
-          {/* Subtle dark vignette for legibility */}
-          <div className="absolute inset-0 bg-black/15 pointer-events-none" />
+          {/* Bottom lane: Audio Waveform Peaks */}
+          <div className="relative flex-1 w-full bg-[#0d0d12] border-t border-zinc-800/80 px-0.5 flex items-center">
+            {waveform.length > 0 ? (
+              <div className="w-full h-full flex items-center gap-[1.5px] py-1">
+                {waveform.map((amp, idx) => {
+                  const barPct = ((idx + 0.5) / waveform.length) * 100;
+                  const inSelection = barPct >= startPct && barPct <= endPct;
+                  const passed = barPct <= playheadPct;
+                  const heightPct = Math.max(12, Math.round(amp * 100));
+                  return (
+                    <div
+                      key={idx}
+                      style={{ height: `${heightPct}%` }}
+                      className={`flex-1 rounded-full transition-colors duration-75 ${
+                        !inSelection
+                          ? "bg-zinc-700/45"
+                          : passed
+                            ? "bg-violet-300"
+                            : "bg-accent/75"
+                      }`}
+                    />
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="w-full h-[2px] bg-zinc-800/70 rounded-full mx-2" />
+            )}
+          </div>
 
           {/* Trimmed-out left curtain */}
           {startPct > 0 && (
@@ -189,7 +221,7 @@ export function TimelineTrimmer({
                 key={`${bm}-${i}`}
                 style={{ left: `${pct}%` }}
                 title={`Bookmark at ${fmtPrecise(bm)}`}
-                className="absolute bottom-1.5 -translate-x-1/2 w-2 h-2 rounded-full bg-amber-400 ring-2 ring-black/60 pointer-events-none"
+                className="absolute top-[52px] -translate-x-1/2 w-2 h-2 rounded-full bg-amber-400 ring-2 ring-black/70 pointer-events-none"
               />
             );
           })}

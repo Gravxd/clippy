@@ -21,6 +21,7 @@ import type {
   DisplayInfo,
   DriveInfo,
   GameOverride,
+  HardwareCapabilities,
   ResourceEstimate,
   RunningApp,
   StorageOverview,
@@ -104,6 +105,7 @@ export function SettingsView({
   const [estimate, setEstimate] = useState<ResourceEstimate | null>(null);
   const [storage, setStorage] = useState<StorageOverview | null>(null);
   const [displays, setDisplays] = useState<DisplayInfo[]>([]);
+  const [hwCaps, setHwCaps] = useState<HardwareCapabilities | null>(null);
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [runningApps, setRunningApps] = useState<RunningApp[]>([]);
   const [newGameApp, setNewGameApp] = useState("");
@@ -131,6 +133,7 @@ export function SettingsView({
 
   useEffect(() => {
     api.getDisplays().then(setDisplays).catch(() => {});
+    api.getHardwareCapabilities().then(setHwCaps).catch(() => {});
     api.getAudioDevices().then(setDevices).catch(() => {});
     api.getRunningApps().then(setRunningApps).catch(() => {});
   }, []);
@@ -234,7 +237,7 @@ export function SettingsView({
           {/* CAPTURE */}
           {showSection("capture") &&
             matchesSearch(
-              "capture quality resolution fps bitrate format 720p 1080p duration length cursor sound notification alert display monitor desktop screen"
+              "capture quality resolution fps bitrate format 720p 1080p duration length cursor sound notification alert display monitor desktop screen av1 hevc hdr tone mapping"
             ) && (
               <section className="space-y-5">
                 <div className="text-center pb-2">
@@ -330,17 +333,28 @@ export function SettingsView({
                         {
                           value: "h264",
                           label: "H.264",
-                          hint: "Best compatibility",
+                          hint: "Best compatibility everywhere",
                         },
                         {
                           value: "hevc",
                           label: "H.265 / HEVC",
-                          hint: "Smaller files",
+                          hint: hwCaps && !hwCaps.hevc ? "Not supported on this GPU" : "Smaller files, sharp quality",
+                          disabled: hwCaps ? !hwCaps.hevc : false,
+                        },
+                        {
+                          value: "av1",
+                          label: "AV1",
+                          hint:
+                            hwCaps && !hwCaps.av1
+                              ? "Requires RTX 40/50, RX 7000+, or Intel Arc"
+                              : "Crispest quality & smallest files",
+                          disabled: hwCaps ? !hwCaps.av1 : false,
                         },
                       ]}
                     />
                     <p className="text-[11px] text-zinc-500 leading-snug">
-                      H.264 plays everywhere; H.265 cuts file size by ~35%.
+                      H.264 plays everywhere; H.265 &amp; AV1 keep clips crisp at
+                      much smaller file sizes.
                     </p>
                   </div>
                 </div>
@@ -485,6 +499,18 @@ export function SettingsView({
 
                 <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 divide-y divide-zinc-800/70">
                   {[
+                    {
+                      label: "Auto HDR Tone-Mapping",
+                      sub: hwCaps?.hdr_display_active
+                        ? "HDR display active — automatically converts HDR gameplay into accurate, vibrant colors"
+                        : "Automatically converts HDR gameplay into vibrant colors instead of washed-out footage",
+                      val: draft.capture.hdr_tone_mapping ?? true,
+                      onChange: (v: boolean) =>
+                        persist({
+                          ...draft,
+                          capture: { ...draft.capture, hdr_tone_mapping: v },
+                        }),
+                    },
                     {
                       label: "In-Game Clip Notification",
                       sub: "Show a subtle banner in the top-right when a clip saves",
