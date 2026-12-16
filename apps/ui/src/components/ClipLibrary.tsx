@@ -23,6 +23,7 @@ import { ContextMenu, type ContextMenuEntry } from "./ContextMenu";
 
 interface ClipLibraryProps {
   clips: ClipRecord[];
+  gameIcons?: Record<string, string>;
   onlyFavorites: boolean;
   saveHotkey: string;
   showNotifications: boolean;
@@ -37,6 +38,7 @@ interface ClipLibraryProps {
 
 export function ClipLibrary({
   clips,
+  gameIcons = {},
   onlyFavorites,
   saveHotkey,
   showNotifications,
@@ -268,7 +270,15 @@ export function ClipLibrary({
                     : "bg-surface-1 text-zinc-300 hover:text-white border border-zinc-800 hover:border-zinc-700"
                 }`}
               >
-                <Gamepad2 className="w-3 h-3 opacity-75" />
+                {gameIcons[game] ? (
+                  <img
+                    src={gameIcons[game]}
+                    alt=""
+                    className="w-3.5 h-3.5 rounded-[3px] object-contain shrink-0"
+                  />
+                ) : (
+                  <Gamepad2 className="w-3 h-3 opacity-75" />
+                )}
                 {game}
                 <span className="text-[11px] opacity-75">{count}</span>
               </button>
@@ -388,7 +398,14 @@ export function ClipLibrary({
                           {stitchOrder + 1}
                         </span>
                       )}
-                      <span className="px-2 py-0.5 rounded-md bg-black/70 backdrop-blur text-xs font-semibold text-zinc-100">
+                      <span className="px-2 py-0.5 rounded-md bg-black/70 backdrop-blur text-xs font-semibold text-zinc-100 flex items-center gap-1.5">
+                        {gameIcons[clip.game_name] && (
+                          <img
+                            src={gameIcons[clip.game_name]}
+                            alt=""
+                            className="w-3.5 h-3.5 rounded-[3px] object-contain shrink-0"
+                          />
+                        )}
                         {clip.game_name}
                       </span>
                       {isolatedCount > 1 && (

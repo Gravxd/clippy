@@ -3,6 +3,7 @@ mod updater;
 use clippy_core::audio_devices::{list_audio_devices, list_running_apps, AudioDevice, RunningApp};
 use clippy_core::config::{AppConfig, ResourceEstimate};
 use clippy_core::db::{ClipEdits, ClipRecord, ClippyDb, ScreenshotRecord};
+use clippy_core::game_icons::resolve_game_icons;
 use clippy_core::hardware::{probe_hardware_capabilities, HardwareCapabilities};
 use clippy_core::ipc::{DaemonCommand, DaemonStatus, DAEMON_IPC_ADDR};
 use clippy_core::media::{
@@ -131,6 +132,23 @@ fn get_audio_devices() -> Result<Vec<AudioDevice>, String> {
 #[tauri::command]
 fn get_running_apps() -> Result<Vec<RunningApp>, String> {
     list_running_apps().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_game_icons() -> Result<std::collections::HashMap<String, String>, String> {
+    let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    if let Ok(clips) = db.list_clips() {
+        for c in clips {
+            pairs.push((c.game_name, c.process_name));
+        }
+    }
+    if let Ok(shots) = db.list_screenshots() {
+        for s in shots {
+            pairs.push((s.game_name, s.process_name));
+        }
+    }
+    Ok(resolve_game_icons(&pairs))
 }
 
 #[tauri::command]
@@ -464,6 +482,7 @@ pub fn run() {
             get_hardware_capabilities,
             get_audio_devices,
             get_running_apps,
+            get_game_icons,
             list_clips,
             save_clip_edits,
             rename_clip,

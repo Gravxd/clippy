@@ -228,10 +228,13 @@ fn inspect_hwnd(hwnd: windows::Win32::Foundation::HWND, config: &AppConfig) -> O
             return None;
         }
 
+        let game_name = clean_game_title(&process_name, &window_title);
+        clippy_core::game_icons::extract_and_cache_game_icon(Path::new(&full_path), &game_name);
+
         Some(DetectedTarget {
             hwnd: hwnd.0 as isize,
             pid,
-            game_name: clean_game_title(&process_name, &window_title),
+            game_name,
             process_name,
         })
     }

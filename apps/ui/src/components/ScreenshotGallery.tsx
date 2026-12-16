@@ -16,6 +16,7 @@ import { ContextMenu, type ContextMenuEntry } from "./ContextMenu";
 
 interface ScreenshotGalleryProps {
   screenshots: ScreenshotRecord[];
+  gameIcons?: Record<string, string>;
   screenshotHotkey: string;
   onTakeNow: () => void;
   onRename: (shot: ScreenshotRecord, nextTitle: string) => void;
@@ -26,6 +27,7 @@ interface ScreenshotGalleryProps {
 
 export function ScreenshotGallery({
   screenshots,
+  gameIcons = {},
   screenshotHotkey,
   onTakeNow,
   onRename,
@@ -193,7 +195,15 @@ export function ScreenshotGallery({
                   : "bg-surface-1 text-zinc-300 hover:text-white border border-zinc-800"
               }`}
             >
-              <Gamepad2 className="w-3 h-3 opacity-75" />
+              {gameIcons[game] ? (
+                <img
+                  src={gameIcons[game]}
+                  alt=""
+                  className="w-3.5 h-3.5 rounded-[3px] object-contain shrink-0"
+                />
+              ) : (
+                <Gamepad2 className="w-3 h-3 opacity-75" />
+              )}
               {game}
               <span className="text-[11px] opacity-75">{count}</span>
             </button>

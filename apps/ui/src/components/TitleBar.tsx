@@ -8,6 +8,7 @@ import { formatDuration } from "../api";
 interface TitleBarProps {
   daemon?: DaemonStatus;
   config?: AppConfig | null;
+  gameIcons?: Record<string, string>;
   onSaveClipNow?: () => void;
   onTogglePause?: () => void;
   onStartDaemon?: () => void;
@@ -21,6 +22,7 @@ function shortLen(secs: number): string {
 export function TitleBar({
   daemon,
   config,
+  gameIcons = {},
   onSaveClipNow,
   onTogglePause,
   onStartDaemon,
@@ -108,6 +110,13 @@ export function TitleBar({
                           ? "Paused:"
                           : "Now Clipping:"}
                     </span>
+                    {daemon.active_game && gameIcons[daemon.active_game] && (
+                      <img
+                        src={gameIcons[daemon.active_game]}
+                        alt=""
+                        className="w-4 h-4 rounded-[3px] object-contain shrink-0"
+                      />
+                    )}
                     <span className="font-semibold text-zinc-100 truncate max-w-[180px]">
                       {daemon.active_game ?? "Desktop"}
                     </span>

@@ -43,6 +43,7 @@ export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("clips");
   const [clips, setClips] = useState<ClipRecord[]>([]);
   const [screenshots, setScreenshots] = useState<ScreenshotRecord[]>([]);
+  const [gameIcons, setGameIcons] = useState<Record<string, string>>({});
   const [selectedClip, setSelectedClip] = useState<ClipRecord | null>(null);
   const [pendingDelete, setPendingDelete] = useState<ClipRecord | null>(null);
   const [pendingDeleteShot, setPendingDeleteShot] =
@@ -75,12 +76,18 @@ export function App() {
 
   const refreshClips = useCallback(async () => {
     try {
-      const [clipList, shotList] = await Promise.all([
+      const [clipList, shotList, rawIcons] = await Promise.all([
         api.listClips(),
         api.listScreenshots().catch(() => [] as ScreenshotRecord[]),
+        api.getGameIcons().catch(() => ({} as Record<string, string>)),
       ]);
       setClips(clipList);
       setScreenshots(shotList);
+      const urls: Record<string, string> = {};
+      for (const [game, path] of Object.entries(rawIcons)) {
+        urls[game] = api.mediaUrl(path);
+      }
+      setGameIcons(urls);
       setSelectedClip((prev) =>
         prev ? clipList.find((c) => c.id === prev.id) ?? null : null
       );
@@ -252,6 +259,7 @@ export function App() {
       <TitleBar
         daemon={daemon}
         config={config}
+        gameIcons={gameIcons}
         onSaveClipNow={handleSaveClipNow}
         onTogglePause={handleTogglePause}
         onStartDaemon={handleStartDaemon}
@@ -280,6 +288,7 @@ export function App() {
         {selectedClip ? (
           <ClipEditor
             clip={selectedClip}
+            gameIconUrl={gameIcons[selectedClip.game_name] ?? null}
             onBack={() => setSelectedClip(null)}
             onUpdated={refreshClips}
             onNotify={notify}
@@ -302,6 +311,7 @@ export function App() {
         ) : activeTab === "screenshots" ? (
           <ScreenshotGallery
             screenshots={screenshots}
+            gameIcons={gameIcons}
             screenshotHotkey={config.hotkeys.take_screenshot ?? ""}
             onTakeNow={async () => {
               try {
@@ -329,6 +339,7 @@ export function App() {
         ) : (
           <ClipLibrary
             clips={clips}
+            gameIcons={gameIcons}
             onlyFavorites={activeTab === "favorites"}
             saveHotkey={config.hotkeys.save_clip}
             showNotifications={config.capture.show_clip_notification}

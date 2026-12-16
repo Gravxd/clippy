@@ -1,6 +1,7 @@
 pub mod audio_devices;
 pub mod config;
 pub mod db;
+pub mod game_icons;
 pub mod hardware;
 pub mod ipc;
 pub mod logging;

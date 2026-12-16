@@ -43,6 +43,7 @@ import {
 
 interface ClipEditorProps {
   clip: ClipRecord;
+  gameIconUrl?: string | null;
   onBack: () => void;
   onUpdated: () => void;
   onNotify: (msg: string) => void;
@@ -97,6 +98,7 @@ function trackAccent(kind: AudioTrackKind) {
 
 export function ClipEditor({
   clip,
+  gameIconUrl = null,
   onBack,
   onUpdated,
   onNotify,
@@ -523,7 +525,14 @@ export function ClipEditor({
             <Pencil className="w-3.5 h-3.5 text-zinc-500 group-hover:text-zinc-300 pointer-events-none absolute right-2.5 transition-colors" />
           </div>
 
-          <span className="px-2.5 py-1 rounded-lg bg-surface-2 border border-zinc-800 text-xs font-medium text-zinc-300 shrink-0">
+          <span className="px-2.5 py-1 rounded-lg bg-surface-2 border border-zinc-800 text-xs font-medium text-zinc-300 shrink-0 flex items-center gap-1.5">
+            {gameIconUrl && (
+              <img
+                src={gameIconUrl}
+                alt=""
+                className="w-4 h-4 rounded-[3px] object-contain shrink-0"
+              />
+            )}
             {clip.game_name} · {clip.height}p{clip.fps}
           </span>
         </div>

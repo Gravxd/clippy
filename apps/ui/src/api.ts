@@ -32,6 +32,7 @@ export const api = {
     invoke<HardwareCapabilities>("get_hardware_capabilities"),
   getAudioDevices: () => invoke<AudioDevice[]>("get_audio_devices"),
   getRunningApps: () => invoke<RunningApp[]>("get_running_apps"),
+  getGameIcons: () => invoke<Record<string, string>>("get_game_icons"),
   listClips: () => invoke<ClipRecord[]>("list_clips"),
   saveClipEdits: (clipId: string, edits: ClipEdits) =>
     invoke<void>("save_clip_edits", { clipId, edits }),
