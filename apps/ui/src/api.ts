@@ -66,6 +66,7 @@ export const api = {
     invoke<void>("send_daemon_command", { command: { type } }),
   startDaemon: () => invoke<boolean>("start_daemon"),
   getAppVersion: () => invoke<string>("get_app_version"),
+  openLogsFolder: () => invoke<string>("open_logs_folder"),
   getUpdateState: () => invoke<import("./types").UpdateState>("get_update_state"),
   checkForUpdates: () => invoke<void>("check_for_updates"),
   installUpdate: () => invoke<void>("install_update"),

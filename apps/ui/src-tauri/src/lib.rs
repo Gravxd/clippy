@@ -375,6 +375,17 @@ fn get_app_version() -> String {
 }
 
 #[tauri::command]
+fn open_logs_folder() -> Result<String, String> {
+    let dir = clippy_core::logging::logs_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(windows)]
+    {
+        let _ = Command::new("explorer.exe").arg(&dir).spawn();
+    }
+    Ok(dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
 fn get_update_state(updater: State<'_, Arc<UpdaterManager>>) -> UpdateState {
     updater.current_state()
 }
@@ -395,6 +406,8 @@ async fn install_update(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     use tauri::{LogicalSize, Manager};
+
+    clippy_core::logging::init_file_logging("clippy-ui");
 
     let updater_mgr = Arc::new(UpdaterManager::default());
     let updater_for_setup = updater_mgr.clone();
@@ -470,6 +483,7 @@ pub fn run() {
             send_daemon_command,
             start_daemon,
             get_app_version,
+            open_logs_folder,
             get_update_state,
             check_for_updates,
             install_update,

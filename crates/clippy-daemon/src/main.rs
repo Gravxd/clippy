@@ -148,12 +148,7 @@ fn main() -> Result<()> {
         handle
     };
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "clippy_daemon=info,clippy_core=info".into()),
-        )
-        .init();
+    clippy_core::logging::init_file_logging("clippy-background");
 
     let config = AppConfig::load_or_default()?;
     config.ensure_dirs()?;
