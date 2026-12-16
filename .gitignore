@@ -1,0 +1,8 @@
+/target
+node_modules
+apps/ui/dist
+apps/ui/src-tauri/target
+apps/ui/src-tauri/gen
+*.log
+.DS_Store
+Thumbs.db

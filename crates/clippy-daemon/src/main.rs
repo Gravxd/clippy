@@ -1,0 +1,480 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod audio;
+mod buffer;
+mod capture;
+mod encoder;
+mod game_detect;
+mod hotkeys;
+mod notify;
+mod tray;
+
+use anyhow::Result;
+use audio::{start_multi_track_audio, MultiTrackAudioHandle};
+use buffer::{save_snapshot_to_clip, ReplayBuffer};
+use capture::{start_wgc_capture, CaptureSessionHandle};
+use clippy_core::config::{AppConfig, CaptureMode};
+use clippy_core::ipc::{DaemonCommand, DaemonStatus, DAEMON_IPC_ADDR};
+use crossbeam_channel::unbounded;
+use game_detect::{detect_best_game_target, find_comms_root_pid};
+use hotkeys::{spawn_hotkey_thread, HotkeyAction};
+use notify::{play_clip_saved_chime, show_clip_saved_toast};
+use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tiny_http::{Header, Method, Response, Server};
+use tracing::{error, info, warn};
+use tray::{create_tray, launch_ui_executable, TrayAction};
+
+struct SharedState {
+    config: AppConfig,
+    status: DaemonStatus,
+    output_width: u32,
+    output_height: u32,
+}
+
+fn spawn_ipc_server(
+    state: Arc<Mutex<SharedState>>,
+    buffer: ReplayBuffer,
+    cmd_tx: crossbeam_channel::Sender<DaemonCommand>,
+    shutdown: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        let server = match Server::http(DAEMON_IPC_ADDR) {
+            Ok(s) => s,
+            Err(e) => {
+                error!("failed binding daemon IPC server on {DAEMON_IPC_ADDR}: {e}");
+                return;
+            }
+        };
+        info!("daemon IPC listening on http://{DAEMON_IPC_ADDR}");
+
+        let json_header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+
+        while !shutdown.load(Ordering::Relaxed) {
+            let Ok(Some(mut req)) = server.recv_timeout(Duration::from_millis(200)) else {
+                continue;
+            };
+
+            let url = req.url().to_string();
+            let method = req.method().clone();
+
+            match (method, url.as_str()) {
+                (Method::Get, "/health") => {
+                    let _ = req.respond(
+                        Response::from_string(r#"{"ok":true}"#).with_header(json_header.clone()),
+                    );
+                }
+                (Method::Get, "/status") => {
+                    let (secs, mb) = buffer.stats();
+                    let long_rec = buffer.is_long_recording();
+                    let mut st = state.lock().status.clone();
+                    st.buffer_seconds_filled = secs;
+                    st.buffer_ram_mb = mb;
+                    st.long_recording = long_rec.is_some();
+                    st.long_recording_secs = long_rec.unwrap_or(0.0);
+                    let body = serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string());
+                    let _ = req.respond(
+                        Response::from_string(body).with_header(json_header.clone()),
+                    );
+                }
+                (Method::Post, "/command") => {
+                    let mut raw = String::new();
+                    let _ = req.as_reader().read_to_string(&mut raw);
+                    match serde_json::from_str::<DaemonCommand>(&raw) {
+                        Ok(cmd) => {
+                            let _ = cmd_tx.send(cmd);
+                            let _ = req.respond(
+                                Response::from_string(r#"{"accepted":true}"#)
+                                    .with_header(json_header.clone()),
+                            );
+                        }
+                        Err(e) => {
+                            let _ = req.respond(
+                                Response::from_string(format!(r#"{{"error":"{e}"}}"#))
+                                    .with_status_code(400)
+                                    .with_header(json_header.clone()),
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    let _ = req.respond(Response::from_string("not found").with_status_code(404));
+                }
+            }
+        }
+    });
+}
+
+// Sound & toast live in notify.rs
+
+fn main() -> Result<()> {
+    // Critical for 1440p/4K monitors with Windows scaling (125%/150%):
+    // ensures WGC & Win32 return true physical pixels instead of zoomed virtualized coords.
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    // Ensure only one Clippy background daemon can run at a time
+    #[cfg(windows)]
+    let _single_instance_mutex = unsafe {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::Threading::CreateMutexW;
+
+        let name: Vec<u16> = OsStr::new("Local\\ClippyDaemonSingleInstance")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr())).ok();
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return Ok(());
+        }
+        handle
+    };
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "clippy_daemon=info,clippy_core=info".into()),
+        )
+        .init();
+
+    let config = AppConfig::load_or_default()?;
+    config.ensure_dirs()?;
+
+    let epoch = Instant::now();
+    let buffer = ReplayBuffer::new(config.capture.replay_duration_secs);
+    let paused = Arc::new(AtomicBool::new(false));
+    let mic_muted = Arc::new(AtomicBool::new(config.audio.mic_muted));
+    let shutdown = Arc::new(AtomicBool::new(false));
+
+    let shared = Arc::new(Mutex::new(SharedState {
+        config: config.clone(),
+        status: DaemonStatus {
+            running: true,
+            mic_muted: config.audio.mic_muted,
+            ..Default::default()
+        },
+        output_width: config.capture.resolution.dimensions().map(|d| d.0).unwrap_or(1280),
+        output_height: config.capture.resolution.dimensions().map(|d| d.1).unwrap_or(720),
+    }));
+
+    let (cmd_tx, cmd_rx) = unbounded::<DaemonCommand>();
+    let (hk_tx, hk_rx) = unbounded::<HotkeyAction>();
+    let (tray_tx, tray_rx) = unbounded::<TrayAction>();
+
+    spawn_ipc_server(shared.clone(), buffer.clone(), cmd_tx.clone(), shutdown.clone());
+
+    let mut hk_stop = Arc::new(AtomicBool::new(false));
+    let mut hk_handle = spawn_hotkey_thread(config.hotkeys.clone(), hk_tx.clone(), hk_stop.clone());
+    let _tray = create_tray(tray_tx);
+
+    let mut active_capture: Option<CaptureSessionHandle> = None;
+    let mut active_audio: Option<MultiTrackAudioHandle> = None;
+    let mut current_target_hwnd: Option<isize> = None;
+    let mut current_comms_pid: Option<u32> = None;
+
+    let mut last_scan = Instant::now() - Duration::from_secs(10);
+
+    info!("Clippy daemon started (720p60 / 30s default replay buffer ready)");
+
+    while !shutdown.load(Ordering::Relaxed) {
+        // Pump Win32 tray events on main thread
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+            };
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        // Convert hotkey / tray events into DaemonCommands
+        while let Ok(action) = hk_rx.try_recv() {
+            let cmd = match action {
+                HotkeyAction::SaveClip => DaemonCommand::SaveClip,
+                HotkeyAction::ToggleLongRecording => DaemonCommand::ToggleLongRecording,
+                HotkeyAction::BookmarkMoment => DaemonCommand::AddBookmark,
+            };
+            let _ = cmd_tx.send(cmd);
+        }
+        while let Ok(action) = tray_rx.try_recv() {
+            match action {
+                TrayAction::OpenUi => launch_ui_executable(),
+                TrayAction::SaveClip => {
+                    let _ = cmd_tx.send(DaemonCommand::SaveClip);
+                }
+                TrayAction::TogglePause => {
+                    let _ = cmd_tx.send(DaemonCommand::TogglePause);
+                }
+                TrayAction::Quit => {
+                    let _ = cmd_tx.send(DaemonCommand::Shutdown);
+                }
+            }
+        }
+
+        // Process pending commands
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                DaemonCommand::SaveClip => {
+                    let (cfg, game, proc_name, w, h) = {
+                        let s = shared.lock();
+                        (
+                            s.config.clone(),
+                            s.status
+                                .active_game
+                                .clone()
+                                .unwrap_or_else(|| "Desktop".to_string()),
+                            s.status
+                                .active_process
+                                .clone()
+                                .unwrap_or_else(|| "desktop".to_string()),
+                            s.output_width,
+                            s.output_height,
+                        )
+                    };
+                    if let Some(snapshot) = buffer.snapshot(cfg.capture.replay_duration_secs) {
+                        if cfg.capture.save_sound {
+                            play_clip_saved_chime();
+                        }
+                        if cfg.capture.show_clip_notification {
+                            show_clip_saved_toast(game.clone(), cfg.capture.replay_duration_secs);
+                        }
+                        let shared_c = shared.clone();
+                        std::thread::spawn(move || {
+                            match save_snapshot_to_clip(
+                                snapshot,
+                                &cfg,
+                                &game,
+                                &proc_name,
+                                w,
+                                h,
+                                cfg.capture.fps,
+                                cfg.capture.codec,
+                            ) {
+                                Ok(rec) => {
+                                    let mut s = shared_c.lock();
+                                    s.status.last_clip_id = Some(rec.id);
+                                    s.status.last_clip_at = Some(rec.created_at);
+                                    s.status.last_error = None;
+                                }
+                                Err(e) => {
+                                    error!("failed saving clip: {e}");
+                                    shared_c.lock().status.last_error = Some(e.to_string());
+                                }
+                            }
+                        });
+                    } else {
+                        warn!("SaveClip requested, but replay buffer has no keyframe yet");
+                    }
+                }
+                DaemonCommand::ToggleLongRecording => {
+                    let (cfg, game, proc_name, w, h) = {
+                        let s = shared.lock();
+                        (
+                            s.config.clone(),
+                            s.status
+                                .active_game
+                                .clone()
+                                .unwrap_or_else(|| "Desktop".to_string()),
+                            s.status
+                                .active_process
+                                .clone()
+                                .unwrap_or_else(|| "desktop".to_string()),
+                            s.output_width,
+                            s.output_height,
+                        )
+                    };
+                    if let Some(snapshot) = buffer.stop_long_recording_snapshot() {
+                        let dur = snapshot.duration_secs.round() as u32;
+                        if cfg.capture.save_sound {
+                            play_clip_saved_chime();
+                        }
+                        if cfg.capture.show_clip_notification {
+                            show_clip_saved_toast(game.clone(), dur);
+                        }
+                        let shared_c = shared.clone();
+                        std::thread::spawn(move || {
+                            match save_snapshot_to_clip(
+                                snapshot,
+                                &cfg,
+                                &game,
+                                &proc_name,
+                                w,
+                                h,
+                                cfg.capture.fps,
+                                cfg.capture.codec,
+                            ) {
+                                Ok(rec) => {
+                                    let mut s = shared_c.lock();
+                                    s.status.last_clip_id = Some(rec.id);
+                                    s.status.last_clip_at = Some(rec.created_at);
+                                    s.status.last_error = None;
+                                }
+                                Err(e) => {
+                                    error!("failed saving long recording: {e}");
+                                    shared_c.lock().status.last_error = Some(e.to_string());
+                                }
+                            }
+                        });
+                    } else {
+                        buffer.start_long_recording(epoch.elapsed().as_micros() as i64);
+                        if cfg.capture.save_sound {
+                            play_clip_saved_chime();
+                        }
+                        info!("started long recording");
+                    }
+                }
+                DaemonCommand::TogglePause => {
+                    let next = !paused.load(Ordering::Relaxed);
+                    paused.store(next, Ordering::Relaxed);
+                    shared.lock().status.paused = next;
+                    info!("recording paused = {next}");
+                }
+                DaemonCommand::ToggleMicMute => {
+                    let next = !mic_muted.load(Ordering::Relaxed);
+                    mic_muted.store(next, Ordering::Relaxed);
+                    shared.lock().status.mic_muted = next;
+                    info!("mic muted = {next}");
+                }
+                DaemonCommand::AddBookmark => {
+                    buffer.add_bookmark(epoch.elapsed().as_micros() as i64);
+                    info!("added timeline bookmark");
+                }
+                DaemonCommand::ReloadConfig => {
+                    if let Ok(new_cfg) = AppConfig::load_or_default() {
+                        let _ = new_cfg.ensure_dirs();
+                        buffer.set_duration_secs(new_cfg.capture.replay_duration_secs);
+                        mic_muted.store(new_cfg.audio.mic_muted, Ordering::Relaxed);
+
+                        // Re-register hotkeys
+                        hk_stop.store(true, Ordering::Relaxed);
+                        let _ = hk_handle.join();
+                        hk_stop = Arc::new(AtomicBool::new(false));
+                        hk_handle = spawn_hotkey_thread(
+                            new_cfg.hotkeys.clone(),
+                            hk_tx.clone(),
+                            hk_stop.clone(),
+                        );
+
+                        // Restart capture pipeline cleanly on next tick
+                        if let Some(c) = active_capture.take() {
+                            c.stop();
+                        }
+                        if let Some(a) = active_audio.take() {
+                            a.stop();
+                        }
+                        buffer.clear();
+                        current_target_hwnd = None;
+                        shared.lock().config = new_cfg;
+                        last_scan = Instant::now() - Duration::from_secs(10);
+                        info!("reloaded Clippy config");
+                    }
+                }
+                DaemonCommand::Shutdown => {
+                    info!("shutting down Clippy daemon");
+                    shutdown.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+
+        // Periodically inspect active game + comms app (Discord) and ensure capture is running
+        if last_scan.elapsed() >= Duration::from_secs(2) {
+            last_scan = Instant::now();
+            let cfg = shared.lock().config.clone();
+
+            let comms_pid = find_comms_root_pid(&cfg.audio.comms_apps);
+            let detected_game = detect_best_game_target(&cfg, current_target_hwnd);
+
+            let desired = match cfg.capture.capture_mode {
+                CaptureMode::PrimaryMonitor => Some((None, None, "Desktop".to_string(), "desktop".to_string())),
+                CaptureMode::ActiveGame => {
+                    if let Some(t) = detected_game {
+                        Some((Some(t.hwnd), Some(t.pid), t.game_name, t.process_name))
+                    } else {
+                        // No game running — keep desktop ready cleanly
+                        Some((None, None, "Desktop".to_string(), "desktop".to_string()))
+                    }
+                }
+            };
+
+            if let Some((target_hwnd, target_pid, game_name, proc_name)) = desired {
+                let needs_restart = active_capture.is_none()
+                    || target_hwnd != current_target_hwnd
+                    || comms_pid != current_comms_pid;
+
+                if needs_restart {
+                    if let Some(c) = active_capture.take() {
+                        c.stop();
+                    }
+                    if let Some(a) = active_audio.take() {
+                        a.stop();
+                    }
+                    buffer.clear();
+
+                    match start_wgc_capture(
+                        target_hwnd,
+                        cfg.capture.clone(),
+                        buffer.clone(),
+                        epoch,
+                        paused.clone(),
+                    ) {
+                        Ok(handle) => {
+                            let audio_handle = start_multi_track_audio(
+                                &cfg.audio,
+                                target_pid,
+                                comms_pid,
+                                buffer.clone(),
+                                epoch,
+                                mic_muted.clone(),
+                            );
+                            let mut s = shared.lock();
+                            s.output_width = handle.output_width;
+                            s.output_height = handle.output_height;
+                            s.status.capturing = true;
+                            s.status.encoder_name = handle.encoder_name.clone();
+                            s.status.active_game = Some(game_name);
+                            s.status.active_process = Some(proc_name);
+                            s.status.active_comms_pid = comms_pid;
+                            s.status.last_error = None;
+                            active_capture = Some(handle);
+                            active_audio = Some(audio_handle);
+                            current_target_hwnd = target_hwnd;
+                            current_comms_pid = comms_pid;
+                        }
+                        Err(e) => {
+                            warn!("could not start WGC capture: {e}");
+                            let mut s = shared.lock();
+                            s.status.capturing = false;
+                            s.status.last_error = Some(e.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    hk_stop.store(true, Ordering::Relaxed);
+    let _ = hk_handle.join();
+    if let Some(c) = active_capture.take() {
+        c.stop();
+    }
+    if let Some(a) = active_audio.take() {
+        a.stop();
+    }
+
+    Ok(())
+}

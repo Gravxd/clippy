@@ -1,0 +1,80 @@
+import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import type {
+  AppConfig,
+  AudioDevice,
+  ClipEdits,
+  ClipRecord,
+  DaemonStatus,
+  ExportOptions,
+  ExportResult,
+  ExtractedTrackFile,
+  ResourceEstimate,
+  RunningApp,
+  StorageOverview,
+} from "./types";
+
+export const api = {
+  getConfig: () => invoke<AppConfig>("get_config"),
+  saveConfig: (config: AppConfig) => invoke<AppConfig>("save_config", { config }),
+  estimateResources: (config: AppConfig) =>
+    invoke<ResourceEstimate>("estimate_resources", { config }),
+  getStorageOverview: (clipsDir?: string) =>
+    invoke<StorageOverview>("get_storage_overview", { clipsDir: clipsDir ?? null }),
+  getAudioDevices: () => invoke<AudioDevice[]>("get_audio_devices"),
+  getRunningApps: () => invoke<RunningApp[]>("get_running_apps"),
+  listClips: () => invoke<ClipRecord[]>("list_clips"),
+  saveClipEdits: (clipId: string, edits: ClipEdits) =>
+    invoke<void>("save_clip_edits", { clipId, edits }),
+  renameClip: (clipId: string, title: string) =>
+    invoke<void>("rename_clip", { clipId, title }),
+  toggleFavorite: (clipId: string, favorite: boolean) =>
+    invoke<void>("toggle_favorite", { clipId, favorite }),
+  deleteClip: (clipId: string) => invoke<boolean>("delete_clip", { clipId }),
+  prepareClipFilmstrip: (clipId: string) =>
+    invoke<string>("prepare_clip_filmstrip", { clipId }),
+  prepareClipAudioTracks: (clipId: string) =>
+    invoke<ExtractedTrackFile[]>("prepare_clip_audio_tracks", { clipId }),
+  exportClip: (clipId: string, edits: ClipEdits, options: ExportOptions) =>
+    invoke<ExportResult>("export_clip", { clipId, edits, options }),
+  copyClipToClipboard: (filePath: string) =>
+    invoke<void>("copy_clip_to_clipboard", { filePath }),
+  getDaemonStatus: () => invoke<DaemonStatus>("get_daemon_status"),
+  sendDaemonCommand: (type: string) =>
+    invoke<void>("send_daemon_command", { command: { type } }),
+  startDaemon: () => invoke<boolean>("start_daemon"),
+  getAppVersion: () => invoke<string>("get_app_version"),
+  getUpdateState: () => invoke<import("./types").UpdateState>("get_update_state"),
+  checkForUpdates: () => invoke<void>("check_for_updates"),
+  installUpdate: () => invoke<void>("install_update"),
+
+  pickFolder: async (defaultPath?: string): Promise<string | null> => {
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      defaultPath,
+      title: "Choose Clippy Storage Folder",
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
+  revealInExplorer: (path: string) => revealItemInDir(path),
+
+  mediaUrl: (filePath: string) => convertFileSrc(filePath),
+};
+
+export function formatBytes(bytes: number): string {
+  if (bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const idx = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  const val = bytes / Math.pow(1024, idx);
+  return `${val >= 100 ? val.toFixed(0) : val >= 10 ? val.toFixed(1) : val.toFixed(2)} ${units[idx]}`;
+}
+
+export function formatDuration(secs: number): string {
+  const s = Math.max(0, Math.floor(secs));
+  const mins = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${mins}:${rem.toString().padStart(2, "0")}`;
+}

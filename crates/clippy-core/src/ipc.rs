@@ -1,0 +1,58 @@
+use serde::{Deserialize, Serialize};
+
+pub const DAEMON_IPC_ADDR: &str = "127.0.0.1:47821";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub running: bool,
+    pub capturing: bool,
+    pub paused: bool,
+    #[serde(default)]
+    pub long_recording: bool,
+    #[serde(default)]
+    pub long_recording_secs: f64,
+    pub mic_muted: bool,
+    pub active_game: Option<String>,
+    pub active_process: Option<String>,
+    pub active_comms_pid: Option<u32>,
+    pub buffer_seconds_filled: f64,
+    pub buffer_ram_mb: f64,
+    pub encoder_name: String,
+    pub last_clip_id: Option<String>,
+    pub last_clip_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
+impl Default for DaemonStatus {
+    fn default() -> Self {
+        Self {
+            running: false,
+            capturing: false,
+            paused: false,
+            long_recording: false,
+            long_recording_secs: 0.0,
+            mic_muted: false,
+            active_game: None,
+            active_process: None,
+            active_comms_pid: None,
+            buffer_seconds_filled: 0.0,
+            buffer_ram_mb: 0.0,
+            encoder_name: "Offline".to_string(),
+            last_clip_id: None,
+            last_clip_at: None,
+            last_error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DaemonCommand {
+    SaveClip,
+    ToggleLongRecording,
+    TogglePause,
+    ToggleMicMute,
+    AddBookmark,
+    ReloadConfig,
+    Shutdown,
+}

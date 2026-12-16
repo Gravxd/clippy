@@ -1,0 +1,205 @@
+export type Resolution = "p720" | "p1080" | "p1440" | "native";
+export type Codec = "h264" | "hevc" | "av1";
+export type CaptureMode = "active_game" | "primary_monitor";
+export type QualityPreset = "compact" | "balanced" | "high" | "custom";
+
+export interface CaptureSettings {
+  preset: QualityPreset;
+  resolution: Resolution;
+  fps: number;
+  replay_duration_secs: number;
+  bitrate_kbps: number;
+  codec: Codec;
+  capture_cursor: boolean;
+  auto_record_games: boolean;
+  capture_mode: CaptureMode;
+  save_sound: boolean;
+  show_clip_notification: boolean;
+}
+
+export interface AudioSettings {
+  capture_game_track: boolean;
+  capture_comms_track: boolean;
+  comms_apps: string[];
+  capture_mic_track: boolean;
+  output_device_id: string | null;
+  mic_device_id: string | null;
+  output_device_ids: string[];
+  input_device_ids: string[];
+  device_gains: Record<string, number>;
+  game_gain: number;
+  comms_gain: number;
+  mic_gain: number;
+  mic_muted: boolean;
+}
+
+export type HotkeyTriggerMode = "tap" | "hold";
+
+export interface HotkeySettings {
+  save_clip: string;
+  toggle_mic_mute: string;
+  bookmark_moment: string;
+  long_recording: string;
+  long_recording_mode: HotkeyTriggerMode;
+}
+
+export interface StorageSettings {
+  clips_dir: string;
+  organize_by_game: boolean;
+  max_storage_gb: number | null;
+}
+
+export interface GameSettings {
+  ignored_executables: string[];
+  custom_game_executables: string[];
+}
+
+export interface AccessibilitySettings {
+  reduced_motion: boolean;
+  high_contrast: boolean;
+  text_scale: "normal" | "large" | "xl";
+}
+
+export interface AppConfig {
+  wizard_completed: boolean;
+  launch_on_startup: boolean;
+  start_minimized: boolean;
+  minimize_to_tray: boolean;
+  accessibility: AccessibilitySettings;
+  capture: CaptureSettings;
+  audio: AudioSettings;
+  hotkeys: HotkeySettings;
+  storage: StorageSettings;
+  games: GameSettings;
+}
+
+export interface ResourceEstimate {
+  ram_buffer_mb: number;
+  clip_file_mb: number;
+  audio_tracks: number;
+}
+
+export interface DriveInfo {
+  letter: string;
+  label: string;
+  mount_path: string;
+  total_bytes: number;
+  free_bytes: number;
+  used_bytes: number;
+  used_percent: number;
+  drive_type: string;
+}
+
+export interface StorageOverview {
+  drives: DriveInfo[];
+  clips_dir: string;
+  clippy_used_bytes: number;
+  clip_count: number;
+}
+
+export interface AudioDevice {
+  id: string;
+  name: string;
+  kind: "output" | "input";
+  is_default: boolean;
+}
+
+export interface RunningApp {
+  exe_name: string;
+  pid: number;
+}
+
+export type AudioTrackKind = "mix" | "game" | "comms" | "mic" | "app";
+
+export interface AudioTrackMeta {
+  id: string;
+  stream_index: number;
+  label: string;
+  kind: AudioTrackKind;
+  process_name: string | null;
+}
+
+export interface ClipEdits {
+  trim_start: number;
+  trim_end: number | null;
+  track_volumes: Record<string, number>;
+  track_mutes: Record<string, boolean>;
+}
+
+export interface ClipRecord {
+  id: string;
+  title: string;
+  game_name: string;
+  process_name: string;
+  file_path: string;
+  thumbnail_path: string | null;
+  created_at: string;
+  duration_secs: number;
+  file_size_bytes: number;
+  width: number;
+  height: number;
+  fps: number;
+  codec: string;
+  favorite: boolean;
+  tags: string[];
+  tracks: AudioTrackMeta[];
+  edits: ClipEdits;
+  bookmarks: number[];
+}
+
+export interface ExtractedTrackFile {
+  track_id: string;
+  label: string;
+  kind: AudioTrackKind;
+  file_path: string;
+}
+
+export type ExportTargetSize =
+  | "original"
+  | "discord10_mb"
+  | "discord25_mb"
+  | "discord50_mb";
+
+export interface ExportOptions {
+  target_size: ExportTargetSize;
+  copy_to_clipboard: boolean;
+  output_path: string | null;
+}
+
+export interface ExportResult {
+  output_path: string;
+  file_size_bytes: number;
+  copied_to_clipboard: boolean;
+}
+
+export type UpdateState =
+  | { state: "idle" }
+  | { state: "checking" }
+  | { state: "up_to_date"; current_version: string }
+  | { state: "available"; version: string; notes: string }
+  | {
+      state: "downloading";
+      version: string;
+      percent: number;
+      transferred: number;
+      total: number;
+    }
+  | { state: "ready"; version: string; notes: string }
+  | { state: "error"; message: string };
+export interface DaemonStatus {
+  running: boolean;
+  capturing: boolean;
+  paused: boolean;
+  long_recording: boolean;
+  long_recording_secs: number;
+  mic_muted: boolean;
+  active_game: string | null;
+  active_process: string | null;
+  active_comms_pid: number | null;
+  buffer_seconds_filled: number;
+  buffer_ram_mb: number;
+  encoder_name: string;
+  last_clip_id: string | null;
+  last_clip_at: string | null;
+  last_error: string | null;
+}
