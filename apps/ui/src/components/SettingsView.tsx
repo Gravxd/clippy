@@ -1081,8 +1081,8 @@ export function SettingsView({
 
                 <KeybindRecorder
                   label="Bookmark Moment"
-                  description="Drops a marker on your clip timeline"
-                  value={draft.hotkeys.bookmark_moment}
+                  description="Drops a marker on your clip timeline (unset by default)"
+                  value={draft.hotkeys.bookmark_moment ?? ""}
                   onChange={(bookmark_moment) =>
                     persist({
                       ...draft,

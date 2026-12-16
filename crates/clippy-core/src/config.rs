@@ -184,7 +184,7 @@ impl Default for HotkeySettings {
         Self {
             save_clip: "F8".to_string(),
             toggle_mic_mute: String::new(),
-            bookmark_moment: "F9".to_string(),
+            bookmark_moment: String::new(),
             long_recording: String::new(),
             long_recording_mode: HotkeyTriggerMode::Hold,
             take_screenshot: String::new(),
