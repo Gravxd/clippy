@@ -229,8 +229,18 @@ export function App() {
     }
   };
 
-  const handleTogglePause = () =>
-    api.sendDaemonCommand("toggle_pause").catch(() => {});
+  const handleTogglePause = async () => {
+    const prevPaused = daemon.paused;
+    // Optimistic instant feedback so Pause/Resume feels immediate with zero 1s poll lag
+    setDaemon((d) => ({ ...d, paused: !d.paused }));
+    try {
+      await api.sendDaemonCommand("toggle_pause");
+      const fresh = await api.getDaemonStatus().catch(() => null);
+      if (fresh) setDaemon(fresh);
+    } catch {
+      setDaemon((d) => ({ ...d, paused: prevPaused }));
+    }
+  };
 
   const handleStartDaemon = async () => {
     const started = await api.startDaemon().catch(() => false);

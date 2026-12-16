@@ -122,12 +122,16 @@ export function TitleBar({
                       onTogglePause();
                     }}
                     title={daemon.paused ? "Resume clipping" : "Pause clipping"}
-                    className="p-1.5 rounded-lg bg-surface-2/80 hover:bg-surface-3 border border-zinc-800 text-zinc-300 hover:text-white transition-colors"
+                    className={`p-1.5 rounded-lg border active:scale-90 transition-all duration-150 ${
+                      daemon.paused
+                        ? "bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 text-amber-300"
+                        : "bg-surface-2/80 hover:bg-surface-3 border-zinc-800 text-zinc-300 hover:text-white"
+                    }`}
                   >
                     {daemon.paused ? (
-                      <Play className="w-3 h-3 text-emerald-400 fill-emerald-400" />
+                      <Play className="w-3 h-3 text-emerald-400 fill-emerald-400 transition-transform duration-150" />
                     ) : (
-                      <Pause className="w-3 h-3" />
+                      <Pause className="w-3 h-3 transition-transform duration-150" />
                     )}
                   </button>
                 )}
