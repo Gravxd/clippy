@@ -100,8 +100,9 @@ pub fn init_file_logging(app_name: &str) {
         let writer = SharedLogFile {
             file: Arc::new(Mutex::new(file)),
         };
-        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| "clippy_daemon=info,clippy_core=info,clippy_ui=info".into());
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            "clippy_background=info,clippy_daemon=info,clippy_core=info,clippy_ui=info,clippy_ui_lib=info".into()
+        });
         let _ = tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_ansi(false)
@@ -110,8 +111,9 @@ pub fn init_file_logging(app_name: &str) {
     } else {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| "clippy_daemon=info,clippy_core=info,clippy_ui=info".into()),
+                tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                    "clippy_background=info,clippy_daemon=info,clippy_core=info,clippy_ui=info,clippy_ui_lib=info".into()
+                }),
             )
             .try_init();
     }
