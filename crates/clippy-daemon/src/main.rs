@@ -3,6 +3,7 @@
 mod audio;
 mod buffer;
 mod capture;
+mod discord_rpc;
 mod encoder;
 mod game_detect;
 mod gamepad;
@@ -15,6 +16,7 @@ use anyhow::Result;
 use audio::{start_multi_track_audio, MultiTrackAudioHandle};
 use buffer::{save_snapshot_to_clip, ReplayBuffer};
 use capture::{start_wgc_capture, CaptureSessionHandle};
+use discord_rpc::DiscordRpcHandle;
 use chrono::Local;
 use clippy_core::config::{AppConfig, CaptureMode, Codec};
 use clippy_core::db::{ClippyDb, ScreenshotRecord};
@@ -43,6 +45,92 @@ struct SharedState {
     output_width: u32,
     output_height: u32,
     active_codec: Codec,
+}
+
+struct AutoSessionState {
+    game_name: String,
+    process_name: String,
+    width: u32,
+    height: u32,
+    fps: u32,
+    codec: Codec,
+    part: u32,
+}
+
+fn spawn_session_part_save(
+    snapshot: buffer::ReplaySnapshot,
+    cfg: AppConfig,
+    session: &AutoSessionState,
+    is_final: bool,
+    shared: Arc<Mutex<SharedState>>,
+) -> std::thread::JoinHandle<()> {
+    let game = session.game_name.clone();
+    let proc_name = session.process_name.clone();
+    let w = session.width;
+    let h = session.height;
+    let fps = session.fps;
+    let codec = session.codec;
+    let part = session.part;
+
+    let dur = snapshot.duration_secs.round() as u32;
+    let title_override = if part > 1 || !is_final {
+        Some(format!(
+            "{game} — Part {part} · {}",
+            Local::now().format("%b %d %H:%M")
+        ))
+    } else {
+        None
+    };
+
+    if is_final {
+        if cfg.capture.save_sound {
+            play_clip_saved_chime(cfg.capture.save_sound_volume);
+        }
+        if cfg.capture.show_clip_notification {
+            let dur_label = if dur >= 60 {
+                format!("{}m {}s", dur / 60, dur % 60)
+            } else {
+                format!("{dur}s")
+            };
+            let detail = if part > 1 {
+                format!("{game} · Part {part} ({dur_label})")
+            } else {
+                format!("{game} · {dur_label}")
+            };
+            show_overlay_toast(
+                "Session Saved".to_string(),
+                detail,
+                cfg.capture.toast_position,
+            );
+        }
+    }
+
+    std::thread::spawn(move || {
+        match save_snapshot_to_clip(
+            snapshot,
+            &cfg,
+            &game,
+            &proc_name,
+            w,
+            h,
+            fps,
+            codec,
+            "recording",
+            title_override.as_deref(),
+        ) {
+            Ok(rec) => {
+                let mut s = shared.lock();
+                s.status.last_clip_id = Some(rec.id);
+                s.status.last_clip_at = Some(rec.created_at);
+                s.status.last_error = None;
+                info!("saved full-session part {part} for {game}");
+            }
+            Err(e) => {
+                error!("failed saving full-session part {part}: {e}");
+                shared.lock().status.last_error = Some(e.to_string());
+            }
+        }
+    })
 }
 
 fn spawn_ipc_server(
@@ -188,11 +276,14 @@ fn main() -> Result<()> {
         hk_stop.clone(),
     );
     let _tray = create_tray(tray_tx);
+    let discord_rpc = DiscordRpcHandle::spawn();
 
     let mut active_capture: Option<CaptureSessionHandle> = None;
     let mut active_audio: Option<MultiTrackAudioHandle> = None;
     let mut active_rec_indicator: Option<RecordingIndicatorHandle> = None;
+    let mut auto_session: Option<AutoSessionState> = None;
     let mut current_target_hwnd: Option<isize> = None;
+    let mut current_target_pid: Option<u32> = None;
     let mut current_comms_pid: Option<u32> = None;
     let mut current_excluded_pids: Vec<u32> = Vec::new();
 
@@ -284,6 +375,7 @@ fn main() -> Result<()> {
                                 eff_cap.fps,
                                 active_codec,
                                 "clip",
+                                None,
                             ) {
                                 Ok(rec) => {
                                     let mut s = shared_c.lock();
@@ -391,6 +483,7 @@ fn main() -> Result<()> {
                     };
                     let eff_cap = cfg.effective_capture_for_process(&proc_name);
                     if let Some(snapshot) = buffer.stop_long_recording_snapshot() {
+                        auto_session = None;
                         if let Some(ind) = active_rec_indicator.take() {
                             ind.stop();
                         }
@@ -422,6 +515,7 @@ fn main() -> Result<()> {
                                 eff_cap.fps,
                                 active_codec,
                                 "recording",
+                                None,
                             ) {
                                 Ok(rec) => {
                                     let mut s = shared_c.lock();
@@ -453,7 +547,17 @@ fn main() -> Result<()> {
                 DaemonCommand::TogglePause => {
                     let next = !paused.load(Ordering::Relaxed);
                     paused.store(next, Ordering::Relaxed);
-                    shared.lock().status.paused = next;
+                    {
+                        let mut s = shared.lock();
+                        s.status.paused = next;
+                        discord_rpc.update(
+                            s.config.discord_rich_presence,
+                            s.status.active_game.as_deref(),
+                            s.status.active_process.as_deref(),
+                            current_target_pid,
+                            next,
+                        );
+                    }
                     info!("recording paused = {next}");
                 }
                 DaemonCommand::ToggleMicMute => {
@@ -484,7 +588,21 @@ fn main() -> Result<()> {
                         mic_muted.store(new_cfg.audio.mic_muted, Ordering::Relaxed);
 
                         if hotkeys_changed {
-                            hk_stop.store(true, Ordering::Relaxed);
+                            // Flush any active full-session recording completely before exiting
+    if let Some(sess) = auto_session.take() {
+        if let Some(ind) = active_rec_indicator.take() {
+            ind.stop();
+        }
+        if let Some(snap) = buffer.stop_long_recording_snapshot() {
+            if snap.duration_secs >= 2.0 {
+                let cfg_snap = shared.lock().config.clone();
+                let handle = spawn_session_part_save(snap, cfg_snap, &sess, true, shared.clone());
+                let _ = handle.join();
+            }
+        }
+    }
+
+    hk_stop.store(true, Ordering::Relaxed);
                             let _ = hk_handle.join();
                             let _ = gp_handle.join();
                             hk_stop = Arc::new(AtomicBool::new(false));
@@ -500,11 +618,39 @@ fn main() -> Result<()> {
                             );
                         }
 
-                        shared.lock().config = new_cfg;
+                        {
+                            let mut s = shared.lock();
+                            s.config = new_cfg;
+                            discord_rpc.update(
+                                s.config.discord_rich_presence,
+                                s.status.active_game.as_deref(),
+                                s.status.active_process.as_deref(),
+                                current_target_pid,
+                                s.status.paused,
+                            );
+                        }
 
                         // Only restart GPU capture/audio when capture, audio, or game rules actually changed
                         // (UI-only changes like Accessibility, Startup, or Storage never interrupt recording)
                         if capture_changed || audio_changed || games_changed {
+                            // Flush any active full-session recording cleanly before restarting pipeline
+                            if let Some(sess) = auto_session.take() {
+                                if let Some(ind) = active_rec_indicator.take() {
+                                    ind.stop();
+                                }
+                                if let Some(snap) = buffer.stop_long_recording_snapshot() {
+                                    if snap.duration_secs >= 2.0 {
+                                        let cfg_snap = shared.lock().config.clone();
+                                        let _ = spawn_session_part_save(
+                                            snap,
+                                            cfg_snap,
+                                            &sess,
+                                            true,
+                                            shared.clone(),
+                                        );
+                                    }
+                                }
+                            }
                             if let Some(c) = active_capture.take() {
                                 c.stop();
                             }
@@ -550,6 +696,8 @@ fn main() -> Result<()> {
                 CaptureMode::ActiveGame => {
                     if let Some(t) = detected_game {
                         Some((Some(t.hwnd), Some(t.pid), t.game_name, t.process_name))
+                    } else if cfg.capture.only_capture_games {
+                        None
                     } else {
                         // No game running — keep desktop ready cleanly
                         Some((None, None, "Desktop".to_string(), "desktop".to_string()))
@@ -564,6 +712,28 @@ fn main() -> Result<()> {
                     || excluded_pids != current_excluded_pids;
 
                 if needs_restart {
+                    // If the game closed or switched while Full Session Recording was active,
+                    // flush the partial/final interval BEFORE clearing the buffer.
+                    let target_changed = target_hwnd != current_target_hwnd;
+                    if target_changed {
+                        if let Some(sess) = auto_session.take() {
+                            if let Some(ind) = active_rec_indicator.take() {
+                                ind.stop();
+                            }
+                            if let Some(snap) = buffer.stop_long_recording_snapshot() {
+                                if snap.duration_secs >= 2.0 {
+                                    let _ = spawn_session_part_save(
+                                        snap,
+                                        cfg.clone(),
+                                        &sess,
+                                        true,
+                                        shared.clone(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
                     if let Some(c) = active_capture.take() {
                         c.stop();
                     }
@@ -577,7 +747,7 @@ fn main() -> Result<()> {
 
                     match start_wgc_capture(
                         target_hwnd,
-                        eff_cap,
+                        eff_cap.clone(),
                         buffer.clone(),
                         epoch,
                         paused.clone(),
@@ -592,22 +762,59 @@ fn main() -> Result<()> {
                                 epoch,
                                 mic_muted.clone(),
                             );
+                            let out_w = handle.output_width;
+                            let out_h = handle.output_height;
+                            let out_codec = handle.actual_codec;
                             let mut s = shared.lock();
-                            s.output_width = handle.output_width;
-                            s.output_height = handle.output_height;
-                            s.active_codec = handle.actual_codec;
+                            s.output_width = out_w;
+                            s.output_height = out_h;
+                            s.active_codec = out_codec;
                             s.status.capturing = true;
                             s.status.encoder_name = handle.encoder_name.clone();
                             s.status.hdr_active = handle.hdr_active;
-                            s.status.active_game = Some(game_name);
-                            s.status.active_process = Some(proc_name);
+                            s.status.active_game = Some(game_name.clone());
+                            s.status.active_process = Some(proc_name.clone());
                             s.status.active_comms_pid = comms_pid;
                             s.status.last_error = None;
+                            discord_rpc.update(
+                                s.config.discord_rich_presence,
+                                Some(&game_name),
+                                Some(&proc_name),
+                                target_pid,
+                                s.status.paused,
+                            );
                             active_capture = Some(handle);
                             active_audio = Some(audio_handle);
                             current_target_hwnd = target_hwnd;
+                            current_target_pid = target_pid;
                             current_comms_pid = comms_pid;
                             current_excluded_pids = excluded_pids;
+
+                            // Auto-start Full Session Recording when a game launches
+                            if target_hwnd.is_some()
+                                && cfg.capture.full_session_recording
+                                && auto_session.is_none()
+                                && buffer.is_long_recording().is_none()
+                            {
+                                buffer.start_long_recording(epoch.elapsed().as_micros() as i64);
+                                if cfg.capture.show_recording_indicator {
+                                    if let Some(ind) = active_rec_indicator.take() {
+                                        ind.stop();
+                                    }
+                                    active_rec_indicator =
+                                        Some(spawn_recording_indicator(cfg.capture.toast_position));
+                                }
+                                auto_session = Some(AutoSessionState {
+                                    game_name: game_name.clone(),
+                                    process_name: proc_name.clone(),
+                                    width: out_w,
+                                    height: out_h,
+                                    fps: eff_cap.fps,
+                                    codec: out_codec,
+                                    part: 1,
+                                });
+                                info!("started full-session auto-recording for {game_name}");
+                            }
                         }
                         Err(e) => {
                             warn!("could not start WGC capture: {e}");
@@ -616,11 +823,91 @@ fn main() -> Result<()> {
                             s.status.last_error = Some(e.to_string());
                         }
                     }
+                } else if let Some(ref mut sess) = auto_session {
+                    // Check if current Full Session interval is ready to split & save
+                    let split_secs = (cfg.capture.full_session_split_mins.max(1) as f64) * 60.0;
+                    if let Some(elapsed_secs) = buffer.is_long_recording() {
+                        if elapsed_secs >= split_secs {
+                            let now_us = epoch.elapsed().as_micros() as i64;
+                            if let Some(snap) = buffer.rotate_long_recording_chunk(now_us) {
+                                let _ = spawn_session_part_save(
+                                    snap,
+                                    cfg.clone(),
+                                    sess,
+                                    false,
+                                    shared.clone(),
+                                );
+                                sess.part += 1;
+                            }
+                        }
+                    }
                 }
+            } else {
+                // Game closed while in game-only mode: flush any active full-session recording FIRST!
+                if let Some(sess) = auto_session.take() {
+                    if let Some(ind) = active_rec_indicator.take() {
+                        ind.stop();
+                    }
+                    if let Some(snap) = buffer.stop_long_recording_snapshot() {
+                        if snap.duration_secs >= 2.0 {
+                            let _ = spawn_session_part_save(
+                                snap,
+                                cfg.clone(),
+                                &sess,
+                                true,
+                                shared.clone(),
+                            );
+                        }
+                    }
+                }
+                // Game-only capture mode: stay completely idle (0% GPU) until a game launches
+                if active_capture.is_some() || active_audio.is_some() {
+                    if let Some(c) = active_capture.take() {
+                        c.stop();
+                    }
+                    if let Some(a) = active_audio.take() {
+                        a.stop();
+                    }
+                    buffer.clear();
+                    current_target_hwnd = None;
+                    current_target_pid = None;
+                    current_comms_pid = None;
+                    current_excluded_pids.clear();
+                    info!("game-only mode idle — capture stopped until a game launches");
+                }
+                let mut s = shared.lock();
+                if s.status.capturing || s.status.active_game.is_some() || s.status.last_error.is_some() {
+                    s.status.capturing = false;
+                    s.status.active_game = None;
+                    s.status.active_process = None;
+                    s.status.active_comms_pid = None;
+                    s.status.last_error = None;
+                }
+                discord_rpc.update(
+                    s.config.discord_rich_presence,
+                    None,
+                    None,
+                    None,
+                    s.status.paused,
+                );
             }
         }
 
         std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Flush any active full-session recording completely before exiting
+    if let Some(sess) = auto_session.take() {
+        if let Some(ind) = active_rec_indicator.take() {
+            ind.stop();
+        }
+        if let Some(snap) = buffer.stop_long_recording_snapshot() {
+            if snap.duration_secs >= 2.0 {
+                let cfg_snap = shared.lock().config.clone();
+                let handle = spawn_session_part_save(snap, cfg_snap, &sess, true, shared.clone());
+                let _ = handle.join();
+            }
+        }
     }
 
     hk_stop.store(true, Ordering::Relaxed);
@@ -632,6 +919,7 @@ fn main() -> Result<()> {
     if let Some(a) = active_audio.take() {
         a.stop();
     }
+    discord_rpc.stop();
 
     Ok(())
 }

@@ -178,6 +178,9 @@ fn parse_ptt_vk(spec: &str) -> Option<u16> {
         "F10" => Some(0x79),
         "F11" => Some(0x7A),
         "F12" => Some(0x7B),
+        "MOUSE3" | "MMB" | "MIDDLECLICK" => Some(0x04),
+        "MOUSE4" | "XBUTTON1" | "MOUSEBACK" => Some(0x05),
+        "MOUSE5" | "XBUTTON2" | "MOUSEFORWARD" => Some(0x06),
         s if s.len() == 1 => {
             let b = s.as_bytes()[0];
             if b.is_ascii_alphanumeric() {

@@ -28,11 +28,11 @@ struct ParsedBinding {
 fn parse_hotkey(spec: &str, mode: HotkeyTriggerMode, action: HotkeyAction) -> Option<ParsedBinding> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         VK_BACK, VK_DELETE, VK_END, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5,
-        VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_NEXT, VK_NUMPAD0, VK_NUMPAD1,
-        VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_NUMPAD5, VK_NUMPAD6, VK_NUMPAD7, VK_NUMPAD8,
-        VK_NUMPAD9, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
-        VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RETURN,
-        VK_SNAPSHOT, VK_SPACE, VK_TAB,
+        VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_LBUTTON, VK_MBUTTON, VK_NEXT,
+        VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_NUMPAD5, VK_NUMPAD6,
+        VK_NUMPAD7, VK_NUMPAD8, VK_NUMPAD9, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5,
+        VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE,
+        VK_PRIOR, VK_RBUTTON, VK_RETURN, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_XBUTTON1, VK_XBUTTON2,
     };
 
     let mut ctrl = false;
@@ -93,6 +93,11 @@ fn parse_hotkey(spec: &str, mode: HotkeyTriggerMode, action: HotkeyAction) -> Op
             "NUMPAD7" => vk = Some(VK_NUMPAD7.0),
             "NUMPAD8" => vk = Some(VK_NUMPAD8.0),
             "NUMPAD9" => vk = Some(VK_NUMPAD9.0),
+            "MOUSE1" | "LMB" | "LEFTCLICK" => vk = Some(VK_LBUTTON.0),
+            "MOUSE2" | "RMB" | "RIGHTCLICK" => vk = Some(VK_RBUTTON.0),
+            "MOUSE3" | "MMB" | "MIDDLECLICK" => vk = Some(VK_MBUTTON.0),
+            "MOUSE4" | "XBUTTON1" | "MOUSEBACK" => vk = Some(VK_XBUTTON1.0),
+            "MOUSE5" | "XBUTTON2" | "MOUSEFORWARD" => vk = Some(VK_XBUTTON2.0),
             s if s.len() == 1 => {
                 let ch = s.chars().next().unwrap();
                 if ch.is_ascii_alphanumeric() {
@@ -135,12 +140,15 @@ pub fn spawn_hotkey_thread(
         };
         use windows::Win32::UI::Input::{
             GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
-            RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEKEYBOARD,
+            RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
             PeekMessageW, RegisterClassW, SetWindowLongPtrW, GWLP_USERDATA, HWND_MESSAGE, MSG,
-            PM_REMOVE, RI_KEY_BREAK, WM_INPUT, WNDCLASSW,
+            PM_REMOVE, RI_KEY_BREAK, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP,
+            RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, RI_MOUSE_LEFT_BUTTON_DOWN,
+            RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP,
+            RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, WM_INPUT, WNDCLASSW,
         };
 
         struct HookState {
@@ -194,12 +202,47 @@ pub fn spawn_hotkey_thread(
             bindings.push(b);
         }
 
+        let has_mouse_binding = bindings.iter().any(|b| matches!(b.vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06));
+
         let mut state = Box::new(HookState {
             bindings,
             pressed_vks: HashSet::new(),
             hold_pending: HashMap::new(),
             tx,
         });
+
+        unsafe fn handle_vk_event(st: &mut HookState, vk: u16, is_up: bool) {
+            if is_up {
+                st.pressed_vks.remove(&vk);
+                st.hold_pending.remove(&vk);
+            } else if st.pressed_vks.insert(vk) {
+                let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                let win = ((GetAsyncKeyState(VK_LWIN.0 as i32) as u16
+                    | GetAsyncKeyState(VK_RWIN.0 as i32) as u16)
+                    & 0x8000)
+                    != 0;
+
+                for b in &st.bindings {
+                    if b.vk == vk
+                        && b.ctrl == ctrl
+                        && b.alt == alt
+                        && b.shift == shift
+                        && b.win == win
+                    {
+                        match b.mode {
+                            HotkeyTriggerMode::Tap => {
+                                let _ = st.tx.send(b.action);
+                            }
+                            HotkeyTriggerMode::Hold => {
+                                st.hold_pending.insert(vk, (Instant::now(), b.action));
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         unsafe extern "system" fn wnd_proc(
             hwnd: HWND,
@@ -235,35 +278,23 @@ pub fn spawn_hotkey_thread(
                                 let kb = raw.data.keyboard;
                                 let vk = kb.VKey;
                                 let is_up = (kb.Flags as u32 & RI_KEY_BREAK) != 0;
-
-                                if is_up {
-                                    st.pressed_vks.remove(&vk);
-                                    st.hold_pending.remove(&vk);
-                                } else if st.pressed_vks.insert(vk) {
-                                    let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                                    let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
-                                    let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                                    let win = ((GetAsyncKeyState(VK_LWIN.0 as i32) as u16
-                                        | GetAsyncKeyState(VK_RWIN.0 as i32) as u16)
-                                        & 0x8000)
-                                        != 0;
-
-                                    for b in &st.bindings {
-                                        if b.vk == vk
-                                            && b.ctrl == ctrl
-                                            && b.alt == alt
-                                            && b.shift == shift
-                                            && b.win == win
-                                        {
-                                            match b.mode {
-                                                HotkeyTriggerMode::Tap => {
-                                                    let _ = st.tx.send(b.action);
-                                                }
-                                                HotkeyTriggerMode::Hold => {
-                                                    st.hold_pending
-                                                        .insert(vk, (Instant::now(), b.action));
-                                                }
-                                            }
+                                handle_vk_event(st, vk, is_up);
+                            } else if raw.header.dwType == RIM_TYPEMOUSE.0 {
+                                let btn_flags = raw.data.mouse.Anonymous.Anonymous.usButtonFlags as u32;
+                                if btn_flags != 0 {
+                                    const MAP: [(u32, u32, u16); 5] = [
+                                        (RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, 0x01),
+                                        (RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, 0x02),
+                                        (RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP, 0x04),
+                                        (RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, 0x05),
+                                        (RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, 0x06),
+                                    ];
+                                    for (down, up, vk) in MAP {
+                                        if (btn_flags & down) != 0 {
+                                            handle_vk_event(st, vk, false);
+                                        }
+                                        if (btn_flags & up) != 0 {
+                                            handle_vk_event(st, vk, true);
                                         }
                                     }
                                 }
@@ -314,13 +345,21 @@ pub fn spawn_hotkey_thread(
                 &mut *state as *mut HookState as isize,
             );
 
-            let rid = [RAWINPUTDEVICE {
+            let mut rids = vec![RAWINPUTDEVICE {
                 usUsagePage: 0x01, // Generic Desktop Controls
                 usUsage: 0x06,     // Keyboard
                 dwFlags: RIDEV_INPUTSINK,
                 hwndTarget: hwnd,
             }];
-            if let Err(e) = RegisterRawInputDevices(&rid, std::mem::size_of::<RAWINPUTDEVICE>() as u32)
+            if has_mouse_binding {
+                rids.push(RAWINPUTDEVICE {
+                    usUsagePage: 0x01, // Generic Desktop Controls
+                    usUsage: 0x02,     // Mouse
+                    dwFlags: RIDEV_INPUTSINK,
+                    hwndTarget: hwnd,
+                });
+            }
+            if let Err(e) = RegisterRawInputDevices(&rids, std::mem::size_of::<RAWINPUTDEVICE>() as u32)
             {
                 warn!("RegisterRawInputDevices failed: {e}");
                 let _ = DestroyWindow(hwnd);
@@ -391,5 +430,15 @@ mod tests {
         assert_eq!(combo.vk, b'1' as u16);
 
         assert!(parse_hotkey("", HotkeyTriggerMode::Tap, HotkeyAction::BookmarkMoment).is_none());
+
+        let m4 = parse_hotkey("Mouse4", HotkeyTriggerMode::Tap, HotkeyAction::SaveClip)
+            .expect("Mouse4 should parse");
+        assert_eq!(m4.vk, 0x05);
+        assert!(!m4.ctrl && !m4.alt && !m4.shift && !m4.win);
+
+        let cm5 = parse_hotkey("Ctrl+Mouse5", HotkeyTriggerMode::Hold, HotkeyAction::ToggleLongRecording)
+            .expect("Ctrl+Mouse5 should parse");
+        assert!(cm5.ctrl);
+        assert_eq!(cm5.vk, 0x06);
     }
 }

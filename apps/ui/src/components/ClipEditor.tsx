@@ -21,6 +21,7 @@ import {
   RotateCcw,
   Save,
   Scissors,
+  Shield,
   Sliders,
   Trash2,
   Undo2,
@@ -35,6 +36,8 @@ import type {
   CutRange,
   ExportTargetSize,
   ExtractedTrackFile,
+  PrivacyBox,
+  PrivacyBoxStyle,
   SubtitleStyle,
   SubtitleWord,
 } from "../types";
@@ -50,6 +53,7 @@ import {
   SubtitleLiveOverlay,
   SubtitlePanel,
 } from "./SubtitlePanel";
+import { PrivacyBoxOverlay, PrivacyPanel } from "./PrivacyRedaction";
 
 interface ClipEditorProps {
   clip: ClipRecord;
@@ -82,6 +86,14 @@ function serializeEditsState(
     Number(c.start.toFixed(2)),
     Number(c.end.toFixed(2)),
   ]);
+  const pboxes = (e.privacy_boxes ?? []).map((b) => [
+    b.id,
+    Number(b.x.toFixed(3)),
+    Number(b.y.toFixed(3)),
+    Number(b.w.toFixed(3)),
+    Number(b.h.toFixed(3)),
+    b.style,
+  ]);
   const subs =
     subWords.length > 0
       ? {
@@ -100,6 +112,7 @@ function serializeEditsState(
     v: vols,
     m: mutes,
     c: cuts,
+    pb: pboxes,
     sub: subs,
   });
 }
@@ -195,6 +208,7 @@ export function ClipEditor({
     track_mutes: { ...clip.edits.track_mutes },
     cut_ranges: [...(clip.edits.cut_ranges ?? [])],
     subtitles: clip.edits.subtitles ?? null,
+    privacy_boxes: (clip.edits.privacy_boxes ?? []).map((b) => ({ ...b })),
   }));
 
   const [subtitleWords, setSubtitleWords] = useState<SubtitleWord[]>(
@@ -212,6 +226,7 @@ export function ClipEditor({
         track_volumes: { ...clip.edits.track_volumes },
         track_mutes: { ...clip.edits.track_mutes },
         cut_ranges: [...(clip.edits.cut_ranges ?? [])],
+        privacy_boxes: (clip.edits.privacy_boxes ?? []).map((b) => ({ ...b })),
       },
       clip.title,
       clip.edits.subtitles?.words ?? [],
@@ -225,7 +240,8 @@ export function ClipEditor({
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>("original");
   const [speed, setSpeed] = useState<number>(1);
   const [audioFade, setAudioFade] = useState<boolean>(false);
-  const [rightTab, setRightTab] = useState<"audio" | "subtitles">("audio");
+  const [rightTab, setRightTab] = useState<"audio" | "subtitles" | "privacy">("audio");
+  const [editorInspectorTab, setEditorInspectorTab] = useState<"subtitles" | "privacy">("subtitles");
   const [undoStack, setUndoStack] = useState<ClipEdits[]>([]);
   const [redoStack, setRedoStack] = useState<ClipEdits[]>([]);
   const [saving, setSaving] = useState(false);
@@ -246,6 +262,7 @@ export function ClipEditor({
       track_mutes: { ...clip.edits.track_mutes },
       cut_ranges: [...(clip.edits.cut_ranges ?? [])],
       subtitles: clip.edits.subtitles ?? null,
+      privacy_boxes: (clip.edits.privacy_boxes ?? []).map((b) => ({ ...b })),
     };
     const initWords = clip.edits.subtitles?.words ?? [];
     const initStyle = clip.edits.subtitles?.style ?? DEFAULT_SUBTITLE_STYLE;
@@ -414,7 +431,54 @@ export function ClipEditor({
     track_volumes: { ...e.track_volumes },
     track_mutes: { ...e.track_mutes },
     cut_ranges: (e.cut_ranges ?? []).map((c) => ({ ...c })),
+    privacy_boxes: (e.privacy_boxes ?? []).map((b) => ({ ...b })),
   });
+
+  const privacyBoxes = edits.privacy_boxes ?? [];
+
+  const handleAddPrivacyBox = () => {
+    pushUndoSnapshot();
+    const offset = (privacyBoxes.length % 4) * 0.04;
+    const nextBox: PrivacyBox = {
+      id: `pb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      x: Number(Math.min(0.7, 0.06 + offset).toFixed(3)),
+      y: Number(Math.min(0.75, 0.68 - offset).toFixed(3)),
+      w: 0.26,
+      h: 0.16,
+      style: "frosted",
+    };
+    setEdits((prev) => ({
+      ...prev,
+      privacy_boxes: [...(prev.privacy_boxes ?? []), nextBox],
+    }));
+  };
+
+  const handleChangePrivacyBoxes = (next: PrivacyBox[]) => {
+    setEdits((prev) => ({ ...prev, privacy_boxes: next }));
+  };
+
+  const handleChangePrivacyBoxStyle = (id: string, style: PrivacyBoxStyle) => {
+    pushUndoSnapshot();
+    setEdits((prev) => ({
+      ...prev,
+      privacy_boxes: (prev.privacy_boxes ?? []).map((b) =>
+        b.id === id ? { ...b, style } : b
+      ),
+    }));
+  };
+
+  const handleRemovePrivacyBox = (id: string) => {
+    pushUndoSnapshot();
+    setEdits((prev) => ({
+      ...prev,
+      privacy_boxes: (prev.privacy_boxes ?? []).filter((b) => b.id !== id),
+    }));
+  };
+
+  const handleClearPrivacyBoxes = () => {
+    pushUndoSnapshot();
+    setEdits((prev) => ({ ...prev, privacy_boxes: [] }));
+  };
 
   const pushUndoSnapshot = (snapshot: ClipEdits = edits) => {
     setUndoStack((prev) => [...prev.slice(-39), cloneEdits(snapshot)]);
@@ -1070,6 +1134,16 @@ export function ClipEditor({
                   />
                 </div>
               )}
+              {/* Interactive Irreversible Privacy Redaction boxes */}
+              <PrivacyBoxOverlay
+                containerRef={videoContainerRef}
+                videoRef={videoRef}
+                clipWidth={clip.width}
+                clipHeight={clip.height}
+                boxes={privacyBoxes}
+                onStartDrag={() => pushUndoSnapshot()}
+                onChangeBoxes={handleChangePrivacyBoxes}
+              />
               {/* Live animated CapCut-style subtitle preview */}
               <SubtitleLiveOverlay
                 words={subtitleWords}
@@ -1235,58 +1309,125 @@ export function ClipEditor({
                   </div>
                 )}
 
-                <div className="flex-1 min-h-0 overflow-y-auto pr-1">
-                  <SubtitlePanel
-                    clipId={clip.id}
-                    tracks={clip.tracks}
-                    words={subtitleWords}
-                    style={subtitleStyle}
-                    onChangeWords={setSubtitleWords}
-                    onChangeStyle={setSubtitleStyle}
-                    onSeek={seekTo}
-                    onNotify={onNotify}
-                  />
-                </div>
-              </>
-            ) : (
-              <>
-                {/* Panel Tab Switcher (Quick View) */}
                 <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-surface-0 border border-zinc-800/90 shrink-0">
                   <button
                     type="button"
-                    onClick={() => setRightTab("audio")}
-                    className={`py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
-                      rightTab === "audio"
-                        ? "bg-surface-2 text-white shadow-sm"
-                        : "text-zinc-400 hover:text-zinc-200"
-                    }`}
-                  >
-                    <Sliders className="w-3.5 h-3.5 text-accent" />
-                    Audio Mixer
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setRightTab("subtitles")}
-                    className={`py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
-                      rightTab === "subtitles"
+                    onClick={() => setEditorInspectorTab("subtitles")}
+                    className={`py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
+                      editorInspectorTab === "subtitles"
                         ? "bg-surface-2 text-white shadow-sm"
                         : "text-zinc-400 hover:text-zinc-200"
                     }`}
                   >
                     <Captions className="w-3.5 h-3.5 text-accent" />
                     Subtitles
-                    <span className="px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-500/35 text-[9px] font-bold uppercase tracking-wide text-amber-300">
+                    <span className="px-1 py-0.2 rounded bg-amber-500/15 border border-amber-500/35 text-[9px] font-bold uppercase text-amber-300">
                       Beta
                     </span>
-                    {subtitleWords.length > 0 && subtitleStyle.enabled && (
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditorInspectorTab("privacy")}
+                    className={`py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
+                      editorInspectorTab === "privacy"
+                        ? "bg-surface-2 text-white shadow-sm"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    <Shield className="w-3.5 h-3.5 text-accent" />
+                    Privacy
+                    {privacyBoxes.length > 0 && (
+                      <span className="px-1.5 py-0.2 rounded-full bg-accent/25 text-[10px] font-bold text-white tabular-nums">
+                        {privacyBoxes.length}
+                      </span>
+                    )}
+                  </button>
+                </div>
+
+                <div className="flex-1 min-h-0 overflow-y-auto pr-1">
+                  {editorInspectorTab === "privacy" ? (
+                    <PrivacyPanel
+                      boxes={privacyBoxes}
+                      onAddBox={handleAddPrivacyBox}
+                      onChangeStyle={handleChangePrivacyBoxStyle}
+                      onRemoveBox={handleRemovePrivacyBox}
+                      onClearAll={handleClearPrivacyBoxes}
+                    />
+                  ) : (
+                    <SubtitlePanel
+                      clipId={clip.id}
+                      tracks={clip.tracks}
+                      words={subtitleWords}
+                      style={subtitleStyle}
+                      onChangeWords={setSubtitleWords}
+                      onChangeStyle={setSubtitleStyle}
+                      onSeek={seekTo}
+                      onNotify={onNotify}
+                    />
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
+                {/* Panel Tab Switcher (Quick View) */}
+                <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-surface-0 border border-zinc-800/90 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setRightTab("audio")}
+                    className={`py-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 transition-all ${
+                      rightTab === "audio"
+                        ? "bg-surface-2 text-white shadow-sm"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    <Sliders className="w-3.5 h-3.5 text-accent" />
+                    Mixer
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRightTab("subtitles")}
+                    className={`py-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 transition-all ${
+                      rightTab === "subtitles"
+                        ? "bg-surface-2 text-white shadow-sm"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    <Captions className="w-3.5 h-3.5 text-accent" />
+                    Subs
+                    <span className="px-1 py-0.2 rounded bg-amber-500/15 border border-amber-500/35 text-[8px] font-bold uppercase text-amber-300">
+                      Beta
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRightTab("privacy")}
+                    className={`py-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 transition-all ${
+                      rightTab === "privacy"
+                        ? "bg-surface-2 text-white shadow-sm"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    <Shield className="w-3.5 h-3.5 text-accent" />
+                    Privacy
+                    {privacyBoxes.length > 0 && (
+                      <span className="px-1 rounded-full bg-accent/30 text-[9px] font-bold text-white tabular-nums">
+                        {privacyBoxes.length}
+                      </span>
                     )}
                   </button>
                 </div>
 
                 {/* Scrollable Middle Content (never pushes Export off-screen!) */}
                 <div className="flex-1 min-h-0 overflow-y-auto pr-1 space-y-3">
-                  {rightTab === "subtitles" ? (
+                  {rightTab === "privacy" ? (
+                    <PrivacyPanel
+                      boxes={privacyBoxes}
+                      onAddBox={handleAddPrivacyBox}
+                      onChangeStyle={handleChangePrivacyBoxStyle}
+                      onRemoveBox={handleRemovePrivacyBox}
+                      onClearAll={handleClearPrivacyBoxes}
+                    />
+                  ) : rightTab === "subtitles" ? (
                     <SubtitlePanel
                       clipId={clip.id}
                       tracks={clip.tracks}
@@ -1765,6 +1906,7 @@ export function ClipEditor({
             track_volumes: {},
             track_mutes: {},
             cut_ranges: [],
+            privacy_boxes: [],
           });
           onNotify("Reset trim, cuts, and audio levels");
         }}

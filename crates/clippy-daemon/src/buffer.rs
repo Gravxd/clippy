@@ -124,52 +124,20 @@ impl ReplayBuffer {
     pub fn stop_long_recording_snapshot(&self) -> Option<ReplaySnapshot> {
         let mut inner = self.inner.lock();
         let start_us = inner.long_rec_start_us.take()?;
-        let start_idx = inner
-            .video
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.is_keyframe && p.pts_us <= start_us)
-            .map(|(i, _)| i)
-            .last()
-            .or_else(|| inner.video.iter().position(|p| p.is_keyframe))?;
+        let snap = build_snapshot_from_start(&inner, start_us);
+        prune_to_replay_window(&mut inner, None);
+        snap
+    }
 
-        let video_packets: Vec<EncodedVideoPacket> =
-            inner.video.iter().skip(start_idx).cloned().collect();
-        if video_packets.len() < 2 {
-            return None;
-        }
-
-        let start_pts = video_packets.first()?.pts_us;
-        let end_pts = video_packets.last()?.pts_us;
-        let duration_secs = ((end_pts - start_pts) as f64 / 1_000_000.0).max(0.5);
-        let total_frames = (duration_secs * AUDIO_SAMPLE_RATE as f64).ceil() as usize;
-
-        let mut tracks = Vec::with_capacity(inner.track_specs.len());
-        for spec in &inner.track_specs {
-            let pcm = inner
-                .audio_tracks
-                .get(&spec.id)
-                .map(|q| render_track_window(q, start_pts, total_frames))
-                .unwrap_or_else(|| vec![0i16; total_frames * AUDIO_CHANNELS]);
-            tracks.push(SnapshotTrack {
-                spec: spec.clone(),
-                pcm,
-            });
-        }
-
-        let bookmarks_secs = inner
-            .bookmarks_us
-            .iter()
-            .filter(|&&t| t >= start_pts && t <= end_pts)
-            .map(|&t| (t - start_pts) as f64 / 1_000_000.0)
-            .collect();
-
-        Some(ReplaySnapshot {
-            video_packets,
-            tracks,
-            duration_secs,
-            bookmarks_secs,
-        })
+    /// Saves the current long-recording chunk and immediately starts the next part
+    /// at `next_start_us`, trimming older packets so multi-hour sessions stay light on RAM.
+    pub fn rotate_long_recording_chunk(&self, next_start_us: i64) -> Option<ReplaySnapshot> {
+        let mut inner = self.inner.lock();
+        let start_us = inner.long_rec_start_us?;
+        let snap = build_snapshot_from_start(&inner, start_us);
+        inner.long_rec_start_us = Some(next_start_us);
+        prune_to_replay_window(&mut inner, Some(next_start_us));
+        snap
     }
 
     pub fn push_video(&self, packet: EncodedVideoPacket) {
@@ -329,6 +297,106 @@ impl ReplayBuffer {
 }
 
 /// Aligns timestamped PCM chunks onto a fixed-length 48kHz stereo timeline.
+fn build_snapshot_from_start(inner: &BufferInner, start_us: i64) -> Option<ReplaySnapshot> {
+    let start_idx = inner
+        .video
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.is_keyframe && p.pts_us <= start_us)
+        .map(|(i, _)| i)
+        .last()
+        .or_else(|| inner.video.iter().position(|p| p.is_keyframe))?;
+
+    let video_packets: Vec<EncodedVideoPacket> =
+        inner.video.iter().skip(start_idx).cloned().collect();
+    if video_packets.len() < 2 {
+        return None;
+    }
+
+    let start_pts = video_packets.first()?.pts_us;
+    let end_pts = video_packets.last()?.pts_us;
+    let duration_secs = ((end_pts - start_pts) as f64 / 1_000_000.0).max(0.5);
+    let total_frames = (duration_secs * AUDIO_SAMPLE_RATE as f64).ceil() as usize;
+
+    let mut tracks = Vec::with_capacity(inner.track_specs.len());
+    for spec in &inner.track_specs {
+        let pcm = inner
+            .audio_tracks
+            .get(&spec.id)
+            .map(|q| render_track_window(q, start_pts, total_frames))
+            .unwrap_or_else(|| vec![0i16; total_frames * AUDIO_CHANNELS]);
+        tracks.push(SnapshotTrack {
+            spec: spec.clone(),
+            pcm,
+        });
+    }
+
+    let bookmarks_secs = inner
+        .bookmarks_us
+        .iter()
+        .filter(|&&t| t >= start_pts && t <= end_pts)
+        .map(|&t| (t - start_pts) as f64 / 1_000_000.0)
+        .collect();
+
+    Some(ReplaySnapshot {
+        video_packets,
+        tracks,
+        duration_secs,
+        bookmarks_secs,
+    })
+}
+
+fn prune_to_replay_window(inner: &mut BufferInner, keep_from_us: Option<i64>) {
+    let Some(latest) = inner.video.back().map(|p| p.pts_us) else {
+        return;
+    };
+    let mut cutoff = latest - inner.max_duration_us;
+    if let Some(min_keep) = keep_from_us {
+        cutoff = cutoff.min(min_keep);
+    }
+    while inner.video.len() > 2 {
+        let next_kf = inner
+            .video
+            .iter()
+            .skip(1)
+            .position(|p| p.is_keyframe)
+            .map(|i| i + 1);
+        let should_pop = match (inner.video.front(), next_kf) {
+            (Some(front), Some(kf_idx)) if front.pts_us < cutoff => {
+                inner.video[kf_idx].pts_us <= cutoff + 3_000_000
+                    || front.pts_us < cutoff - 8_000_000
+            }
+            _ => false,
+        };
+        if !should_pop {
+            break;
+        }
+        if let Some(old) = inner.video.pop_front() {
+            inner.video_bytes = inner.video_bytes.saturating_sub(old.data.len());
+        }
+        while let Some(front) = inner.video.front() {
+            if front.is_keyframe {
+                break;
+            }
+            if let Some(old) = inner.video.pop_front() {
+                inner.video_bytes = inner.video_bytes.saturating_sub(old.data.len());
+            }
+        }
+    }
+    let mut removed_audio = 0usize;
+    for q in inner.audio_tracks.values_mut() {
+        while let Some(front) = q.front() {
+            if front.pts_us >= cutoff {
+                break;
+            }
+            if let Some(old) = q.pop_front() {
+                removed_audio += old.samples.len() * std::mem::size_of::<i16>();
+            }
+        }
+    }
+    inner.audio_bytes = inner.audio_bytes.saturating_sub(removed_audio);
+}
+
 fn render_track_window(
     chunks: &VecDeque<PcmChunk>,
     start_pts_us: i64,
@@ -397,6 +465,7 @@ pub fn save_snapshot_to_clip(
     fps: u32,
     codec: Codec,
     clip_type: &str,
+    title_override: Option<&str>,
 ) -> Result<ClipRecord> {
     let clip_id = Uuid::new_v4().to_string();
     let now = Local::now();
@@ -599,7 +668,9 @@ pub fn save_snapshot_to_clip(
 
     let record = ClipRecord {
         id: clip_id,
-        title: format!("{clean_game} — {}", now.format("%b %d %H:%M")),
+        title: title_override
+            .map(String::from)
+            .unwrap_or_else(|| format!("{clean_game} — {}", now.format("%b %d %H:%M"))),
         game_name: clean_game.to_string(),
         process_name: process_name.to_string(),
         file_path: out_mp4.to_string_lossy().to_string(),
@@ -664,5 +735,39 @@ mod tests {
             secs <= 21.0,
             "replay buffer should evict old packets even with wide GOPs (got {secs}s)"
         );
+    }
+
+    #[test]
+    fn full_session_chunk_rotation_and_mid_interval_stop_preserve_all_parts() {
+        let buf = ReplayBuffer::new(10);
+        buf.start_long_recording(0);
+        for sec in 0..25i64 {
+            buf.push_video(EncodedVideoPacket {
+                pts_us: sec * 1_000_000,
+                is_keyframe: sec % 2 == 0,
+                data: vec![0xBB; 50_000],
+            });
+        }
+
+        // Rotate at 24s — Part 1 captures full 24s and recording stays active for Part 2
+        let part1 = buf
+            .rotate_long_recording_chunk(24_000_000)
+            .expect("part 1 snapshot");
+        assert!(part1.duration_secs >= 23.0);
+        assert!(buf.is_long_recording().is_some());
+
+        // Push 6s more, then stop mid-interval — Part 2 saves cleanly
+        for sec in 25..31i64 {
+            buf.push_video(EncodedVideoPacket {
+                pts_us: sec * 1_000_000,
+                is_keyframe: sec % 2 == 0,
+                data: vec![0xCC; 50_000],
+            });
+        }
+        let part2 = buf
+            .stop_long_recording_snapshot()
+            .expect("mid-interval part 2 snapshot");
+        assert!(part2.duration_secs >= 5.0);
+        assert!(buf.is_long_recording().is_none());
     }
 }

@@ -234,6 +234,21 @@ pub fn install_plugin() -> Result<StreamDeckStatus, String> {
     Ok(get_status())
 }
 
+/// Silently updates an already-installed Stream Deck plugin when Clippy ships a newer version.
+pub fn auto_sync_if_installed() {
+    let status = get_status();
+    if status.plugin_installed && status.installed_version.as_deref() != Some(BUNDLED_PLUGIN_VERSION) {
+        match install_plugin() {
+            Ok(_) => tracing::info!(
+                "auto-synced Stream Deck plugin from {:?} to {}",
+                status.installed_version,
+                BUNDLED_PLUGIN_VERSION
+            ),
+            Err(e) => tracing::warn!("could not auto-sync Stream Deck plugin: {e}"),
+        }
+    }
+}
+
 pub fn uninstall_plugin() -> Result<StreamDeckStatus, String> {
     let root = stream_deck_plugins_root()
         .ok_or_else(|| "Could not locate Windows AppData folder".to_string())?;

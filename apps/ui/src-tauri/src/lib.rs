@@ -567,6 +567,11 @@ pub fn run() {
                 let _ = win.set_always_on_top(false);
             }
 
+            // Silently keep an already-installed Stream Deck plugin in sync on startup
+            std::thread::spawn(|| {
+                stream_deck::auto_sync_if_installed();
+            });
+
             // Graceful startup update check + 15-minute background poll
             let handle = app.handle().clone();
             let poll_mgr = updater_for_setup.clone();

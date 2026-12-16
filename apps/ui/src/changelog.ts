@@ -14,8 +14,43 @@ export interface ReleaseNotes {
 
 export const CHANGELOG: ReleaseNotes[] = [
   {
-    version: "0.1.7",
+    version: "0.1.8",
     date: "Latest",
+    headline: "Discord Rich Presence, Full Session Recording, Privacy Redaction & Mouse Keybinds",
+    changes: [
+      {
+        kind: "added",
+        text: "Discord Rich Presence showing the game you're clipping with official game art, a Clippy badge, and a Download Clippy button (toggleable in Settings → System & Setup Wizard).",
+      },
+      {
+        kind: "added",
+        text: "Full Session Recording with configurable auto-split intervals (5m–60m) that records from game launch to close and saves cleanly even if you exit mid-interval.",
+      },
+      {
+        kind: "added",
+        text: "Irreversible Privacy Redaction boxes in the Clip Editor — drag & resize Frosted Mosaic or Solid Blackout boxes burned permanently into exported MP4 frames.",
+      },
+      {
+        kind: "added",
+        text: "Mouse button keybind support (Mouse3, Mouse4, Mouse5, plus modifier combos) for global clip shortcuts and Push-to-Talk.",
+      },
+      {
+        kind: "added",
+        text: "Only Capture While a Game Is Running option (0% GPU on Desktop, resumes automatically when a game launches).",
+      },
+      {
+        kind: "improved",
+        text: "Redesigned Settings search into a Ctrl+K command palette that jumps straight to and highlights the exact setting you searched for.",
+      },
+      {
+        kind: "improved",
+        text: "Installed Stream Deck plugins now auto-sync silently whenever Clippy updates.",
+      },
+    ],
+  },
+  {
+    version: "0.1.7",
+    date: "Previous",
     headline: "Window Close & Focus Fixes, Persistent Subtitles & Win Keybinds",
     changes: [
       {

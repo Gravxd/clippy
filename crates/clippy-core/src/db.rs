@@ -31,6 +31,25 @@ pub struct CutRange {
     pub end: f64,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivacyBoxStyle {
+    #[default]
+    Frosted,
+    Solid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PrivacyBox {
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    #[serde(default)]
+    pub style: PrivacyBoxStyle,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ClipEdits {
     pub trim_start: f64,
@@ -41,6 +60,8 @@ pub struct ClipEdits {
     pub cut_ranges: Vec<CutRange>,
     #[serde(default)]
     pub subtitles: Option<SubtitleExportPayload>,
+    #[serde(default)]
+    pub privacy_boxes: Vec<PrivacyBox>,
 }
 
 fn default_clip_type() -> String {
@@ -562,6 +583,14 @@ mod tests {
                     ..SubtitleStyle::default()
                 },
             }),
+            privacy_boxes: vec![PrivacyBox {
+                id: "box-1".to_string(),
+                x: 0.72,
+                y: 0.05,
+                w: 0.24,
+                h: 0.18,
+                style: PrivacyBoxStyle::Frosted,
+            }],
         };
         db.save_clip_edits("clip-1", &edits).expect("save edits");
 
@@ -574,6 +603,8 @@ mod tests {
         assert!(subs.style.enabled);
         assert_eq!(subs.words.len(), 1);
         assert_eq!(subs.words[0].text, "Nice");
+        assert_eq!(loaded.edits.privacy_boxes.len(), 1);
+        assert_eq!(loaded.edits.privacy_boxes[0].style, PrivacyBoxStyle::Frosted);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -585,5 +616,6 @@ mod tests {
         assert_eq!(parsed.trim_start, 1.0);
         assert!(parsed.cut_ranges.is_empty());
         assert!(parsed.subtitles.is_none());
+        assert!(parsed.privacy_boxes.is_empty());
     }
 }

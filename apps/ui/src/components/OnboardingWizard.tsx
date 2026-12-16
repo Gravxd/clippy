@@ -25,6 +25,7 @@ import { api, formatBytes } from "../api";
 import { DriveBar } from "./DriveBar";
 import { KeybindRecorder } from "./KeybindRecorder";
 import { AudioDevicePicker } from "./AudioDevicePicker";
+import { ToggleSwitch } from "./ToggleSwitch";
 import { ClippyLogo } from "./ClippyLogo";
 
 interface OnboardingWizardProps {
@@ -741,6 +742,35 @@ export function OnboardingWizard({
                       })()}
                     </div>
                   )}
+                </div>
+
+                <div
+                  onClick={() =>
+                    setConfig((prev) => ({
+                      ...prev,
+                      discord_rich_presence: !(prev.discord_rich_presence ?? true),
+                    }))
+                  }
+                  className="rounded-xl bg-surface-1 border border-zinc-800 hover:border-zinc-700 p-3.5 col-span-2 flex items-center justify-between gap-4 cursor-pointer transition-colors"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-zinc-100">
+                      Discord Rich Presence
+                    </div>
+                    <div className="text-[11px] text-zinc-400 mt-0.5">
+                      Show &ldquo;Clipping [Game]&rdquo; with game art and a Clippy badge on your Discord profile while gaming.
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    checked={config.discord_rich_presence ?? true}
+                    onChange={(v) =>
+                      setConfig((prev) => ({
+                        ...prev,
+                        discord_rich_presence: v,
+                      }))
+                    }
+                    ariaLabel="Discord Rich Presence"
+                  />
                 </div>
               </div>
             </div>

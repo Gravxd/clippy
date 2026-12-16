@@ -1,5 +1,7 @@
 use crate::config::AppConfig;
-use crate::db::{AudioTrackKind, AudioTrackMeta, ClipEdits, ClipRecord, ClippyDb};
+use crate::db::{
+    AudioTrackKind, AudioTrackMeta, ClipEdits, ClipRecord, ClippyDb, PrivacyBox, PrivacyBoxStyle,
+};
 use crate::subtitles::{write_capcut_ass_file, SubtitleExportPayload};
 use anyhow::{bail, Context, Result};
 use chrono::Local;
@@ -453,6 +455,67 @@ pub fn extract_isolated_audio_tracks(clip: &ClipRecord) -> Result<Vec<ExtractedT
     Ok(results)
 }
 
+/// Appends mathematically irreversible pixel-redaction filters for all `boxes` onto `filter`.
+/// Returns the output pad label (without brackets) to feed into downstream video filters.
+pub(crate) fn append_privacy_boxes_filter(
+    filter: &mut String,
+    in_label: &str,
+    boxes: &[PrivacyBox],
+    vid_w: u32,
+    vid_h: u32,
+) -> String {
+    if boxes.is_empty() {
+        return in_label.to_string();
+    }
+    let vw = vid_w.max(16);
+    let vh = vid_h.max(16);
+    let mut cur = in_label.to_string();
+
+    for (idx, b) in boxes.iter().enumerate() {
+        let x = b.x.clamp(0.0, 0.98);
+        let y = b.y.clamp(0.0, 0.98);
+        let w = b.w.clamp(0.02, 1.0 - x);
+        let h = b.h.clamp(0.02, 1.0 - y);
+
+        let mut px = ((x * vw as f64).round() as u32) & !1;
+        let mut py = ((y * vh as f64).round() as u32) & !1;
+        let mut pw = ((w * vw as f64).round() as u32) & !1;
+        let mut ph = ((h * vh as f64).round() as u32) & !1;
+
+        pw = pw.clamp(4, vw);
+        ph = ph.clamp(4, vh);
+        if px + pw > vw {
+            px = vw.saturating_sub(pw) & !1;
+        }
+        if py + ph > vh {
+            py = vh.saturating_sub(ph) & !1;
+        }
+
+        let next = format!("pbox{idx}");
+        match b.style {
+            PrivacyBoxStyle::Solid => {
+                // Solid opaque fill: 0 bits of original image entropy remain
+                filter.push_str(&format!(
+                    "[{cur}]drawbox=x={px}:y={py}:w={pw}:h={ph}:color=0x09090b@1.0:t=fill[{next}];"
+                ));
+            }
+            PrivacyBoxStyle::Frosted => {
+                // Irreversible frosted mosaic: extreme area-averaging downscale destroys all text
+                // and fine detail before upscaling and Gaussian frosting so AI deblur cannot recover it
+                let tiny_w = (pw / 28).clamp(2, 10);
+                let tiny_h = (ph / 28).clamp(2, 6);
+                let sigma = ((pw.min(ph) as f64) * 0.25).clamp(2.0, 14.0);
+                filter.push_str(&format!(
+                    "[{cur}]split=2[pb{idx}][ps{idx}];[ps{idx}]crop={pw}:{ph}:{px}:{py},scale={tiny_w}:{tiny_h}:flags=area,scale={pw}:{ph}:flags=neighbor,gblur=sigma={sigma:.1}[pf{idx}];[pb{idx}][pf{idx}]overlay={px}:{py}:shortest=1[{next}];"
+                ));
+            }
+        }
+        cur = next;
+    }
+
+    cur
+}
+
 /// Exports a clip applying non-destructive trim + per-track mute/volume mix,
 /// optionally targeting Discord's 10MB / 25MB / 50MB upload limits.
 pub fn export_edited_clip(
@@ -654,7 +717,9 @@ pub fn export_edited_clip(
         }
     }
 
+    let has_privacy_boxes = !edits.privacy_boxes.is_empty();
     let has_vf = !vf_parts.is_empty();
+    let needs_video_reencode = is_trimmed || has_vf || has_privacy_boxes;
     let audio_kbps = if has_audio { 128u32 } else { 0u32 };
 
     if has_cuts {
@@ -714,10 +779,17 @@ pub fn export_edited_clip(
                 "{concat_inputs}concat=n={}:v=1:a=1[vcat][acat];",
                 kept_segments.len()
             ));
+            let v_redacted = append_privacy_boxes_filter(
+                &mut filter,
+                "vcat",
+                &edits.privacy_boxes,
+                clip.width,
+                clip.height,
+            );
             if has_vf {
-                filter.push_str(&format!("[vcat]{}[vout];", vf_parts.join(",")));
+                filter.push_str(&format!("[{v_redacted}]{}[vout];", vf_parts.join(",")));
             } else {
-                filter.push_str("[vcat]null[vout];");
+                filter.push_str(&format!("[{v_redacted}]null[vout];"));
             }
             let a_post = format!("{atempo_chain}{afade_chain}");
             if a_post.is_empty() {
@@ -731,10 +803,17 @@ pub fn export_edited_clip(
                 "{concat_inputs}concat=n={}:v=1:a=0[vcat];",
                 kept_segments.len()
             ));
+            let v_redacted = append_privacy_boxes_filter(
+                &mut filter,
+                "vcat",
+                &edits.privacy_boxes,
+                clip.width,
+                clip.height,
+            );
             if has_vf {
-                filter.push_str(&format!("[vcat]{}[vout]", vf_parts.join(",")));
+                filter.push_str(&format!("[{v_redacted}]{}[vout]", vf_parts.join(",")));
             } else {
-                filter.push_str("[vcat]null[vout]");
+                filter.push_str(&format!("[{v_redacted}]null[vout]"));
             }
             cmd.args(["-filter_complex", &filter, "-map", "[vout]", "-an"]);
         }
@@ -749,48 +828,87 @@ pub fn export_edited_clip(
             &clip.file_path,
         ]);
 
-        if has_audio {
-            if active_tracks.len() == 1 {
-                let (idx, vol) = active_tracks[0];
-                cmd.args([
-                    "-filter_complex",
-                    &format!("[0:a:{idx}]volume={vol:.3}{atempo_chain}{afade_chain}[aout]"),
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "[aout]",
-                ]);
+        if has_privacy_boxes {
+            let mut filter = String::new();
+            let v_redacted = append_privacy_boxes_filter(
+                &mut filter,
+                "0:v:0",
+                &edits.privacy_boxes,
+                clip.width,
+                clip.height,
+            );
+            if has_vf {
+                filter.push_str(&format!("[{v_redacted}]{}[vout]", vf_parts.join(",")));
             } else {
-                let mut filter = String::new();
-                let mut inputs = String::new();
-                for (i, (idx, vol)) in active_tracks.iter().enumerate() {
-                    filter.push_str(&format!("[0:a:{idx}]volume={vol:.3}[a{i}];"));
-                    inputs.push_str(&format!("[a{i}]"));
+                filter.push_str(&format!("[{v_redacted}]null[vout]"));
+            }
+
+            if has_audio {
+                filter.push(';');
+                if active_tracks.len() == 1 {
+                    let (idx, vol) = active_tracks[0];
+                    filter.push_str(&format!(
+                        "[0:a:{idx}]volume={vol:.3}{atempo_chain}{afade_chain}[aout]"
+                    ));
+                } else {
+                    let mut inputs = String::new();
+                    for (i, (idx, vol)) in active_tracks.iter().enumerate() {
+                        filter.push_str(&format!("[0:a:{idx}]volume={vol:.3}[a{i}];"));
+                        inputs.push_str(&format!("[a{i}]"));
+                    }
+                    filter.push_str(&format!(
+                        "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0{atempo_chain}{afade_chain}[aout]",
+                        active_tracks.len()
+                    ));
                 }
-                filter.push_str(&format!(
-                    "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0{atempo_chain}{afade_chain}[aout]",
-                    active_tracks.len()
-                ));
-                cmd.args([
-                    "-filter_complex",
-                    &filter,
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "[aout]",
-                ]);
+                cmd.args(["-filter_complex", &filter, "-map", "[vout]", "-map", "[aout]"]);
+            } else {
+                cmd.args(["-filter_complex", &filter, "-map", "[vout]", "-an"]);
             }
         } else {
-            cmd.args(["-map", "0:v:0", "-an"]);
-        }
+            if has_audio {
+                if active_tracks.len() == 1 {
+                    let (idx, vol) = active_tracks[0];
+                    cmd.args([
+                        "-filter_complex",
+                        &format!("[0:a:{idx}]volume={vol:.3}{atempo_chain}{afade_chain}[aout]"),
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "[aout]",
+                    ]);
+                } else {
+                    let mut filter = String::new();
+                    let mut inputs = String::new();
+                    for (i, (idx, vol)) in active_tracks.iter().enumerate() {
+                        filter.push_str(&format!("[0:a:{idx}]volume={vol:.3}[a{i}];"));
+                        inputs.push_str(&format!("[a{i}]"));
+                    }
+                    filter.push_str(&format!(
+                        "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0{atempo_chain}{afade_chain}[aout]",
+                        active_tracks.len()
+                    ));
+                    cmd.args([
+                        "-filter_complex",
+                        &filter,
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "[aout]",
+                    ]);
+                }
+            } else {
+                cmd.args(["-map", "0:v:0", "-an"]);
+            }
 
-        if has_vf {
-            cmd.args(["-vf", &vf_parts.join(",")]);
+            if has_vf {
+                cmd.args(["-vf", &vf_parts.join(",")]);
+            }
         }
     }
 
     match options.target_size {
-        ExportTargetSize::Original if !is_trimmed && !has_vf => {
+        ExportTargetSize::Original if !needs_video_reencode => {
             // Fast path: video stream-copy (instant, zero quality loss)
             cmd.args(["-c:v", "copy"]);
         }
@@ -1092,4 +1210,39 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<()> {
 #[cfg(not(windows))]
 pub fn copy_file_to_clipboard(_path: &Path) -> Result<()> {
     bail!("clipboard file copy is only supported on Windows")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn privacy_box_filter_builds_irreversible_frosted_and_solid_chains() {
+        let boxes = vec![
+            PrivacyBox {
+                id: "b1".into(),
+                x: 0.70,
+                y: 0.05,
+                w: 0.25,
+                h: 0.20,
+                style: PrivacyBoxStyle::Frosted,
+            },
+            PrivacyBox {
+                id: "b2".into(),
+                x: 0.02,
+                y: 0.80,
+                w: 0.30,
+                h: 0.15,
+                style: PrivacyBoxStyle::Solid,
+            },
+        ];
+        let mut filter = String::new();
+        let out = append_privacy_boxes_filter(&mut filter, "0:v:0", &boxes, 1920, 1080);
+        assert_eq!(out, "pbox1");
+        assert!(filter.contains("flags=area"), "frosted box must area-downsample irreversibly");
+        assert!(filter.contains("gblur=sigma="));
+        assert!(filter.contains("overlay="));
+        assert!(filter.contains("drawbox="), "solid box must use opaque drawbox");
+        assert!(filter.contains("color=0x09090b@1.0:t=fill"));
+    }
 }

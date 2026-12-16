@@ -85,6 +85,12 @@ pub struct CaptureSettings {
     pub display_id: Option<String>,
     #[serde(default = "default_true")]
     pub hdr_tone_mapping: bool,
+    #[serde(default)]
+    pub only_capture_games: bool,
+    #[serde(default)]
+    pub full_session_recording: bool,
+    #[serde(default = "default_full_session_split_mins")]
+    pub full_session_split_mins: u32,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -114,6 +120,10 @@ fn default_noise_gate_db() -> f32 {
     -42.0
 }
 
+fn default_full_session_split_mins() -> u32 {
+    15
+}
+
 impl Default for CaptureSettings {
     fn default() -> Self {
         Self {
@@ -133,6 +143,9 @@ impl Default for CaptureSettings {
             show_recording_indicator: false,
             display_id: None,
             hdr_tone_mapping: true,
+            only_capture_games: false,
+            full_session_recording: false,
+            full_session_split_mins: 15,
         }
     }
 }
@@ -344,6 +357,8 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub start_minimized: bool,
     pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub discord_rich_presence: bool,
     #[serde(default)]
     pub accessibility: AccessibilitySettings,
     pub capture: CaptureSettings,
@@ -360,6 +375,7 @@ impl Default for AppConfig {
             launch_on_startup: true,
             start_minimized: true,
             minimize_to_tray: true,
+            discord_rich_presence: true,
             accessibility: AccessibilitySettings::default(),
             capture: CaptureSettings::default(),
             audio: AudioSettings::default(),

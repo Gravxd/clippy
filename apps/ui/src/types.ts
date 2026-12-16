@@ -21,6 +21,9 @@ export interface CaptureSettings {
   show_recording_indicator?: boolean;
   display_id: string | null;
   hdr_tone_mapping?: boolean;
+  only_capture_games?: boolean;
+  full_session_recording?: boolean;
+  full_session_split_mins?: number;
 }
 
 export interface AudioSettings {
@@ -88,6 +91,7 @@ export interface AppConfig {
   launch_on_startup: boolean;
   start_minimized: boolean;
   minimize_to_tray: boolean;
+  discord_rich_presence?: boolean;
   accessibility: AccessibilitySettings;
   capture: CaptureSettings;
   audio: AudioSettings;
@@ -170,6 +174,18 @@ export interface CutRange {
   end: number;
 }
 
+export type PrivacyBoxStyle = "frosted" | "solid";
+
+export interface PrivacyBox {
+  id: string;
+  /** Normalized 0..1 coordinates relative to the clip video frame */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  style: PrivacyBoxStyle;
+}
+
 export interface ClipEdits {
   trim_start: number;
   trim_end: number | null;
@@ -177,6 +193,7 @@ export interface ClipEdits {
   track_mutes: Record<string, boolean>;
   cut_ranges?: CutRange[];
   subtitles?: SubtitleExportPayload | null;
+  privacy_boxes?: PrivacyBox[];
 }
 
 export interface ClipRecord {

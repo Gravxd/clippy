@@ -97,7 +97,9 @@ export function TitleBar({
                     <span
                       className={`w-2 h-2 rounded-full ${
                         !daemon.capturing
-                          ? "bg-rose-500"
+                          ? daemon.last_error
+                            ? "bg-rose-500"
+                            : "bg-zinc-500"
                           : daemon.paused
                             ? "bg-amber-400"
                             : "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]"
@@ -105,7 +107,9 @@ export function TitleBar({
                     />
                     <span className="text-zinc-500">
                       {!daemon.capturing
-                        ? "Recorder Error:"
+                        ? daemon.last_error
+                          ? "Recorder Error:"
+                          : "Idle:"
                         : daemon.paused
                           ? "Paused:"
                           : "Now Clipping:"}
@@ -118,7 +122,9 @@ export function TitleBar({
                       />
                     )}
                     <span className="font-semibold text-zinc-100 truncate max-w-[180px]">
-                      {daemon.active_game ?? "Desktop"}
+                      {!daemon.capturing && !daemon.last_error
+                        ? "Waiting for a game"
+                        : (daemon.active_game ?? "Desktop")}
                     </span>
                   </span>
                 )}

@@ -149,13 +149,63 @@ export function KeybindRecorder({
     const onBlur = () => {
       winHeldRef.current = false;
     };
+    const onMouseDown = (e: MouseEvent) => {
+      // Allow Mouse3 (middle), Mouse4 (back), Mouse5 (forward) standalone,
+      // and Left/Right clicks only when paired with a modifier (so plain clicks don't trap the user).
+      const hasModifier =
+        winHeldRef.current || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey;
+      const mouseMap: Record<number, string> = {
+        0: "Mouse1",
+        1: "Mouse3",
+        2: "Mouse2",
+        3: "Mouse4",
+        4: "Mouse5",
+      };
+      const label = mouseMap[e.button];
+      if (!label) return;
+      if ((e.button === 0 || e.button === 2) && !hasModifier) {
+        return;
+      }
+
+      e.preventDefault();
+      e.stopPropagation();
+      const parts: string[] = [];
+      if (winHeldRef.current || e.metaKey) parts.push("Win");
+      if (e.ctrlKey) parts.push("Ctrl");
+      if (e.altKey) parts.push("Alt");
+      if (e.shiftKey) parts.push("Shift");
+      parts.push(label);
+      onChange(parts.join("+"));
+      winHeldRef.current = false;
+      setRecording(false);
+    };
+    const suppressAux = (e: MouseEvent) => {
+      if (e.button === 1 || e.button === 3 || e.button === 4) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    const suppressContext = (e: MouseEvent) => {
+      if (winHeldRef.current || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
 
     window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("keyup", onKeyUp, true);
+    window.addEventListener("mousedown", onMouseDown, true);
+    window.addEventListener("mouseup", suppressAux, true);
+    window.addEventListener("auxclick", suppressAux, true);
+    window.addEventListener("contextmenu", suppressContext, true);
     window.addEventListener("blur", onBlur);
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("keyup", onKeyUp, true);
+      window.removeEventListener("mousedown", onMouseDown, true);
+      window.removeEventListener("mouseup", suppressAux, true);
+      window.removeEventListener("auxclick", suppressAux, true);
+      window.removeEventListener("contextmenu", suppressContext, true);
       window.removeEventListener("blur", onBlur);
     };
   }, [recording, allowClear, onChange]);
@@ -184,7 +234,7 @@ export function KeybindRecorder({
           }`}
         >
           <Keyboard className="w-3.5 h-3.5" />
-          {recording ? "Press a key..." : hasValue ? value : "Not set"}
+          {recording ? "Press key or mouse..." : hasValue ? value : "Not set"}
         </button>
 
         {allowClear && hasValue && !recording && (
