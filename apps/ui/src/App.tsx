@@ -1,10 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, formatBytes } from "./api";
-import type { AppConfig, ClipRecord, DaemonStatus, UpdateState } from "./types";
+import type {
+  AppConfig,
+  ClipRecord,
+  DaemonStatus,
+  ScreenshotRecord,
+  UpdateState,
+} from "./types";
 import { OnboardingWizard } from "./components/OnboardingWizard";
 import { Sidebar, type NavTab } from "./components/Sidebar";
 import { ClipLibrary } from "./components/ClipLibrary";
+import { ScreenshotGallery } from "./components/ScreenshotGallery";
 import { ClipEditor } from "./components/ClipEditor";
 import { SettingsView } from "./components/SettingsView";
 import { ConfirmModal } from "./components/ConfirmModal";
@@ -26,6 +33,7 @@ const DEFAULT_DAEMON: DaemonStatus = {
   encoder_name: "Offline",
   last_clip_id: null,
   last_clip_at: null,
+  last_screenshot_id: null,
   last_error: null,
 };
 
@@ -34,8 +42,11 @@ export function App() {
   const [showWizard, setShowWizard] = useState(false);
   const [activeTab, setActiveTab] = useState<NavTab>("clips");
   const [clips, setClips] = useState<ClipRecord[]>([]);
+  const [screenshots, setScreenshots] = useState<ScreenshotRecord[]>([]);
   const [selectedClip, setSelectedClip] = useState<ClipRecord | null>(null);
   const [pendingDelete, setPendingDelete] = useState<ClipRecord | null>(null);
+  const [pendingDeleteShot, setPendingDeleteShot] =
+    useState<ScreenshotRecord | null>(null);
   const [daemon, setDaemon] = useState<DaemonStatus>(DEFAULT_DAEMON);
   const [updateState, setUpdateState] = useState<UpdateState>({ state: "idle" });
 
@@ -64,10 +75,14 @@ export function App() {
 
   const refreshClips = useCallback(async () => {
     try {
-      const list = await api.listClips();
-      setClips(list);
+      const [clipList, shotList] = await Promise.all([
+        api.listClips(),
+        api.listScreenshots().catch(() => [] as ScreenshotRecord[]),
+      ]);
+      setClips(clipList);
+      setScreenshots(shotList);
       setSelectedClip((prev) =>
-        prev ? list.find((c) => c.id === prev.id) ?? null : null
+        prev ? clipList.find((c) => c.id === prev.id) ?? null : null
       );
     } catch {
       // ignore on first boot
@@ -126,14 +141,19 @@ export function App() {
   useEffect(() => {
     let cancelled = false;
     let lastClipId: string | null = null;
+    let lastShotId: string | null = null;
     let timer: ReturnType<typeof setTimeout>;
 
     const tick = async () => {
       const st = await api.getDaemonStatus().catch(() => DEFAULT_DAEMON);
       if (cancelled) return;
       setDaemon(st);
-      if (st.last_clip_id && st.last_clip_id !== lastClipId) {
+      if (
+        (st.last_clip_id && st.last_clip_id !== lastClipId) ||
+        (st.last_screenshot_id && st.last_screenshot_id !== lastShotId)
+      ) {
         lastClipId = st.last_clip_id;
+        lastShotId = st.last_screenshot_id;
         refreshClips();
       }
       timer = setTimeout(tick, st.running ? 1500 : 300);
@@ -229,6 +249,7 @@ export function App() {
           }
         }}
         clipCount={clips.length}
+        screenshotCount={screenshots.length}
         favoriteCount={clips.filter((c) => c.favorite).length}
       />
 
@@ -246,6 +267,33 @@ export function App() {
             config={config}
             onConfigSaved={setConfig}
             onRerunWizard={() => setShowWizard(true)}
+          />
+        ) : activeTab === "screenshots" ? (
+          <ScreenshotGallery
+            screenshots={screenshots}
+            screenshotHotkey={config.hotkeys.take_screenshot ?? ""}
+            onTakeNow={async () => {
+              try {
+                await api.sendDaemonCommand("take_screenshot");
+                setTimeout(refreshClips, 600);
+              } catch {
+                notify("Clippy Background isn't running yet.");
+              }
+            }}
+            onRename={async (shot, nextTitle) => {
+              await api.renameScreenshot(shot.id, nextTitle);
+              refreshClips();
+              notify("Screenshot renamed");
+            }}
+            onToggleFavorite={async (shot) => {
+              await api.toggleScreenshotFavorite(shot.id, !shot.favorite);
+              refreshClips();
+            }}
+            onDelete={(shot) => setPendingDeleteShot(shot)}
+            onCopy={async (shot) => {
+              await api.copyClipToClipboard(shot.file_path);
+              notify("Copied screenshot file to clipboard");
+            }}
           />
         ) : (
           <ClipLibrary
@@ -269,6 +317,16 @@ export function App() {
               await api.copyClipToClipboard(clip.file_path);
               notify("Copied clip file to clipboard");
             }}
+            onStitchClips={async (clipIds) => {
+              try {
+                const created = await api.stitchSelectedClips(clipIds, "");
+                await refreshClips();
+                setSelectedClip(created);
+                notify(`Stitched ${clipIds.length} clips into montage`);
+              } catch (e) {
+                notify(`Stitch failed: ${String(e)}`);
+              }
+            }}
           />
         )}
       </main>
@@ -291,6 +349,26 @@ export function App() {
           await api.deleteClip(target.id);
           refreshClips();
           notify("Clip deleted");
+        }}
+      />
+
+      <ConfirmModal
+        open={pendingDeleteShot !== null}
+        title="Delete this screenshot?"
+        description={
+          pendingDeleteShot
+            ? `"${pendingDeleteShot.title}" (${formatBytes(pendingDeleteShot.file_size_bytes)}) will be permanently removed from your computer.`
+            : ""
+        }
+        confirmLabel="Delete Screenshot"
+        onCancel={() => setPendingDeleteShot(null)}
+        onConfirm={async () => {
+          if (!pendingDeleteShot) return;
+          const target = pendingDeleteShot;
+          setPendingDeleteShot(null);
+          await api.deleteScreenshot(target.id);
+          refreshClips();
+          notify("Screenshot deleted");
         }}
       />
 

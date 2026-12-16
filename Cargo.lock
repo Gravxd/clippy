@@ -554,10 +554,13 @@ name = "clippy-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "directories",
+ "png 0.17.16",
  "rusqlite",
  "serde",
  "serde_json",
+ "uuid",
  "windows 0.58.0",
 ]
 

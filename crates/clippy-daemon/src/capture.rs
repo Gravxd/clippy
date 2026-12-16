@@ -2,20 +2,38 @@ use crate::buffer::ReplayBuffer;
 use crate::encoder::{mf_hardware::MfHardwareEncoder, EncoderConfig, VideoEncoder};
 use anyhow::{anyhow, Result};
 use clippy_core::config::CaptureSettings;
+use crossbeam_channel::{bounded, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
+
+pub struct CapturedFrameRgba {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
 
 pub struct CaptureSessionHandle {
     pub encoder_name: String,
     pub output_width: u32,
     pub output_height: u32,
     stop: Arc<AtomicBool>,
+    screenshot_req_tx: Sender<Sender<Result<CapturedFrameRgba>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl CaptureSessionHandle {
+    pub fn grab_screenshot(&self) -> Result<CapturedFrameRgba> {
+        let (reply_tx, reply_rx) = bounded(1);
+        self.screenshot_req_tx
+            .send(reply_tx)
+            .map_err(|_| anyhow!("capture thread not accepting screenshot requests"))?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| anyhow!("timed out capturing screenshot frame"))?
+    }
+
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
@@ -77,6 +95,64 @@ fn create_video_processor(
 }
 
 #[cfg(windows)]
+fn resolve_monitor_handle(
+    display_id: Option<&str>,
+) -> windows::Win32::Graphics::Gdi::HMONITOR {
+    use windows::Win32::Foundation::{BOOL, LPARAM, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFOEXW,
+        MONITOR_DEFAULTTOPRIMARY,
+    };
+
+    if let Some(target_id) = display_id.filter(|s| !s.is_empty()) {
+        struct SearchCtx<'a> {
+            target: &'a str,
+            found: Option<HMONITOR>,
+        }
+        unsafe extern "system" fn cb(
+            hmon: HMONITOR,
+            _hdc: HDC,
+            _rect: *mut RECT,
+            lparam: LPARAM,
+        ) -> BOOL {
+            let ctx = &mut *(lparam.0 as *mut SearchCtx<'_>);
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _).as_bool() {
+                let nul = info
+                    .szDevice
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(info.szDevice.len());
+                let dev = String::from_utf16_lossy(&info.szDevice[..nul]);
+                if dev.eq_ignore_ascii_case(ctx.target) {
+                    ctx.found = Some(hmon);
+                    return BOOL(0);
+                }
+            }
+            BOOL(1)
+        }
+        let mut ctx = SearchCtx {
+            target: target_id,
+            found: None,
+        };
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                HDC::default(),
+                None,
+                Some(cb),
+                LPARAM(&mut ctx as *mut _ as isize),
+            );
+        }
+        if let Some(hmon) = ctx.found {
+            return hmon;
+        }
+    }
+
+    unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
+}
+
+#[cfg(windows)]
 pub fn start_wgc_capture(
     target_hwnd: Option<isize>,
     settings: CaptureSettings,
@@ -88,7 +164,7 @@ pub fn start_wgc_capture(
     use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
     use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
     use windows::Graphics::DirectX::DirectXPixelFormat;
-    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
     };
@@ -104,7 +180,6 @@ pub fn start_wgc_capture(
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
     use windows::Win32::System::WinRT::Direct3D11::{
         CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
     };
@@ -112,6 +187,10 @@ pub fn start_wgc_capture(
     use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
     let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<(String, u32, u32)>>(1);
+    let (screenshot_req_tx, screenshot_req_rx): (
+        Sender<Sender<Result<CapturedFrameRgba>>>,
+        Receiver<Sender<Result<CapturedFrameRgba>>>,
+    ) = bounded(4);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = stop.clone();
 
@@ -174,7 +253,7 @@ pub fn start_wgc_capture(
                 let item: GraphicsCaptureItem = if let Some(raw_hwnd) = target_hwnd {
                     interop.CreateForWindow(HWND(raw_hwnd as *mut _))?
                 } else {
-                    let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+                    let hmon = resolve_monitor_handle(settings.display_id.as_deref());
                     interop.CreateForMonitor(hmon)?
                 };
 
@@ -269,7 +348,7 @@ pub fn start_wgc_capture(
         })();
 
         let (
-            _device,
+            device,
             context,
             winrt_device,
             frame_pool,
@@ -375,6 +454,83 @@ pub fn start_wgc_capture(
 
             if !paused.load(Ordering::Relaxed) && !resized_this_tick {
                 if let Some((src_tex, cw, ch)) = &last_tex {
+                    // Handle any on-demand screenshot grab cleanly via a temporary CPU-read staging texture
+                    while let Ok(reply_tx) = screenshot_req_rx.try_recv() {
+                        let shot_res = unsafe {
+                            use windows::Win32::Graphics::Direct3D11::{
+                                D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE,
+                                D3D11_MAP_READ, D3D11_USAGE_STAGING,
+                            };
+                            let mut sdesc = D3D11_TEXTURE2D_DESC::default();
+                            src_tex.GetDesc(&mut sdesc);
+                            let sw = (*cw).min(sdesc.Width as i32).max(2) as u32;
+                            let sh = (*ch).min(sdesc.Height as i32).max(2) as u32;
+                            let staging_desc = D3D11_TEXTURE2D_DESC {
+                                Width: sw,
+                                Height: sh,
+                                MipLevels: 1,
+                                ArraySize: 1,
+                                Format: sdesc.Format,
+                                SampleDesc: DXGI_SAMPLE_DESC {
+                                    Count: 1,
+                                    Quality: 0,
+                                },
+                                Usage: D3D11_USAGE_STAGING,
+                                BindFlags: 0,
+                                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                                MiscFlags: 0,
+                            };
+                            let mut st_opt: Option<ID3D11Texture2D> = None;
+                            device
+                                .CreateTexture2D(&staging_desc, None, Some(&mut st_opt))
+                                .map_err(|e| anyhow!("CreateTexture2D staging failed: {e}"))
+                                .and_then(|()| {
+                                    let st = st_opt
+                                        .ok_or_else(|| anyhow!("staging texture was None"))?;
+                                    let src_box = D3D11_BOX {
+                                        left: 0,
+                                        top: 0,
+                                        front: 0,
+                                        right: sw,
+                                        bottom: sh,
+                                        back: 1,
+                                    };
+                                    context.CopySubresourceRegion(
+                                        &st,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        src_tex,
+                                        0,
+                                        Some(&src_box),
+                                    );
+                                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                                    context
+                                        .Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                                        .map_err(|e| anyhow!("Map staging failed: {e}"))?;
+                                    let row_bytes = (sw as usize) * 4;
+                                    let pitch = mapped.RowPitch as usize;
+                                    let mut bgra = Vec::with_capacity(row_bytes * sh as usize);
+                                    let base = mapped.pData as *const u8;
+                                    for row in 0..(sh as usize) {
+                                        let slice = std::slice::from_raw_parts(
+                                            base.add(row * pitch),
+                                            row_bytes,
+                                        );
+                                        bgra.extend_from_slice(slice);
+                                    }
+                                    context.Unmap(&st, 0);
+                                    Ok(CapturedFrameRgba {
+                                        width: sw,
+                                        height: sh,
+                                        bgra,
+                                    })
+                                })
+                        };
+                        let _ = reply_tx.send(shot_res);
+                    }
+
                     unsafe {
                         let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                             FourCC: 0,
@@ -494,6 +650,7 @@ pub fn start_wgc_capture(
         output_width,
         output_height,
         stop,
+        screenshot_req_tx,
         thread: Some(thread),
     })
 }

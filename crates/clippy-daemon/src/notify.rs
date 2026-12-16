@@ -218,6 +218,19 @@ fn render_pill_backdrop(buf: &mut [u8], w: usize, h: usize, pad: f32) {
 /// that glides smoothly into the top-right corner over games and fades out gently.
 #[cfg(windows)]
 pub fn show_clip_saved_toast(game_name: String, duration_secs: u32) {
+    let dur_label = if duration_secs >= 60 && duration_secs % 60 == 0 {
+        format!("{}m", duration_secs / 60)
+    } else {
+        format!("{duration_secs}s")
+    };
+    show_overlay_toast("Clip Saved".to_string(), format!("{game_name} · {dur_label}"));
+}
+
+#[cfg(not(windows))]
+pub fn show_clip_saved_toast(_game_name: String, _duration_secs: u32) {}
+
+#[cfg(windows)]
+pub fn show_overlay_toast(heading: String, subtitle: String) {
     std::thread::spawn(move || {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
@@ -383,7 +396,7 @@ pub fn show_clip_saved_toast(game_name: String, duration_secs: u32) {
                     right: PAD + PILL_W - 18,
                     bottom: PAD + 27,
                 };
-                let mut t1: Vec<u16> = OsStr::new("Clip Saved").encode_wide().collect();
+                let mut t1: Vec<u16> = OsStr::new(&heading).encode_wide().collect();
                 DrawTextW(
                     text_dc,
                     &mut t1,
@@ -404,12 +417,6 @@ pub fn show_clip_saved_toast(game_name: String, duration_secs: u32) {
 
                 text_slice.fill(0);
                 SelectObject(text_dc, sub_font);
-                let dur_label = if duration_secs >= 60 && duration_secs % 60 == 0 {
-                    format!("{}m", duration_secs / 60)
-                } else {
-                    format!("{duration_secs}s")
-                };
-                let subtitle = format!("{game_name} · {dur_label}");
                 let mut r2 = RECT {
                     left: PAD + 52,
                     top: PAD + 27,
@@ -510,4 +517,4 @@ pub fn show_clip_saved_toast(game_name: String, duration_secs: u32) {
 }
 
 #[cfg(not(windows))]
-pub fn show_clip_saved_toast(_game_name: String, _duration_secs: u32) {}
+pub fn show_overlay_toast(_heading: String, _subtitle: String) {}

@@ -54,6 +54,20 @@ pub struct ClipRecord {
     pub bookmarks: Vec<f64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScreenshotRecord {
+    pub id: String,
+    pub title: String,
+    pub game_name: String,
+    pub process_name: String,
+    pub file_path: String,
+    pub created_at: String,
+    pub file_size_bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub favorite: bool,
+}
+
 pub struct ClippyDb {
     conn: Connection,
 }
@@ -95,7 +109,20 @@ impl ClippyDb {
                 bookmarks_json TEXT NOT NULL DEFAULT '[]'
             );
             CREATE INDEX IF NOT EXISTS idx_clips_created_at ON clips(created_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_clips_game_name ON clips(game_name);",
+            CREATE INDEX IF NOT EXISTS idx_clips_game_name ON clips(game_name);
+            CREATE TABLE IF NOT EXISTS screenshots (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                game_name TEXT NOT NULL,
+                process_name TEXT NOT NULL,
+                file_path TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                file_size_bytes INTEGER NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                favorite INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_screenshots_created_at ON screenshots(created_at DESC);",
         )?;
         Ok(())
     }
@@ -225,6 +252,88 @@ impl ClippyDb {
             }
         }
         Ok(removed)
+    }
+
+    pub fn insert_screenshot(&self, shot: &ScreenshotRecord) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO screenshots (
+                id, title, game_name, process_name, file_path,
+                created_at, file_size_bytes, width, height, favorite
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                shot.id,
+                shot.title,
+                shot.game_name,
+                shot.process_name,
+                shot.file_path,
+                shot.created_at,
+                shot.file_size_bytes as i64,
+                shot.width,
+                shot.height,
+                if shot.favorite { 1 } else { 0 },
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_screenshots(&self) -> Result<Vec<ScreenshotRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, game_name, process_name, file_path,
+                    created_at, file_size_bytes, width, height, favorite
+             FROM screenshots
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ScreenshotRecord {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                game_name: row.get(2)?,
+                process_name: row.get(3)?,
+                file_path: row.get(4)?,
+                created_at: row.get(5)?,
+                file_size_bytes: row.get::<_, i64>(6)?.max(0) as u64,
+                width: row.get(7)?,
+                height: row.get(8)?,
+                favorite: row.get::<_, i64>(9)? != 0,
+            })
+        })?;
+        let mut shots = Vec::new();
+        for r in rows {
+            shots.push(r?);
+        }
+        Ok(shots)
+    }
+
+    pub fn update_screenshot_title(&self, id: &str, title: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE screenshots SET title = ?1 WHERE id = ?2",
+            params![title, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_screenshot_favorite(&self, id: &str, favorite: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE screenshots SET favorite = ?1 WHERE id = ?2",
+            params![if favorite { 1 } else { 0 }, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_screenshot(&self, id: &str, delete_file: bool) -> Result<bool> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file_path FROM screenshots WHERE id = ?1")?;
+        let path: Option<String> = stmt.query_row(params![id], |r| r.get(0)).ok();
+        let Some(file_path) = path else {
+            return Ok(false);
+        };
+        self.conn
+            .execute("DELETE FROM screenshots WHERE id = ?1", params![id])?;
+        if delete_file {
+            let _ = fs::remove_file(file_path);
+        }
+        Ok(true)
     }
 
     fn row_to_clip(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipRecord> {

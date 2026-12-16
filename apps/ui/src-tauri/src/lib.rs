@@ -2,13 +2,13 @@ mod updater;
 
 use clippy_core::audio_devices::{list_audio_devices, list_running_apps, AudioDevice, RunningApp};
 use clippy_core::config::{AppConfig, ResourceEstimate};
-use clippy_core::db::{ClipEdits, ClipRecord, ClippyDb};
+use clippy_core::db::{ClipEdits, ClipRecord, ClippyDb, ScreenshotRecord};
 use clippy_core::ipc::{DaemonCommand, DaemonStatus, DAEMON_IPC_ADDR};
 use clippy_core::media::{
     copy_file_to_clipboard, export_edited_clip, extract_isolated_audio_tracks, generate_filmstrip,
-    ExportOptions, ExportResult, ExtractedTrackFile,
+    stitch_clips, ExportOptions, ExportResult, ExtractedTrackFile,
 };
-use clippy_core::storage::{dir_size_bytes, list_drives, DriveInfo};
+use clippy_core::storage::{dir_size_bytes, list_displays, list_drives, DisplayInfo, DriveInfo};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -109,6 +109,11 @@ fn get_storage_overview(clips_dir: Option<String>) -> Result<StorageOverview, St
 }
 
 #[tauri::command]
+fn get_displays() -> Result<Vec<DisplayInfo>, String> {
+    list_displays().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn get_audio_devices() -> Result<Vec<AudioDevice>, String> {
     list_audio_devices().map_err(|e| e.to_string())
 }
@@ -195,6 +200,49 @@ async fn export_clip(
             .ok_or_else(|| "clip not found".to_string())?;
         let _ = db.save_clip_edits(&clip_id, &edits);
         export_edited_clip(&clip, &edits, &options).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn list_screenshots() -> Result<Vec<ScreenshotRecord>, String> {
+    let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+    db.list_screenshots().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn rename_screenshot(id: String, title: String) -> Result<(), String> {
+    let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+    db.update_screenshot_title(&id, &title)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn toggle_screenshot_favorite(id: String, favorite: bool) -> Result<(), String> {
+    let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+    db.set_screenshot_favorite(&id, favorite)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_screenshot(id: String) -> Result<bool, String> {
+    let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+    db.delete_screenshot(&id, true).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn stitch_selected_clips(clip_ids: Vec<String>, title: String) -> Result<ClipRecord, String> {
+    tokio::task::spawn_blocking(move || {
+        let cfg = AppConfig::load_or_default().map_err(|e| e.to_string())?;
+        let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+        let mut selected = Vec::new();
+        for id in clip_ids {
+            if let Some(c) = db.get_clip(&id).map_err(|e| e.to_string())? {
+                selected.push(c);
+            }
+        }
+        stitch_clips(&selected, &title, &cfg).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -349,6 +397,7 @@ pub fn run() {
             save_config,
             estimate_resources,
             get_storage_overview,
+            get_displays,
             get_audio_devices,
             get_running_apps,
             list_clips,
@@ -359,6 +408,11 @@ pub fn run() {
             prepare_clip_filmstrip,
             prepare_clip_audio_tracks,
             export_clip,
+            list_screenshots,
+            rename_screenshot,
+            toggle_screenshot_favorite,
+            delete_screenshot,
+            stitch_selected_clips,
             copy_clip_to_clipboard,
             get_daemon_status,
             send_daemon_command,

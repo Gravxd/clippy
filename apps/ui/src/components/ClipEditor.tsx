@@ -19,6 +19,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import type {
+  AspectRatio,
   AudioTrackKind,
   ClipEdits,
   ClipRecord,
@@ -87,6 +88,7 @@ export function ClipEditor({
 
   const [exportPreset, setExportPreset] =
     useState<ExportTargetSize>("original");
+  const [aspectRatio, setAspectRatio] = useState<AspectRatio>("original");
   const [saving, setSaving] = useState(false);
   const [exportingMode, setExportingMode] = useState<"export" | "copy" | null>(
     null
@@ -337,6 +339,7 @@ export function ClipEditor({
     try {
       const res = await api.exportClip(clip.id, edits, {
         target_size: exportPreset,
+        aspect_ratio: aspectRatio,
         copy_to_clipboard: copyToClipboard,
         output_path: null,
       });
@@ -464,6 +467,18 @@ export function ClipEditor({
               }}
               className="max-h-full max-w-full object-contain"
             />
+            {/* Live visual crop frame guide for 9:16 Vertical (Shorts/TikTok) or 1:1 Square */}
+            {aspectRatio !== "original" && (
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                <div
+                  className={`h-full border-2 border-accent/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.58)] ${
+                    aspectRatio === "vertical9x16"
+                      ? "aspect-[9/16]"
+                      : "aspect-square"
+                  }`}
+                />
+              </div>
+            )}
             {!playing && (
               <div className="absolute inset-0 bg-black/25 flex items-center justify-center">
                 <div className="w-16 h-16 rounded-full bg-accent/95 text-white flex items-center justify-center shadow-2xl shadow-accent/50 group-hover:scale-105 transition-transform">
@@ -646,9 +661,32 @@ export function ClipEditor({
               Export Clip
             </div>
 
-            <Select<ExportTargetSize>
-              value={exportPreset}
-              onChange={setExportPreset}
+            <div className="space-y-2">
+              <Select<AspectRatio>
+                value={aspectRatio}
+                onChange={setAspectRatio}
+                options={[
+                  {
+                    value: "original",
+                    label: "16:9 Landscape (Original)",
+                    hint: "Full game view",
+                  },
+                  {
+                    value: "vertical9x16",
+                    label: "9:16 Vertical",
+                    hint: "Centered crop for TikTok & Shorts",
+                  },
+                  {
+                    value: "square1x1",
+                    label: "1:1 Square",
+                    hint: "Centered square crop",
+                  },
+                ]}
+              />
+
+              <Select<ExportTargetSize>
+                value={exportPreset}
+                onChange={setExportPreset}
               options={[
                 {
                   value: "original",
@@ -672,6 +710,7 @@ export function ClipEditor({
                 },
               ]}
             />
+            </div>
 
             <div className="grid grid-cols-2 gap-2">
               <button
