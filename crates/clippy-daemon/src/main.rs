@@ -439,37 +439,55 @@ fn main() -> Result<()> {
                 DaemonCommand::ReloadConfig => {
                     if let Ok(new_cfg) = AppConfig::load_or_default() {
                         let _ = new_cfg.ensure_dirs();
+                        let old_cfg = shared.lock().config.clone();
+
+                        let hotkeys_changed = serde_json::to_string(&old_cfg.hotkeys).ok()
+                            != serde_json::to_string(&new_cfg.hotkeys).ok();
+                        let capture_changed = serde_json::to_string(&old_cfg.capture).ok()
+                            != serde_json::to_string(&new_cfg.capture).ok();
+                        let audio_changed = serde_json::to_string(&old_cfg.audio).ok()
+                            != serde_json::to_string(&new_cfg.audio).ok();
+                        let games_changed = serde_json::to_string(&old_cfg.games).ok()
+                            != serde_json::to_string(&new_cfg.games).ok();
+
                         buffer.set_duration_secs(new_cfg.capture.replay_duration_secs);
                         mic_muted.store(new_cfg.audio.mic_muted, Ordering::Relaxed);
 
-                        // Re-register hotkeys & controller combo
-                        hk_stop.store(true, Ordering::Relaxed);
-                        let _ = hk_handle.join();
-                        let _ = gp_handle.join();
-                        hk_stop = Arc::new(AtomicBool::new(false));
-                        hk_handle = spawn_hotkey_thread(
-                            new_cfg.hotkeys.clone(),
-                            hk_tx.clone(),
-                            hk_stop.clone(),
-                        );
-                        gp_handle = spawn_gamepad_thread(
-                            new_cfg.hotkeys.controller_save_clip.clone(),
-                            hk_tx.clone(),
-                            hk_stop.clone(),
-                        );
+                        if hotkeys_changed {
+                            hk_stop.store(true, Ordering::Relaxed);
+                            let _ = hk_handle.join();
+                            let _ = gp_handle.join();
+                            hk_stop = Arc::new(AtomicBool::new(false));
+                            hk_handle = spawn_hotkey_thread(
+                                new_cfg.hotkeys.clone(),
+                                hk_tx.clone(),
+                                hk_stop.clone(),
+                            );
+                            gp_handle = spawn_gamepad_thread(
+                                new_cfg.hotkeys.controller_save_clip.clone(),
+                                hk_tx.clone(),
+                                hk_stop.clone(),
+                            );
+                        }
 
-                        // Restart capture pipeline cleanly on next tick
-                        if let Some(c) = active_capture.take() {
-                            c.stop();
-                        }
-                        if let Some(a) = active_audio.take() {
-                            a.stop();
-                        }
-                        buffer.clear();
-                        current_target_hwnd = None;
                         shared.lock().config = new_cfg;
-                        last_scan = Instant::now() - Duration::from_secs(10);
-                        info!("reloaded Clippy config");
+
+                        // Only restart GPU capture/audio when capture, audio, or game rules actually changed
+                        // (UI-only changes like Accessibility, Startup, or Storage never interrupt recording)
+                        if capture_changed || audio_changed || games_changed {
+                            if let Some(c) = active_capture.take() {
+                                c.stop();
+                            }
+                            if let Some(a) = active_audio.take() {
+                                a.stop();
+                            }
+                            buffer.clear();
+                            current_target_hwnd = None;
+                            last_scan = Instant::now() - Duration::from_secs(10);
+                            info!("reloaded Clippy config (restarting capture pipeline)");
+                        } else {
+                            info!("reloaded Clippy config (no capture restart needed)");
+                        }
                     }
                 }
                 DaemonCommand::Shutdown => {

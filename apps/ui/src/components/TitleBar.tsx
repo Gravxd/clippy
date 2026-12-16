@@ -89,17 +89,24 @@ export function TitleBar({
                 ) : (
                   <span
                     data-tauri-drag-region
+                    title={daemon.last_error ?? undefined}
                     className="flex items-center gap-2 text-zinc-300 pointer-events-none"
                   >
                     <span
                       className={`w-2 h-2 rounded-full ${
-                        daemon.paused
-                          ? "bg-amber-400"
-                          : "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]"
+                        !daemon.capturing
+                          ? "bg-rose-500"
+                          : daemon.paused
+                            ? "bg-amber-400"
+                            : "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]"
                       }`}
                     />
                     <span className="text-zinc-500">
-                      {daemon.paused ? "Paused:" : "Now Clipping:"}
+                      {!daemon.capturing
+                        ? "Recorder Error:"
+                        : daemon.paused
+                          ? "Paused:"
+                          : "Now Clipping:"}
                     </span>
                     <span className="font-semibold text-zinc-100 truncate max-w-[180px]">
                       {daemon.active_game ?? "Desktop"}
