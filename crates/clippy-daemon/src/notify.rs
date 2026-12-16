@@ -460,9 +460,9 @@ pub fn show_overlay_toast(heading: String, subtitle: String) {
 
             let start = std::time::Instant::now();
             let mut msg = MSG::default();
-            const TOTAL_MS: f32 = 2450.0;
+            const TOTAL_MS: f32 = 4800.0;
             const IN_MS: f32 = 240.0;
-            const OUT_START_MS: f32 = 2080.0;
+            const OUT_START_MS: f32 = 4350.0;
 
             while (start.elapsed().as_millis() as f32) < TOTAL_MS {
                 while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE).as_bool() {
