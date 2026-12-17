@@ -14,8 +14,55 @@ export interface ReleaseNotes {
 
 export const CHANGELOG: ReleaseNotes[] = [
   {
-    version: "0.1.10",
+    version: "0.1.11",
     date: "Latest",
+    headline: "Smart Full Screen Capture, Live Capture Switcher, Installed Game Cards & Library Upgrades",
+    changes: [
+      {
+        kind: "added",
+        text: "Smart Full Screen capture is now the default so overlays and notifications show up naturally, following whichever monitor your game is on while keeping game tagging, Discord Rich Presence, and Clippy's own overlays hidden from recordings. Switch between Full Screen and Game Window anytime in Settings → Capture.",
+      },
+      {
+        kind: "added",
+        text: "Clickable TitleBar capture switcher: click the live \"Clipping\" status to switch instantly between Auto, Whole Screen (any monitor), or any open window like FiveM or Discord.",
+      },
+      {
+        kind: "added",
+        text: "Auto-detected Installed Game Cards in Settings → Games across Steam, Epic, Rockstar, Xbox Game Pass, Ubisoft, EA, Battle.net, GOG, Riot, FiveM, and Roblox, with cover art and 1-click per-game quality overrides without launching the game first.",
+      },
+      {
+        kind: "added",
+        text: "Import external clips (.mp4, .mkv, .webm, .mov, .avi) via the Import button or by dragging and dropping files straight onto your Clip Library.",
+      },
+      {
+        kind: "added",
+        text: "Library power shortcuts: press Ctrl+A to select all filtered clips, or right-click any game tab to Select All, Favorite All, Delete Non-Favorites, or Delete All clips for that game.",
+      },
+      {
+        kind: "added",
+        text: "Editor Bookmarks menu: jump directly to saved markers and click Save ±15s to create a standalone lossless highlight clip without modifying your original Full Session recording.",
+      },
+      {
+        kind: "added",
+        text: "Added an Automatically Check for Updates toggle in Settings → System (on by default; fails silently when offline so it never interrupts you).",
+      },
+      {
+        kind: "improved",
+        text: "Reorganized Settings with horizontal underline sub-tabs (including separate Output and Microphone views) and upgraded the left Sidebar with quick-jump Games, Recordings, and a live Storage meter.",
+      },
+      {
+        kind: "fixed",
+        text: "Fixed 720p/1080p clips appearing small inside a black box during fullscreen playback on 1440p/4K monitors in the Clip Editor.",
+      },
+      {
+        kind: "fixed",
+        text: "Fixed Offline Voice Command accidentally triggering on partial phrases (like \"clip that\" when your wake phrase is \"leo clip that\") and added automatic recovery after sleep or mic changes.",
+      },
+    ],
+  },
+  {
+    version: "0.1.10",
+    date: "Previous",
     headline: "Crash-Safe Disk Streaming, AMD/Intel Export Support, Help Modal & Security Hardening",
     changes: [
       {

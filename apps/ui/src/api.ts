@@ -4,6 +4,8 @@ import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import type {
   AppConfig,
   AudioDevice,
+  CaptureTargetOverride,
+  CaptureWindowInfo,
   CleanupResult,
   ClipEdits,
   ClipRecord,
@@ -15,6 +17,7 @@ import type {
   GifExportOptions,
   GrabFrameOptions,
   HardwareCapabilities,
+  InstalledGame,
   ResourceEstimate,
   RunningApp,
   ScreenshotRecord,
@@ -38,6 +41,22 @@ export const api = {
   getAudioLevels: (deviceIds: string[]) =>
     invoke<Record<string, number>>("get_audio_levels", { deviceIds }),
   getRunningApps: () => invoke<RunningApp[]>("get_running_apps"),
+  discoverInstalledGames: () => invoke<InstalledGame[]>("discover_installed_games"),
+  listCaptureWindows: () => invoke<CaptureWindowInfo[]>("list_capture_windows"),
+  setCaptureOverride: (target: CaptureTargetOverride) =>
+    invoke<void>("set_capture_override", { target }),
+  importClips: (paths: string[], gameName?: string | null) =>
+    invoke<ClipRecord[]>("import_clips", { paths, gameName: gameName ?? null }),
+  extractBookmarkClip: (
+    clipId: string,
+    bookmarkSecs: number,
+    halfWindowSecs?: number
+  ) =>
+    invoke<ClipRecord>("extract_bookmark_clip", {
+      clipId,
+      bookmarkSecs,
+      halfWindowSecs: halfWindowSecs ?? 15,
+    }),
   getGameIcons: () => invoke<Record<string, string>>("get_game_icons"),
   listClips: () => invoke<ClipRecord[]>("list_clips"),
   saveClipEdits: (clipId: string, edits: ClipEdits) =>
@@ -184,6 +203,21 @@ export const api = {
       ],
     });
     return typeof selected === "string" ? selected : null;
+  },
+
+  pickImportVideos: async (): Promise<string[]> => {
+    const selected = await open({
+      multiple: true,
+      title: "Import Video Clips",
+      filters: [
+        {
+          name: "Video Files",
+          extensions: ["mp4", "mkv", "webm", "mov", "m4v", "avi"],
+        },
+      ],
+    });
+    if (Array.isArray(selected)) return selected;
+    return typeof selected === "string" ? [selected] : [];
   },
 
   revealInExplorer: (path: string) => revealItemInDir(path),

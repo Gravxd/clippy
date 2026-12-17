@@ -8,16 +8,24 @@ use clippy_core::config::{AppConfig, ResourceEstimate};
 use clippy_core::db::{ClipEdits, ClipRecord, ClippyDb, ScreenshotRecord};
 use clippy_core::game_icons::resolve_game_icons;
 use clippy_core::hardware::{probe_hardware_capabilities, HardwareCapabilities};
-use clippy_core::ipc::{DaemonCommand, DaemonStatus, DAEMON_IPC_ADDR};
+use clippy_core::installed_games::{
+    discover_installed_games as core_discover_installed_games, InstalledGame,
+};
+use clippy_core::ipc::{CaptureTargetOverride, DaemonCommand, DaemonStatus, DAEMON_IPC_ADDR};
 use clippy_core::media::{
     copy_file_to_clipboard, export_clip_audio as core_export_clip_audio,
-    export_clip_gif as core_export_clip_gif, export_edited_clip, extract_isolated_audio_tracks,
+    export_clip_gif as core_export_clip_gif, export_edited_clip,
+    extract_bookmark_clip as core_extract_bookmark_clip, extract_isolated_audio_tracks,
     generate_filmstrip, generate_track_waveforms, generate_waveform_peaks,
-    grab_clip_frame as core_grab_clip_frame, play_save_sound,
-    prepare_custom_save_sound as core_prepare_custom_save_sound, stitch_clips, AudioExportOptions,
-    ExportOptions, ExportResult, ExtractedTrackFile, GifExportOptions, GrabFrameOptions,
+    grab_clip_frame as core_grab_clip_frame, import_external_clip as core_import_external_clip,
+    play_save_sound, prepare_custom_save_sound as core_prepare_custom_save_sound, stitch_clips,
+    AudioExportOptions, ExportOptions, ExportResult, ExtractedTrackFile, GifExportOptions,
+    GrabFrameOptions,
 };
-use clippy_core::storage::{dir_size_bytes, list_displays, list_drives, DisplayInfo, DriveInfo};
+use clippy_core::storage::{
+    dir_size_bytes, list_capture_windows as core_list_capture_windows, list_displays, list_drives,
+    CaptureWindowInfo, DisplayInfo, DriveInfo,
+};
 use clippy_core::subtitles::{
     get_whisper_status as core_whisper_status, transcribe_clip_subtitles, SubtitleWord,
     WhisperStatus,
@@ -86,7 +94,8 @@ fn sync_windows_startup(enabled: bool) {
 fn sync_windows_startup(_enabled: bool) {}
 
 #[tauri::command]
-async fn save_config(config: AppConfig) -> Result<AppConfig, String> {
+async fn save_config(mut config: AppConfig) -> Result<AppConfig, String> {
+    config.capture.capture_mode_migrated = true;
     config.ensure_dirs().map_err(|e| e.to_string())?;
     config.save().map_err(|e| e.to_string())?;
     sync_windows_startup(config.launch_on_startup);
@@ -127,6 +136,62 @@ fn get_displays() -> Result<Vec<DisplayInfo>, String> {
 }
 
 #[tauri::command]
+fn list_capture_windows() -> Vec<CaptureWindowInfo> {
+    core_list_capture_windows()
+}
+
+#[tauri::command]
+async fn set_capture_override(target: CaptureTargetOverride) -> Result<(), String> {
+    send_daemon_command(DaemonCommand::SetCaptureOverride { target }).await
+}
+
+#[tauri::command]
+async fn import_clips(
+    paths: Vec<String>,
+    game_name: Option<String>,
+) -> Result<Vec<ClipRecord>, String> {
+    tokio::task::spawn_blocking(move || {
+        let cfg = AppConfig::load_or_default().map_err(|e| e.to_string())?;
+        let mut imported = Vec::new();
+        let mut last_err: Option<String> = None;
+        for p in paths {
+            match core_import_external_clip(&PathBuf::from(p), game_name.as_deref(), &cfg) {
+                Ok(rec) => imported.push(rec),
+                Err(e) => last_err = Some(e.to_string()),
+            }
+        }
+        if imported.is_empty() {
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+        }
+        Ok(imported)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn extract_bookmark_clip(
+    clip_id: String,
+    bookmark_secs: f64,
+    half_window_secs: Option<f64>,
+) -> Result<ClipRecord, String> {
+    tokio::task::spawn_blocking(move || {
+        let cfg = AppConfig::load_or_default().map_err(|e| e.to_string())?;
+        let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+        let clip = db
+            .get_clip(&clip_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Clip not found".to_string())?;
+        core_extract_bookmark_clip(&clip, bookmark_secs, half_window_secs.unwrap_or(15.0), &cfg)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn get_hardware_capabilities() -> HardwareCapabilities {
     probe_hardware_capabilities()
 }
@@ -139,6 +204,120 @@ fn get_audio_devices() -> Result<Vec<AudioDevice>, String> {
 #[tauri::command]
 fn get_running_apps() -> Result<Vec<RunningApp>, String> {
     list_running_apps().map_err(|e| e.to_string())
+}
+
+const KNOWN_STEAM_COVER_IDS: &[(&str, &str)] = &[
+    ("grandtheftautov", "271590"),
+    ("grandtheftautovlegacy", "271590"),
+    ("grandtheftautovenhanced", "3240220"),
+    ("reddeadredemption2", "1174180"),
+    ("rocketleague", "252950"),
+    ("rainbowsixsiege", "359550"),
+    ("tomclancysrainbowsixsiege", "359550"),
+    ("callofduty", "1938090"),
+    ("apexlegends", "1172470"),
+    ("overwatch2", "2357570"),
+    ("cyberpunk2077", "1091500"),
+    ("eldenring", "1245620"),
+    ("rust", "252490"),
+    ("helldivers2", "553850"),
+    ("destiny2", "1085660"),
+    ("warframe", "230410"),
+    ("readyornot", "1144200"),
+    ("marvelrivals", "2767030"),
+    ("baldursgate3", "1086940"),
+    ("palworld", "1623730"),
+    ("counterstrike2", "730"),
+    ("dota2", "570"),
+    ("deadlock", "1422450"),
+    ("pubgbattlegrounds", "578080"),
+    ("thefinals", "2073850"),
+    ("dayz", "221100"),
+    ("arcraiders", "1808500"),
+];
+
+fn normalize_cover_slug(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+async fn hydrate_missing_game_covers(games: &mut [InstalledGame]) {
+    let cache_dir = AppConfig::cache_dir().join("game-covers");
+    let _ = std::fs::create_dir_all(&cache_dir);
+
+    let mut to_fetch: Vec<(usize, PathBuf, String)> = Vec::new();
+    for (idx, g) in games.iter_mut().enumerate() {
+        if g.cover_path.is_some() {
+            continue;
+        }
+        let slug = normalize_cover_slug(&g.name);
+        if slug.is_empty() {
+            continue;
+        }
+        let cached = cache_dir.join(format!("{slug}.jpg"));
+        if cached.exists() {
+            g.cover_path = Some(cached.to_string_lossy().to_string());
+            continue;
+        }
+        if let Some((_, appid)) = KNOWN_STEAM_COVER_IDS.iter().find(|(k, _)| *k == slug) {
+            let url = format!(
+                "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{appid}/header.jpg"
+            );
+            to_fetch.push((idx, cached, url));
+        }
+    }
+
+    if to_fetch.is_empty() {
+        return;
+    }
+
+    let Ok(client) = reqwest::Client::builder()
+        .user_agent("Clippy")
+        .timeout(std::time::Duration::from_secs(4))
+        .build()
+    else {
+        return;
+    };
+
+    let futs = to_fetch.into_iter().map(|(idx, dest, url)| {
+        let client = client.clone();
+        async move {
+            let resp = client.get(&url).send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let is_image = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|ct| ct.starts_with("image/"))
+                .unwrap_or(false);
+            if !is_image {
+                return None;
+            }
+            let bytes = resp.bytes().await.ok()?;
+            if bytes.is_empty() || bytes.len() > 4 * 1024 * 1024 {
+                return None;
+            }
+            std::fs::write(&dest, &bytes).ok()?;
+            Some((idx, dest.to_string_lossy().to_string()))
+        }
+    });
+
+    for res in futures_util::future::join_all(futs).await.into_iter().flatten() {
+        games[res.0].cover_path = Some(res.1);
+    }
+}
+
+#[tauri::command]
+async fn discover_installed_games() -> Result<Vec<InstalledGame>, String> {
+    let mut games = tokio::task::spawn_blocking(core_discover_installed_games)
+        .await
+        .map_err(|e| e.to_string())?;
+    hydrate_missing_game_covers(&mut games).await;
+    Ok(games)
 }
 
 #[tauri::command]
@@ -643,16 +822,26 @@ pub fn run() {
                 stream_deck::auto_sync_if_installed();
             });
 
-            // Graceful startup update check + 15-minute background poll
+            // Graceful startup update check + 15-minute background poll (respects auto_check_updates)
             let handle = app.handle().clone();
             let poll_mgr = updater_for_setup.clone();
-            updater_for_setup.spawn_check(handle.clone(), true);
+            let auto_updates = AppConfig::load_or_default()
+                .map(|c| c.auto_check_updates)
+                .unwrap_or(true);
+            if auto_updates {
+                updater_for_setup.spawn_check(handle.clone(), true);
+            }
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(15 * 60));
                 interval.tick().await; // skip immediate tick
                 loop {
                     interval.tick().await;
-                    poll_mgr.spawn_check(handle.clone(), true);
+                    let enabled = AppConfig::load_or_default()
+                        .map(|c| c.auto_check_updates)
+                        .unwrap_or(true);
+                    if enabled {
+                        poll_mgr.spawn_check(handle.clone(), true);
+                    }
                 }
             });
 
@@ -664,10 +853,15 @@ pub fn run() {
             estimate_resources,
             get_storage_overview,
             get_displays,
+            list_capture_windows,
+            set_capture_override,
+            import_clips,
+            extract_bookmark_clip,
             get_hardware_capabilities,
             get_audio_devices,
             get_audio_levels,
             get_running_apps,
+            discover_installed_games,
             get_game_icons,
             list_clips,
             save_clip_edits,

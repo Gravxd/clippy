@@ -14,6 +14,7 @@ export interface CaptureSettings {
   capture_cursor: boolean;
   auto_record_games: boolean;
   capture_mode: CaptureMode;
+  capture_mode_migrated?: boolean;
   save_sound: boolean;
   save_sound_volume?: number;
   save_sound_custom_path?: string | null;
@@ -97,6 +98,7 @@ export interface AppConfig {
   start_minimized: boolean;
   minimize_to_tray: boolean;
   discord_rich_presence?: boolean;
+  auto_check_updates?: boolean;
   accessibility: AccessibilitySettings;
   capture: CaptureSettings;
   audio: AudioSettings;
@@ -163,6 +165,27 @@ export interface RunningApp {
   exe_name: string;
   pid: number;
 }
+
+export interface InstalledGame {
+  id: string;
+  name: string;
+  process_name: string;
+  launcher: string;
+  cover_path: string | null;
+  icon_path: string | null;
+  install_dir: string | null;
+}
+
+export interface CaptureWindowInfo {
+  hwnd: number;
+  title: string;
+  process_name: string;
+}
+
+export type CaptureTargetOverride =
+  | { mode: "auto" }
+  | { mode: "full_screen"; display_id?: string | null; label?: string | null }
+  | { mode: "window"; hwnd: number; title: string; process_name: string };
 
 export type AudioTrackKind = "mix" | "game" | "comms" | "mic" | "app";
 
@@ -362,6 +385,7 @@ export interface DaemonStatus {
   active_game: string | null;
   active_process: string | null;
   active_comms_pid: number | null;
+  capture_override?: CaptureTargetOverride;
   buffer_seconds_filled: number;
   buffer_ram_mb: number;
   encoder_name: string;

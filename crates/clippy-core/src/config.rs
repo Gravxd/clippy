@@ -72,6 +72,8 @@ pub struct CaptureSettings {
     pub capture_cursor: bool,
     pub auto_record_games: bool,
     pub capture_mode: CaptureMode,
+    #[serde(default)]
+    pub capture_mode_migrated: bool,
     pub save_sound: bool,
     #[serde(default = "default_sound_volume")]
     pub save_sound_volume: f32,
@@ -147,7 +149,8 @@ impl Default for CaptureSettings {
             codec: Codec::H264,
             capture_cursor: true,
             auto_record_games: true,
-            capture_mode: CaptureMode::ActiveGame,
+            capture_mode: CaptureMode::PrimaryMonitor,
+            capture_mode_migrated: true,
             save_sound: true,
             save_sound_volume: 0.8,
             save_sound_custom_path: None,
@@ -378,6 +381,8 @@ pub struct AppConfig {
     pub minimize_to_tray: bool,
     #[serde(default = "default_true")]
     pub discord_rich_presence: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     #[serde(default)]
     pub accessibility: AccessibilitySettings,
     pub capture: CaptureSettings,
@@ -395,6 +400,7 @@ impl Default for AppConfig {
             start_minimized: true,
             minimize_to_tray: true,
             discord_rich_presence: true,
+            auto_check_updates: true,
             accessibility: AccessibilitySettings::default(),
             capture: CaptureSettings::default(),
             audio: AudioSettings::default(),
@@ -431,8 +437,13 @@ impl AppConfig {
         }
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("failed reading config at {}", path.display()))?;
-        let cfg: Self = serde_json::from_str(&raw)
+        let mut cfg: Self = serde_json::from_str(&raw)
             .with_context(|| format!("failed parsing config at {}", path.display()))?;
+        if !cfg.capture.capture_mode_migrated {
+            cfg.capture.capture_mode = CaptureMode::PrimaryMonitor;
+            cfg.capture.capture_mode_migrated = true;
+            let _ = cfg.save();
+        }
         Ok(cfg)
     }
 
@@ -517,12 +528,34 @@ impl AppConfig {
     }
 
     pub fn effective_capture_for_process(&self, process_name: &str) -> CaptureSettings {
-        if let Some(ov) = self
-            .games
-            .overrides
-            .iter()
-            .find(|o| o.process_name.eq_ignore_ascii_case(process_name))
-        {
+        self.effective_capture_for_target(process_name, "")
+    }
+
+    pub fn effective_capture_for_target(
+        &self,
+        process_name: &str,
+        game_name: &str,
+    ) -> CaptureSettings {
+        let norm_game: String = game_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+
+        let matched = self.games.overrides.iter().find(|o| {
+            (!o.process_name.is_empty() && o.process_name.eq_ignore_ascii_case(process_name))
+                || (!norm_game.is_empty() && {
+                    let norm_ov: String = o
+                        .display_name
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .map(|c| c.to_ascii_lowercase())
+                        .collect();
+                    !norm_ov.is_empty() && norm_ov == norm_game
+                })
+        });
+
+        if let Some(ov) = matched {
             let mut c = self.capture.clone();
             c.resolution = ov.resolution;
             c.fps = ov.fps;

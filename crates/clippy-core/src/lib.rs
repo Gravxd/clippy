@@ -3,6 +3,7 @@ pub mod config;
 pub mod db;
 pub mod game_icons;
 pub mod hardware;
+pub mod installed_games;
 pub mod ipc;
 pub mod logging;
 pub mod media;
@@ -17,6 +18,7 @@ pub use config::{
 };
 pub use db::{AudioTrackKind, AudioTrackMeta, ClipEdits, ClipRecord, ClippyDb, ScreenshotRecord};
 pub use hardware::{probe_hardware_capabilities, HardwareCapabilities};
+pub use installed_games::{discover_installed_games, InstalledGame};
 pub use ipc::{DaemonCommand, DaemonStatus, DAEMON_IPC_ADDR};
 pub use media::{AspectRatio, ExportOptions, ExportResult, ExportTargetSize};
 pub use storage::{list_displays, DisplayInfo, DriveInfo};

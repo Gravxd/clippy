@@ -19,12 +19,15 @@ use buffer::{
     collect_crashed_session_dirs, mux_disk_session_to_clip, recover_crashed_sessions,
     save_snapshot_to_clip, DiskSessionMeta, FinalizedDiskSession, ReplayBuffer,
 };
-use capture::{start_wgc_capture, CaptureSessionHandle};
+use capture::{
+    monitor_handle_for_display, monitor_handle_for_window, start_wgc_capture, CaptureSessionHandle,
+    WgcTarget,
+};
 use discord_rpc::DiscordRpcHandle;
 use chrono::Local;
 use clippy_core::config::{AppConfig, CaptureMode, Codec};
 use clippy_core::db::{ClippyDb, ScreenshotRecord};
-use clippy_core::ipc::{DaemonCommand, DaemonStatus, DAEMON_IPC_ADDR};
+use clippy_core::ipc::{CaptureTargetOverride, DaemonCommand, DaemonStatus, DAEMON_IPC_ADDR};
 use clippy_core::media::save_bgra_png;
 use crossbeam_channel::unbounded;
 use game_detect::{detect_best_game_target, find_comms_root_pid, find_root_pids_for_apps};
@@ -340,7 +343,10 @@ fn main() -> Result<()> {
     let mut active_audio: Option<MultiTrackAudioHandle> = None;
     let mut active_rec_indicator: Option<RecordingIndicatorHandle> = None;
     let mut auto_session: Option<AutoSessionState> = None;
-    let mut current_target_hwnd: Option<isize> = None;
+    let mut current_wgc_target: Option<WgcTarget> = None;
+    let mut current_capture_profile: Option<(clippy_core::config::Resolution, u32, u32)> = None;
+    let mut current_sticky_game_hwnd: Option<isize> = None;
+    let mut current_override: CaptureTargetOverride = CaptureTargetOverride::Auto;
     let mut current_target_pid: Option<u32> = None;
     let mut current_comms_pid: Option<u32> = None;
     let mut current_excluded_pids: Vec<u32> = Vec::new();
@@ -409,7 +415,7 @@ fn main() -> Result<()> {
                             s.active_codec,
                         )
                     };
-                    let eff_cap = cfg.effective_capture_for_process(&proc_name);
+                    let eff_cap = cfg.effective_capture_for_target(&proc_name, &game);
                     if let Some(snapshot) = buffer.snapshot(eff_cap.replay_duration_secs) {
                         if cfg.capture.save_sound {
                             play_clip_saved_chime(
@@ -545,7 +551,7 @@ fn main() -> Result<()> {
                             s.active_codec,
                         )
                     };
-                    let eff_cap = cfg.effective_capture_for_process(&proc_name);
+                    let eff_cap = cfg.effective_capture_for_target(&proc_name, &game);
                     if buffer.is_long_recording().is_some() {
                         auto_session = None;
                         if let Some(ind) = active_rec_indicator.take() {
@@ -723,13 +729,19 @@ fn main() -> Result<()> {
                                 a.stop();
                             }
                             buffer.clear();
-                            current_target_hwnd = None;
+                            current_wgc_target = None;
                             last_scan = Instant::now() - Duration::from_secs(10);
                             info!("reloaded Clippy config (restarting capture pipeline)");
                         } else {
                             info!("reloaded Clippy config (no capture restart needed)");
                         }
                     }
+                }
+                DaemonCommand::SetCaptureOverride { target } => {
+                    info!("capture target override changed: {:?}", target);
+                    current_override = target.clone();
+                    shared.lock().status.capture_override = target;
+                    last_scan = Instant::now() - Duration::from_secs(10);
                 }
                 DaemonCommand::Shutdown => {
                     info!("shutting down Clippy daemon");
@@ -754,32 +766,119 @@ fn main() -> Result<()> {
             };
             let comms_pid = find_comms_root_pid(&comms_list);
             let excluded_pids = find_root_pids_for_apps(&cfg.audio.excluded_apps);
-            let detected_game = detect_best_game_target(&cfg, current_target_hwnd);
+            let detected_game = detect_best_game_target(&cfg, current_sticky_game_hwnd);
+            current_sticky_game_hwnd = detected_game.as_ref().map(|g| g.hwnd);
 
-            let desired = match cfg.capture.capture_mode {
-                CaptureMode::PrimaryMonitor => Some((None, None, "Desktop".to_string(), "desktop".to_string())),
-                CaptureMode::ActiveGame => {
-                    if let Some(t) = detected_game {
-                        Some((Some(t.hwnd), Some(t.pid), t.game_name, t.process_name))
-                    } else if cfg.capture.only_capture_games {
-                        None
+            // Auto-revert Window override if the pinned window was closed
+            #[cfg(windows)]
+            if let CaptureTargetOverride::Window { hwnd, .. } = &current_override {
+                let alive = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::IsWindow(
+                        windows::Win32::Foundation::HWND(*hwnd as *mut _),
+                    )
+                    .as_bool()
+                };
+                if !alive {
+                    info!("pinned capture window closed — reverting to Auto capture");
+                    current_override = CaptureTargetOverride::Auto;
+                    shared.lock().status.capture_override = CaptureTargetOverride::Auto;
+                }
+            }
+
+            // (wgc_target, target_pid, game_name, proc_name, is_game_running)
+            let desired: Option<(WgcTarget, Option<u32>, String, String, bool)> = match &current_override {
+                CaptureTargetOverride::FullScreen { display_id, label } => {
+                    let hmon = monitor_handle_for_display(
+                        display_id.as_deref().or(cfg.capture.display_id.as_deref()),
+                    );
+                    if let Some(t) = detected_game.clone() {
+                        Some((WgcTarget::Monitor(hmon), Some(t.pid), t.game_name, t.process_name, true))
                     } else {
-                        // No game running — keep desktop ready cleanly
-                        Some((None, None, "Desktop".to_string(), "desktop".to_string()))
+                        let name = label
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "Desktop".to_string());
+                        Some((WgcTarget::Monitor(hmon), None, name, "desktop".to_string(), false))
                     }
                 }
+                CaptureTargetOverride::Window {
+                    hwnd,
+                    title,
+                    process_name,
+                } => {
+                    #[cfg(windows)]
+                    let win_pid = {
+                        let mut p = 0u32;
+                        unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                                windows::Win32::Foundation::HWND(*hwnd as *mut _),
+                                Some(&mut p),
+                            );
+                        }
+                        if p != 0 { Some(p) } else { None }
+                    };
+                    #[cfg(not(windows))]
+                    let win_pid: Option<u32> = None;
+                    Some((
+                        WgcTarget::Window(*hwnd),
+                        win_pid,
+                        title.clone(),
+                        process_name.clone(),
+                        false,
+                    ))
+                }
+                CaptureTargetOverride::Auto => match cfg.capture.capture_mode {
+                    CaptureMode::PrimaryMonitor => {
+                        if let Some(t) = detected_game.clone() {
+                            // Smart Full Screen: follow the monitor the active game is on
+                            let hmon = monitor_handle_for_window(t.hwnd);
+                            Some((WgcTarget::Monitor(hmon), Some(t.pid), t.game_name, t.process_name, true))
+                        } else if cfg.capture.only_capture_games {
+                            None
+                        } else {
+                            let hmon = monitor_handle_for_display(cfg.capture.display_id.as_deref());
+                            Some((
+                                WgcTarget::Monitor(hmon),
+                                None,
+                                "Desktop".to_string(),
+                                "desktop".to_string(),
+                                false,
+                            ))
+                        }
+                    }
+                    CaptureMode::ActiveGame => {
+                        if let Some(t) = detected_game.clone() {
+                            Some((WgcTarget::Window(t.hwnd), Some(t.pid), t.game_name, t.process_name, true))
+                        } else if cfg.capture.only_capture_games {
+                            None
+                        } else {
+                            let hmon = monitor_handle_for_display(cfg.capture.display_id.as_deref());
+                            Some((
+                                WgcTarget::Monitor(hmon),
+                                None,
+                                "Desktop".to_string(),
+                                "desktop".to_string(),
+                                false,
+                            ))
+                        }
+                    }
+                },
             };
 
-            if let Some((target_hwnd, target_pid, game_name, proc_name)) = desired {
+            if let Some((wgc_target, target_pid, game_name, proc_name, is_game_running)) = desired {
+                let eff_cap = cfg.effective_capture_for_target(&proc_name, &game_name);
+                let eff_profile = (eff_cap.resolution, eff_cap.fps, eff_cap.bitrate_kbps);
                 let needs_restart = active_capture.is_none()
-                    || target_hwnd != current_target_hwnd
+                    || Some(wgc_target) != current_wgc_target
+                    || Some(eff_profile) != current_capture_profile
                     || comms_pid != current_comms_pid
-                    || excluded_pids != current_excluded_pids;
+                    || excluded_pids != current_excluded_pids
+                    || (cfg.audio.game_audio_only && target_pid != current_target_pid);
 
                 if needs_restart {
                     // Flush ANY active disk recording (full-session OR manual) BEFORE restarting
                     // capture/audio so resolution, codec, or track counts never mix inside one file.
-                    let target_changed = target_hwnd != current_target_hwnd;
+                    let target_changed = Some(wgc_target) != current_wgc_target;
                     let mut resume_auto_part: Option<u32> = None;
                     if buffer.is_long_recording().is_some() {
                         let prev_auto = auto_session.take();
@@ -815,11 +914,10 @@ fn main() -> Result<()> {
                     }
                     buffer.clear();
 
-                    let eff_cap = cfg.effective_capture_for_process(&proc_name);
                     buffer.set_duration_secs(eff_cap.replay_duration_secs);
 
                     match start_wgc_capture(
-                        target_hwnd,
+                        wgc_target,
                         eff_cap.clone(),
                         buffer.clone(),
                         epoch,
@@ -851,20 +949,21 @@ fn main() -> Result<()> {
                             s.status.last_error = None;
                             discord_rpc.update(
                                 s.config.discord_rich_presence,
-                                Some(&game_name),
-                                Some(&proc_name),
-                                target_pid,
+                                if is_game_running { Some(&game_name) } else { None },
+                                if is_game_running { Some(&proc_name) } else { None },
+                                if is_game_running { target_pid } else { None },
                                 s.status.paused,
                             );
                             active_capture = Some(handle);
                             active_audio = Some(audio_handle);
-                            current_target_hwnd = target_hwnd;
+                            current_wgc_target = Some(wgc_target);
+                            current_capture_profile = Some(eff_profile);
                             current_target_pid = target_pid;
                             current_comms_pid = comms_pid;
                             current_excluded_pids = excluded_pids;
 
                             // Auto-start crash-safe disk Full Session Recording when a game launches
-                            if target_hwnd.is_some()
+                            if is_game_running
                                 && cfg.capture.full_session_recording
                                 && auto_session.is_none()
                                 && buffer.is_long_recording().is_none()
@@ -908,30 +1007,108 @@ fn main() -> Result<()> {
                             s.status.last_error = Some(e.to_string());
                         }
                     }
-                } else if let Some(ref mut sess) = auto_session {
-                    // Check if current Full Session interval is ready to split & save
-                    let split_secs = (cfg.capture.full_session_split_mins.max(1) as f64) * 60.0;
-                    if let Some(elapsed_secs) = buffer.is_long_recording() {
-                        if elapsed_secs >= split_secs {
-                            let next_meta = build_disk_meta(
-                                &sess.game_name,
-                                &sess.process_name,
-                                sess.width,
-                                sess.height,
-                                sess.fps,
-                                sess.codec,
-                                None,
-                            );
-                            if let Some(finalized) = buffer.rotate_disk_recording(next_meta) {
-                                let part_num = sess.part;
-                                let _ = spawn_disk_session_save(
-                                    finalized,
-                                    cfg.clone(),
-                                    Some(part_num),
-                                    false,
-                                    shared.clone(),
+                } else {
+                    // Seamless metadata & Full Session sync when monitor stays identical (zero flicker!)
+                    let (out_w, out_h, out_codec, is_paused) = {
+                        let mut s = shared.lock();
+                        if s.status.active_game.as_deref() != Some(game_name.as_str())
+                            || s.status.active_process.as_deref() != Some(proc_name.as_str())
+                        {
+                            s.status.active_game = Some(game_name.clone());
+                            s.status.active_process = Some(proc_name.clone());
+                        }
+                        (s.output_width, s.output_height, s.active_codec, s.status.paused)
+                    };
+                    current_target_pid = target_pid;
+                    discord_rpc.update(
+                        cfg.discord_rich_presence,
+                        if is_game_running { Some(&game_name) } else { None },
+                        if is_game_running { Some(&proc_name) } else { None },
+                        if is_game_running { target_pid } else { None },
+                        is_paused,
+                    );
+
+                    // Handle Full Session start/stop transitions without resetting the monitor capture
+                    buffer.set_duration_secs(eff_cap.replay_duration_secs);
+                    if is_game_running
+                        && cfg.capture.full_session_recording
+                        && auto_session.is_none()
+                        && buffer.is_long_recording().is_none()
+                    {
+                        let meta = build_disk_meta(
+                            &game_name,
+                            &proc_name,
+                            out_w,
+                            out_h,
+                            eff_cap.fps,
+                            out_codec,
+                            None,
+                        );
+                        if let Err(e) = buffer.start_disk_recording(meta) {
+                            warn!("failed starting full-session disk recording: {e}");
+                        } else {
+                            if cfg.capture.show_recording_indicator {
+                                if let Some(ind) = active_rec_indicator.take() {
+                                    ind.stop();
+                                }
+                                active_rec_indicator =
+                                    Some(spawn_recording_indicator(cfg.capture.toast_position));
+                            }
+                            auto_session = Some(AutoSessionState {
+                                game_name: game_name.clone(),
+                                process_name: proc_name.clone(),
+                                width: out_w,
+                                height: out_h,
+                                fps: eff_cap.fps,
+                                codec: out_codec,
+                                part: 1,
+                            });
+                            info!("started crash-safe full-session auto-recording for {game_name}");
+                        }
+                    } else if !is_game_running && auto_session.is_some() {
+                        if let Some(sess) = auto_session.take() {
+                            if let Some(ind) = active_rec_indicator.take() {
+                                ind.stop();
+                            }
+                            if let Some(finalized) = buffer.stop_disk_recording() {
+                                if finalized.duration_secs >= 2.0 {
+                                    let _ = spawn_disk_session_save(
+                                        finalized,
+                                        cfg.clone(),
+                                        Some(sess.part),
+                                        true,
+                                        shared.clone(),
+                                    );
+                                } else {
+                                    let _ = std::fs::remove_dir_all(&finalized.dir);
+                                }
+                            }
+                        }
+                    } else if let Some(ref mut sess) = auto_session {
+                        // Check if current Full Session interval is ready to split & save
+                        let split_secs = (cfg.capture.full_session_split_mins.max(1) as f64) * 60.0;
+                        if let Some(elapsed_secs) = buffer.is_long_recording() {
+                            if elapsed_secs >= split_secs {
+                                let next_meta = build_disk_meta(
+                                    &sess.game_name,
+                                    &sess.process_name,
+                                    sess.width,
+                                    sess.height,
+                                    sess.fps,
+                                    sess.codec,
+                                    None,
                                 );
-                                sess.part += 1;
+                                if let Some(finalized) = buffer.rotate_disk_recording(next_meta) {
+                                    let part_num = sess.part;
+                                    let _ = spawn_disk_session_save(
+                                        finalized,
+                                        cfg.clone(),
+                                        Some(part_num),
+                                        false,
+                                        shared.clone(),
+                                    );
+                                    sess.part += 1;
+                                }
                             }
                         }
                     }
@@ -965,7 +1142,8 @@ fn main() -> Result<()> {
                         a.stop();
                     }
                     buffer.clear();
-                    current_target_hwnd = None;
+                    current_wgc_target = None;
+                    current_capture_profile = None;
                     current_target_pid = None;
                     current_comms_pid = None;
                     current_excluded_pids.clear();

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type MutableRefObject } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
+  Bookmark,
   Camera,
   Captions,
   Copy,
@@ -29,6 +30,7 @@ import {
   Undo2,
   Volume2,
   VolumeX,
+  X,
 } from "lucide-react";
 import type {
   AspectRatio,
@@ -199,6 +201,9 @@ export function ClipEditor({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [hideSilentMixer, setHideSilentMixer] = useState(false);
   const [bookmarks, setBookmarks] = useState<number[]>(() => [...(clip.bookmarks ?? [])]);
+  const [bookmarksOpen, setBookmarksOpen] = useState(false);
+  const [extractingBmIdx, setExtractingBmIdx] = useState<number | null>(null);
+  const bookmarksMenuRef = useRef<HTMLDivElement | null>(null);
   const [splitPoints, setSplitPoints] = useState<number[]>([]);
 
   const [playing, setPlaying] = useState(false);
@@ -570,6 +575,35 @@ export function ClipEditor({
     onUpdated();
     onNotify("Bookmark removed");
   };
+
+  const handleExtractBookmark = async (bmSecs: number, index: number) => {
+    setExtractingBmIdx(index);
+    try {
+      const created = await api.extractBookmarkClip(clip.id, bmSecs, 15);
+      onUpdated();
+      onNotify(
+        `Saved ${Math.round(created.duration_secs)}s highlight clip at ${formatDuration(bmSecs)}`
+      );
+    } catch (e) {
+      onNotify(`Could not save bookmark clip: ${String(e)}`);
+    } finally {
+      setExtractingBmIdx(null);
+    }
+  };
+
+  useEffect(() => {
+    if (!bookmarksOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (
+        bookmarksMenuRef.current &&
+        !bookmarksMenuRef.current.contains(e.target as Node)
+      ) {
+        setBookmarksOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [bookmarksOpen]);
 
   const previewTrim = () => {
     const v = videoRef.current;
@@ -1022,6 +1056,117 @@ export function ClipEditor({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          <div ref={bookmarksMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setBookmarksOpen((v) => !v)}
+              title="Jump to bookmarks or extract standalone highlight clips (Press B to add)"
+              className={`px-3 py-2 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                bookmarksOpen || bookmarks.length > 0
+                  ? "bg-surface-2 hover:bg-surface-3 border-white/[0.1] text-zinc-100"
+                  : "bg-surface-2 hover:bg-surface-3 border-zinc-800 text-zinc-300 hover:text-white"
+              }`}
+            >
+              <Bookmark
+                className={`w-3.5 h-3.5 ${
+                  bookmarks.length > 0
+                    ? "text-amber-400 fill-amber-400"
+                    : "text-zinc-400"
+                }`}
+              />
+              <span>Bookmarks</span>
+              {bookmarks.length > 0 && (
+                <span className="px-1.5 py-0.2 rounded bg-amber-500/15 text-[10px] font-mono font-bold text-amber-300 tabular-nums">
+                  {bookmarks.length}
+                </span>
+              )}
+            </button>
+
+            {bookmarksOpen && (
+              <div className="absolute right-0 top-full mt-1.5 w-80 rounded-lg bg-[#191b20] border border-white/[0.1] shadow-2xl z-50 overflow-hidden">
+                <div className="px-3.5 py-2.5 border-b border-white/[0.06] flex items-center justify-between gap-2">
+                  <div className="text-xs font-semibold text-white">
+                    Bookmarks ({bookmarks.length})
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleAddBookmark}
+                    className="px-2.5 py-1 rounded-md bg-accent hover:bg-accent-hover text-[11px] font-semibold text-white transition-colors"
+                  >
+                    + Add at {formatDuration(currentTime)}
+                  </button>
+                </div>
+
+                {bookmarks.length === 0 ? (
+                  <div className="px-3.5 py-5 text-center space-y-1">
+                    <div className="text-xs font-medium text-zinc-300">
+                      No bookmarks on this clip yet
+                    </div>
+                    <div className="text-[11px] text-zinc-500 leading-relaxed">
+                      Press <kbd className="px-1 py-0.5 rounded bg-surface-0 text-zinc-300 font-mono text-[10px]">B</kbd> while watching or use your in-game bookmark hotkey to mark moments.
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="max-h-64 overflow-y-auto divide-y divide-white/[0.05]">
+                      {bookmarks.map((bm, idx) => {
+                        const busy = extractingBmIdx === idx;
+                        return (
+                          <div
+                            key={`${bm}-${idx}`}
+                            className="px-3 py-2 flex items-center justify-between gap-2 hover:bg-white/[0.03] transition-colors"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => seekTo(bm)}
+                              className="flex items-center gap-2 min-w-0 text-left group"
+                            >
+                              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />
+                              <span className="font-mono text-xs font-semibold text-zinc-100 group-hover:text-accent tabular-nums">
+                                {formatDuration(bm)}
+                              </span>
+                              <span className="text-[11px] text-zinc-500 truncate">
+                                Moment #{idx + 1}
+                              </span>
+                            </button>
+
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                disabled={extractingBmIdx !== null}
+                                onClick={() => handleExtractBookmark(bm, idx)}
+                                title="Create a standalone ±15s highlight clip in your library without modifying this recording"
+                                className="px-2 py-1 rounded bg-surface-2 hover:bg-accent hover:text-white disabled:opacity-45 text-[11px] font-semibold text-zinc-200 flex items-center gap-1 transition-colors"
+                              >
+                                {busy ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Scissors className="w-3 h-3" />
+                                )}
+                                Save ±15s
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveBookmark(idx)}
+                                title="Remove bookmark"
+                                className="p-1 rounded text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 transition-colors"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <div className="px-3.5 py-2 border-t border-white/[0.06] bg-surface-0/60 text-[10px] text-zinc-500">
+                      Saving creates a separate highlight clip without changing this recording.
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
             onClick={() => setEditorMode((m) => !m)}
@@ -1106,7 +1251,9 @@ export function ClipEditor({
                 e.stopPropagation();
                 toggleFullscreen();
               }}
-              className="relative flex-1 min-h-[180px] rounded-2xl bg-black border border-zinc-800 overflow-hidden flex items-center justify-center cursor-pointer group"
+              className={`relative flex-1 min-h-[180px] bg-black overflow-hidden flex items-center justify-center cursor-pointer group ${
+                isFullscreen ? "rounded-none border-0" : "rounded-2xl border border-zinc-800"
+              }`}
             >
               <video
                 ref={videoRef}
@@ -1150,7 +1297,7 @@ export function ClipEditor({
                   setPlaying(false);
                   syncAllAudioTo(trimStart, false);
                 }}
-                className="max-h-full max-w-full object-contain"
+                className="w-full h-full object-contain"
               />
               {/* Live visual crop frame guide for 9:16 Vertical (Shorts/TikTok) or 1:1 Square */}
               {aspectRatio !== "original" && (

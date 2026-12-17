@@ -1,22 +1,23 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AlertTriangle } from "lucide-react";
 import { api, formatBytes } from "./api";
 import type {
   AppConfig,
+  CaptureTargetOverride,
   ClipRecord,
   DaemonStatus,
   ScreenshotRecord,
   UpdateState,
 } from "./types";
 import { OnboardingWizard } from "./components/OnboardingWizard";
-import { Sidebar, type NavTab } from "./components/Sidebar";
+import { Sidebar, type NavTab, type SidebarGameEntry } from "./components/Sidebar";
 import { ClipLibrary } from "./components/ClipLibrary";
 import { ScreenshotGallery } from "./components/ScreenshotGallery";
 import { ClipEditor } from "./components/ClipEditor";
 import { PluginsView } from "./components/PluginsView";
-import { SettingsView } from "./components/SettingsView";
+import { SettingsView, type SettingsSection } from "./components/SettingsView";
 import { ConfirmModal } from "./components/ConfirmModal";
 import { ChangelogModal } from "./components/ChangelogModal";
 import { HelpModal } from "./components/HelpModal";
@@ -46,6 +47,8 @@ export function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [showWizard, setShowWizard] = useState(false);
   const [activeTab, setActiveTab] = useState<NavTab>("clips");
+  const [sidebarGame, setSidebarGame] = useState<string>("All");
+  const [settingsSection, setSettingsSection] = useState<SettingsSection | undefined>(undefined);
   const [clips, setClips] = useState<ClipRecord[]>([]);
   const [screenshots, setScreenshots] = useState<ScreenshotRecord[]>([]);
   const [gameIcons, setGameIcons] = useState<Record<string, string>>({});
@@ -241,6 +244,28 @@ export function App() {
     };
   }, [refreshClips]);
 
+  const sidebarGames = useMemo<SidebarGameEntry[]>(() => {
+    const counts = new Map<string, number>();
+    for (const c of clips) {
+      const name = c.game_name || "Desktop";
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([name, count]) => ({
+        name,
+        count,
+        iconUrl: gameIcons[name],
+      }));
+  }, [clips, gameIcons]);
+
+  const storageUsedBytes = useMemo(
+    () =>
+      clips.reduce((s, c) => s + c.file_size_bytes, 0) +
+      screenshots.reduce((s, sh) => s + sh.file_size_bytes, 0),
+    [clips, screenshots]
+  );
+
   if (!config) {
     return (
       <div className="h-screen w-screen bg-surface-0 flex flex-col overflow-hidden">
@@ -315,6 +340,48 @@ export function App() {
     if (!started) notify("Could not start Clippy Background");
   };
 
+  const handleSelectCaptureOverride = async (target: CaptureTargetOverride) => {
+    setDaemon((d) => ({ ...d, capture_override: target }));
+    try {
+      await api.setCaptureOverride(target);
+      const label =
+        target.mode === "auto"
+          ? "Auto"
+          : target.mode === "full_screen"
+            ? target.label ?? "Whole Screen"
+            : target.title;
+      notify(`Capture target: ${label}`);
+      setTimeout(async () => {
+        const fresh = await api.getDaemonStatus().catch(() => null);
+        if (fresh) setDaemon(fresh);
+      }, 350);
+    } catch (e) {
+      notify(`Could not switch capture target: ${String(e)}`);
+    }
+  };
+
+  const handleImportClips = async (paths: string[], gameName?: string | null) => {
+    if (paths.length === 0) return;
+    try {
+      notify(
+        paths.length === 1
+          ? "Importing video..."
+          : `Importing ${paths.length} videos...`
+      );
+      const imported = await api.importClips(paths, gameName ?? null);
+      await refreshClips();
+      if (imported.length > 0) {
+        notify(
+          `Imported ${imported.length} ${imported.length === 1 ? "clip" : "clips"}`
+        );
+      } else {
+        notify("No supported video files were imported");
+      }
+    } catch (e) {
+      notify(`Import failed: ${String(e)}`);
+    }
+  };
+
   return (
     <div className="h-screen w-screen bg-surface-0 flex flex-col overflow-hidden relative">
       <TitleBar
@@ -324,10 +391,12 @@ export function App() {
         onSaveClipNow={handleSaveClipNow}
         onTogglePause={handleTogglePause}
         onStartDaemon={handleStartDaemon}
+        onSelectCaptureOverride={handleSelectCaptureOverride}
       />
       <div className="flex-1 flex overflow-hidden">
       <Sidebar
         activeTab={activeTab}
+        selectedGame={sidebarGame}
         collapsed={selectedClip !== null && editorMode}
         onSelectTab={(tab) => {
           if (selectedClip && editorDirty) {
@@ -337,7 +406,35 @@ export function App() {
           setSelectedClip(null);
           setEditorMode(false);
           setEditorDirty(false);
+          if (tab === "clips" || tab === "recordings" || tab === "favorites") {
+            setSidebarGame("All");
+          }
+          if (tab === "settings") {
+            setSettingsSection(undefined);
+          }
           setActiveTab(tab);
+        }}
+        onSelectGame={(game) => {
+          if (selectedClip && editorDirty) {
+            setPendingNav({ type: "tab", tab: "clips" });
+            return;
+          }
+          setSelectedClip(null);
+          setEditorMode(false);
+          setEditorDirty(false);
+          setSidebarGame(game);
+          setActiveTab("clips");
+        }}
+        onOpenStorageSettings={() => {
+          if (selectedClip && editorDirty) {
+            setPendingNav({ type: "tab", tab: "settings" });
+            return;
+          }
+          setSelectedClip(null);
+          setEditorMode(false);
+          setEditorDirty(false);
+          setSettingsSection("storage");
+          setActiveTab("settings");
         }}
         updateState={updateState}
         onInstallUpdate={async () => {
@@ -348,8 +445,12 @@ export function App() {
           }
         }}
         clipCount={clips.length}
+        recordingCount={clips.filter((c) => c.clip_type === "recording").length}
         screenshotCount={screenshots.length}
         favoriteCount={clips.filter((c) => c.favorite).length}
+        games={sidebarGames}
+        storageUsedBytes={storageUsedBytes}
+        storageMaxGb={config.storage.max_storage_gb}
         onOpenHelp={() => setHelpOpen(true)}
       />
 
@@ -378,6 +479,7 @@ export function App() {
             config={config}
             clips={clips}
             updateState={updateState}
+            initialSection={settingsSection}
             onInstallUpdate={async () => {
               try {
                 await api.installUpdate();
@@ -427,6 +529,9 @@ export function App() {
             clips={clips}
             gameIcons={gameIcons}
             onlyFavorites={activeTab === "favorites"}
+            onlyRecordings={activeTab === "recordings"}
+            selectedGame={sidebarGame}
+            onSelectedGameChange={setSidebarGame}
             saveHotkey={config.hotkeys.save_clip}
             showNotifications={config.capture.show_clip_notification}
             onToggleNotifications={toggleNotifications}
@@ -474,6 +579,7 @@ export function App() {
                 notify(`Stitch failed: ${String(e)}`);
               }
             }}
+            onImportClips={handleImportClips}
           />
         )}
       </main>
@@ -620,7 +726,7 @@ export function App() {
 
       <ChangelogModal
         open={changelogOpen && !showWizard}
-        currentVersion={appVersion || "0.1.10"}
+        currentVersion={appVersion || "0.1.11"}
         previousVersion={previousVersion}
         onClose={() => setChangelogOpen(false)}
       />

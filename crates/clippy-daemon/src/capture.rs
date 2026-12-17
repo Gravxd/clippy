@@ -156,9 +156,37 @@ fn resolve_monitor_handle(
     unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WgcTarget {
+    Window(isize),
+    Monitor(isize),
+}
+
+#[cfg(windows)]
+pub fn monitor_handle_for_window(raw_hwnd: isize) -> isize {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTOPRIMARY};
+    unsafe { MonitorFromWindow(HWND(raw_hwnd as *mut _), MONITOR_DEFAULTTOPRIMARY).0 as isize }
+}
+
+#[cfg(not(windows))]
+pub fn monitor_handle_for_window(_raw_hwnd: isize) -> isize {
+    0
+}
+
+#[cfg(windows)]
+pub fn monitor_handle_for_display(display_id: Option<&str>) -> isize {
+    resolve_monitor_handle(display_id).0 as isize
+}
+
+#[cfg(not(windows))]
+pub fn monitor_handle_for_display(_display_id: Option<&str>) -> isize {
+    0
+}
+
 #[cfg(windows)]
 pub fn start_wgc_capture(
-    target_hwnd: Option<isize>,
+    target: WgcTarget,
     settings: CaptureSettings,
     buffer: ReplayBuffer,
     epoch: Instant,
@@ -258,16 +286,23 @@ pub fn start_wgc_capture(
                     IGraphicsCaptureItemInterop,
                 >()?;
                 let (item, target_hmon): (GraphicsCaptureItem, windows::Win32::Graphics::Gdi::HMONITOR) =
-                    if let Some(raw_hwnd) = target_hwnd {
-                        let hwnd = HWND(raw_hwnd as *mut _);
-                        let hmon = windows::Win32::Graphics::Gdi::MonitorFromWindow(
-                            hwnd,
-                            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY,
-                        );
-                        (interop.CreateForWindow(hwnd)?, hmon)
-                    } else {
-                        let hmon = resolve_monitor_handle(settings.display_id.as_deref());
-                        (interop.CreateForMonitor(hmon)?, hmon)
+                    match target {
+                        WgcTarget::Window(raw_hwnd) => {
+                            let hwnd = HWND(raw_hwnd as *mut _);
+                            let hmon = windows::Win32::Graphics::Gdi::MonitorFromWindow(
+                                hwnd,
+                                windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY,
+                            );
+                            (interop.CreateForWindow(hwnd)?, hmon)
+                        }
+                        WgcTarget::Monitor(raw_hmon) => {
+                            let hmon = if raw_hmon != 0 {
+                                windows::Win32::Graphics::Gdi::HMONITOR(raw_hmon as *mut _)
+                            } else {
+                                resolve_monitor_handle(settings.display_id.as_deref())
+                            };
+                            (interop.CreateForMonitor(hmon)?, hmon)
+                        }
                     };
 
                 // Detect real Windows 11 DXGI HDR state for this monitor
@@ -718,7 +753,7 @@ pub fn start_wgc_capture(
 
 #[cfg(not(windows))]
 pub fn start_wgc_capture(
-    _target_hwnd: Option<isize>,
+    _target: WgcTarget,
     _settings: CaptureSettings,
     _buffer: ReplayBuffer,
     _epoch: Instant,

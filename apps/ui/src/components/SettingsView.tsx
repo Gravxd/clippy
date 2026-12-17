@@ -10,7 +10,6 @@ import {
   Headphones,
   Keyboard,
   Loader2,
-  Mic,
   Monitor,
   Music,
   Play,
@@ -32,6 +31,7 @@ import type {
   DriveInfo,
   GameOverride,
   HardwareCapabilities,
+  InstalledGame,
   ResourceEstimate,
   RunningApp,
   StorageOverview,
@@ -51,6 +51,7 @@ interface SettingsViewProps {
   config: AppConfig;
   clips: ClipRecord[];
   updateState: UpdateState;
+  initialSection?: SettingsSection;
   onInstallUpdate: () => void;
   onConfigSaved: (next: AppConfig) => void;
   onClipsChanged: () => void;
@@ -59,7 +60,7 @@ interface SettingsViewProps {
   onOpenChangelog?: () => void;
 }
 
-type SettingsSection =
+export type SettingsSection =
   | "capture"
   | "audio"
   | "hotkeys"
@@ -68,24 +69,107 @@ type SettingsSection =
   | "system"
   | "accessibility";
 
+const SECTION_TABS: Record<SettingsSection, { id: string; label: string }[]> = {
+  capture: [
+    { id: "quality", label: "Video Quality" },
+    { id: "source", label: "Source & Behavior" },
+    { id: "modes", label: "Recording Modes" },
+    { id: "alerts", label: "Alerts & Sounds" },
+  ],
+  audio: [
+    { id: "output", label: "Output & Apps" },
+    { id: "input", label: "Microphone" },
+  ],
+  hotkeys: [
+    { id: "recording", label: "Clipping & Recording" },
+    { id: "utilities", label: "Utilities & Controller" },
+  ],
+  games: [
+    { id: "installed", label: "Installed Games" },
+    { id: "overrides", label: "Quality Overrides" },
+    { id: "detection", label: "Detection & Exclusions" },
+  ],
+  storage: [
+    { id: "location", label: "Folder & Limit" },
+    { id: "cleanup", label: "Usage & Cleanup" },
+  ],
+  accessibility: [{ id: "display", label: "Display & Motion" }],
+  system: [
+    { id: "general", label: "Startup & Integrations" },
+    { id: "updates", label: "Updates & Logs" },
+  ],
+};
+
 const SECTIONS: {
   id: SettingsSection;
   label: string;
+  title: string;
+  subtitle: string;
   icon: typeof Video;
   group: "Capture" | "Preferences";
 }[] = [
-  { id: "capture", label: "Capture", icon: Video, group: "Capture" },
-  { id: "audio", label: "Audio", icon: Headphones, group: "Capture" },
-  { id: "hotkeys", label: "Keybinds", icon: Keyboard, group: "Capture" },
-  { id: "games", label: "Games", icon: Gamepad2, group: "Capture" },
-  { id: "storage", label: "Storage", icon: HardDrive, group: "Preferences" },
-  { id: "accessibility", label: "Accessibility", icon: Cog, group: "Preferences" },
-  { id: "system", label: "System", icon: Monitor, group: "Preferences" },
+  {
+    id: "capture",
+    label: "Capture",
+    title: "Capture & Quality",
+    subtitle: "Resolution, framerate, bitrate, and recording behavior.",
+    icon: Video,
+    group: "Capture",
+  },
+  {
+    id: "audio",
+    label: "Audio",
+    title: "Audio & Devices",
+    subtitle: "Separate output and microphone settings. Each enabled device records on its own track.",
+    icon: Headphones,
+    group: "Capture",
+  },
+  {
+    id: "hotkeys",
+    label: "Keybinds",
+    title: "Capture Keybinds",
+    subtitle: "Customize shortcuts for instant clips, long recordings, and timeline bookmarks.",
+    icon: Keyboard,
+    group: "Capture",
+  },
+  {
+    id: "games",
+    label: "Games",
+    title: "Games",
+    subtitle: "Click any installed game to customize its quality and clip length without launching it first.",
+    icon: Gamepad2,
+    group: "Capture",
+  },
+  {
+    id: "storage",
+    label: "Storage",
+    title: "Storage & Cleanup",
+    subtitle: "Choose where clips are saved, set a storage cap, or clear older footage.",
+    icon: HardDrive,
+    group: "Preferences",
+  },
+  {
+    id: "accessibility",
+    label: "Accessibility",
+    title: "Accessibility",
+    subtitle: "Adjust motion, contrast, and interface scaling for your display.",
+    icon: Cog,
+    group: "Preferences",
+  },
+  {
+    id: "system",
+    label: "System",
+    title: "System",
+    subtitle: "Windows startup behavior, Discord Rich Presence, logs, and updates.",
+    icon: Monitor,
+    group: "Preferences",
+  },
 ];
 
 interface SettingSearchItem {
   id: string;
   section: SettingsSection;
+  tab: string;
   title: string;
   description: string;
   keywords: string;
@@ -93,48 +177,51 @@ interface SettingSearchItem {
 
 const SETTINGS_INDEX: SettingSearchItem[] = [
   // Capture
-  { id: "capture-resolution", section: "capture", title: "Resolution & Framerate", description: "720p, 1080p, 1440p, 4K (2160p), Native and 30/60/120 fps", keywords: "quality 720p 1080p 1440p 2160p 4k native fps framerate" },
-  { id: "capture-length", section: "capture", title: "Clip Length", description: "Instant replay duration from 15s up to 10m", keywords: "duration replay buffer seconds minutes length" },
-  { id: "capture-bitrate", section: "capture", title: "Video Quality (Bitrate)", description: "Adjust sharpness vs file size in Mbps", keywords: "bitrate mbps sharpness compression quality" },
-  { id: "capture-game-only", section: "capture", title: "Only Capture While a Game Is Running", description: "Use 0% GPU on Desktop and start automatically when a game launches", keywords: "game only idle gpu desktop zero usage battery power" },
-  { id: "capture-full-session", section: "capture", title: "Full Session Recording", description: "Auto-record entire game sessions in split intervals from launch to close", keywords: "full session auto record parts interval split medal long recording" },
-  { id: "capture-voice-clip", section: "capture", title: "Voice Command (\"Clippy, clip that\")", description: "Hands-free offline voice trigger to save clips (off by default)", keywords: "voice command speech say clippy clip that hands free auto microphone" },
-  { id: "capture-notifications", section: "capture", title: "In-Game Clip Notification", description: "Subtle popup over your game when a clip saves", keywords: "toast alert popup notification overlay banner" },
-  { id: "capture-rec-pill", section: "capture", title: "Long Recording Corner Indicator", description: "Tiny pulsing REC timer pill while Long Recording is active", keywords: "rec indicator pill overlay long recording" },
-  { id: "capture-sound", section: "capture", title: "Clip Saved Sound, Custom Audio & Volume", description: "Default chime or custom .wav/.mp3 sound and volume slider", keywords: "chime audio sound volume ding custom wav mp3 ogg" },
-  { id: "capture-cursor", section: "capture", title: "Show Mouse Cursor", description: "Include your mouse pointer inside saved clips", keywords: "mouse pointer cursor" },
-  { id: "capture-overlay-pos", section: "capture", title: "Overlay Corner Position", description: "Choose which screen corner popups and REC appear in", keywords: "toast corner position top bottom left right" },
+  { id: "capture-resolution", section: "capture", tab: "quality", title: "Resolution & Framerate", description: "720p, 1080p, 1440p, 4K (2160p), Native and 30/60/120 fps", keywords: "quality 720p 1080p 1440p 2160p 4k native fps framerate" },
+  { id: "capture-source", section: "capture", tab: "source", title: "Capture Source & Display", description: "Full Screen (shows overlays & notifications) or Game Window only, plus monitor", keywords: "capture source mode full screen monitor window game overlay notification privacy display" },
+  { id: "capture-length", section: "capture", tab: "quality", title: "Clip Length", description: "Instant replay duration from 15s up to 10m", keywords: "duration replay buffer seconds minutes length" },
+  { id: "capture-bitrate", section: "capture", tab: "quality", title: "Video Quality (Bitrate)", description: "Adjust sharpness vs file size in Mbps", keywords: "bitrate mbps sharpness compression quality" },
+  { id: "capture-game-only", section: "capture", tab: "source", title: "Only Capture While a Game Is Running", description: "Use 0% GPU on Desktop and start automatically when a game launches", keywords: "game only idle gpu desktop zero usage battery power" },
+  { id: "capture-full-session", section: "capture", tab: "modes", title: "Full Session Recording", description: "Auto-record entire game sessions in split intervals from launch to close", keywords: "full session auto record parts interval split medal long recording" },
+  { id: "capture-voice-clip", section: "capture", tab: "modes", title: "Voice Command (\"Clippy, clip that\")", description: "Hands-free offline voice trigger to save clips (off by default)", keywords: "voice command speech say clippy clip that hands free auto microphone" },
+  { id: "capture-notifications", section: "capture", tab: "alerts", title: "In-Game Clip Notification", description: "Subtle popup over your game when a clip saves", keywords: "toast alert popup notification overlay banner" },
+  { id: "capture-rec-pill", section: "capture", tab: "alerts", title: "Long Recording Corner Indicator", description: "Tiny pulsing REC timer pill while Long Recording is active", keywords: "rec indicator pill overlay long recording" },
+  { id: "capture-sound", section: "capture", tab: "alerts", title: "Clip Saved Sound, Custom Audio & Volume", description: "Default chime or custom .wav/.mp3 sound and volume slider", keywords: "chime audio sound volume ding custom wav mp3 ogg" },
+  { id: "capture-cursor", section: "capture", tab: "source", title: "Show Mouse Cursor", description: "Include your mouse pointer inside saved clips", keywords: "mouse pointer cursor" },
+  { id: "capture-overlay-pos", section: "capture", tab: "alerts", title: "Overlay Corner Position", description: "Choose which screen corner popups and REC appear in", keywords: "toast corner position top bottom left right" },
   // Audio
-  { id: "audio-devices", section: "audio", title: "Output & Input Audio Devices", description: "Multi-track speakers, headsets, Wave Link, and microphones", keywords: "speakers headset headphones mic microphone wave link devices volume" },
-  { id: "audio-noise-gate", section: "audio", title: "Mic Noise Gate", description: "Keep keyboard clatter and background hum out of your mic", keywords: "microphone cleanup threshold noise gate keyboard fan" },
-  { id: "audio-ptt", section: "audio", title: "Push-to-Talk Key", description: "Only record your mic while holding a chosen key", keywords: "ptt push to talk mic hotkey keybind" },
-  { id: "audio-game-only", section: "audio", title: "Record Game Audio Only", description: "Silence browsers, Spotify, YouTube Music, and alerts", keywords: "game audio only music spotify youtube chrome" },
-  { id: "audio-isolate-discord", section: "audio", title: "Isolate Discord on Separate Track", description: "Record Discord voice chat on its own track for the mixer", keywords: "discord voice chat comms separate track isolate" },
-  { id: "audio-mute-apps", section: "audio", title: "Mute Specific Apps in Clips", description: "Exclude Spotify, Chrome, Edge, Firefox, or Brave audio", keywords: "mute exclude apps spotify chrome youtube music firefox brave" },
+  { id: "audio-devices", section: "audio", tab: "output", title: "Output Audio Devices", description: "Multi-track speakers, headsets, and Wave Link outputs", keywords: "speakers headset headphones output wave link devices volume" },
+  { id: "audio-noise-gate", section: "audio", tab: "input", title: "Mic Noise Gate", description: "Keep keyboard clatter and background hum out of your mic", keywords: "microphone cleanup threshold noise gate keyboard fan input" },
+  { id: "audio-ptt", section: "audio", tab: "input", title: "Push-to-Talk Key", description: "Only record your mic while holding a chosen key", keywords: "ptt push to talk mic hotkey keybind input" },
+  { id: "audio-game-only", section: "audio", tab: "output", title: "Record Game Audio Only", description: "Silence browsers, Spotify, YouTube Music, and alerts", keywords: "game audio only music spotify youtube chrome" },
+  { id: "audio-isolate-discord", section: "audio", tab: "output", title: "Isolate Discord on Separate Track", description: "Record Discord voice chat on its own track for the mixer", keywords: "discord voice chat comms separate track isolate" },
+  { id: "audio-mute-apps", section: "audio", tab: "output", title: "Mute Specific Apps in Clips", description: "Exclude Spotify, Chrome, Edge, Firefox, or Brave audio", keywords: "mute exclude apps spotify chrome youtube music firefox brave" },
   // Keybinds
-  { id: "hotkey-save", section: "hotkeys", title: "Save Clip Keybinds", description: "Primary & secondary shortcuts (keyboard or mouse) to save a clip", keywords: "hotkey shortcut keybind f12 win mouse4 mouse5 secondary multiple extra save clip" },
-  { id: "hotkey-long-rec", section: "hotkeys", title: "Start / Stop Long Recording", description: "Tap or Hold shortcut for full-session recordings", keywords: "long recording full session hold tap hotkey keybind" },
-  { id: "hotkey-screenshot", section: "hotkeys", title: "Take Screenshot Keybind", description: "Global shortcut for full-resolution PNG screenshots", keywords: "screenshot png photo win alt s keybind" },
-  { id: "hotkey-bookmark", section: "hotkeys", title: "Bookmark Moment Keybind", description: "Drop a timeline highlight marker while playing", keywords: "bookmark marker timeline keybind" },
-  { id: "hotkey-controller", section: "hotkeys", title: "Controller Clip Shortcut", description: "Xbox / XInput gamepad button combo to save a clip", keywords: "controller gamepad xbox lb rb combo" },
+  { id: "hotkey-save", section: "hotkeys", tab: "recording", title: "Save Clip Keybinds", description: "Primary & secondary shortcuts (keyboard or mouse) to save a clip", keywords: "hotkey shortcut keybind f12 win mouse4 mouse5 secondary multiple extra save clip" },
+  { id: "hotkey-long-rec", section: "hotkeys", tab: "recording", title: "Start / Stop Long Recording", description: "Tap or Hold shortcut for full-session recordings", keywords: "long recording full session hold tap hotkey keybind" },
+  { id: "hotkey-screenshot", section: "hotkeys", tab: "utilities", title: "Take Screenshot Keybind", description: "Global shortcut for full-resolution PNG screenshots", keywords: "screenshot png photo win alt s keybind" },
+  { id: "hotkey-bookmark", section: "hotkeys", tab: "utilities", title: "Bookmark Moment Keybind", description: "Drop a timeline highlight marker while playing", keywords: "bookmark marker timeline keybind" },
+  { id: "hotkey-controller", section: "hotkeys", tab: "utilities", title: "Controller Clip Shortcut", description: "Xbox / XInput gamepad button combo to save a clip", keywords: "controller gamepad xbox lb rb combo" },
   // Storage
-  { id: "storage-location", section: "storage", title: "Storage Location & Drives", description: "Pick where clips are saved with live drive bars", keywords: "folder path drive disk ssd hdd clips dir" },
-  { id: "storage-limit", section: "storage", title: "Storage Limit (GB)", description: "Auto-prune oldest clips past a preset or custom GB cap", keywords: "limit cap quota custom gb auto delete prune" },
-  { id: "storage-breakdown", section: "storage", title: "Space Used by Game", description: "Visual storage breakdown across your games", keywords: "breakdown usage size per game" },
-  { id: "storage-cleanup", section: "storage", title: "Manual Cleanup", description: "Delete clips by game and timeframe while keeping favorites", keywords: "cleanup delete old months days free space" },
+  { id: "storage-location", section: "storage", tab: "location", title: "Storage Location & Drives", description: "Pick where clips are saved with live drive bars", keywords: "folder path drive disk ssd hdd clips dir" },
+  { id: "storage-limit", section: "storage", tab: "location", title: "Storage Limit (GB)", description: "Auto-prune oldest clips past a preset or custom GB cap", keywords: "limit cap quota custom gb auto delete prune" },
+  { id: "storage-breakdown", section: "storage", tab: "cleanup", title: "Space Used by Game", description: "Visual storage breakdown across your games", keywords: "breakdown usage size per game" },
+  { id: "storage-cleanup", section: "storage", tab: "cleanup", title: "Manual Cleanup", description: "Delete clips by game and timeframe while keeping favorites", keywords: "cleanup delete old months days free space" },
   // Games
-  { id: "games-custom", section: "games", title: "Custom Games", description: "Manually add game executables for auto-detection", keywords: "custom exe add game detect" },
-  { id: "games-overrides", section: "games", title: "Per-Game Quality Overrides", description: "Custom resolution, fps, quality tier, and length per game", keywords: "override per game resolution fps bitrate ultra high" },
-  { id: "games-ignored", section: "games", title: "Ignored Apps", description: "Apps never treated as games (launchers, wallpapers)", keywords: "ignore exclude apps launcher wallpaper" },
+  { id: "games-installed", section: "games", tab: "installed", title: "Installed Games (Auto-Detected)", description: "Auto-detected Steam, Epic, Riot, Xbox, and FiveM game cards with 1-click quality overrides", keywords: "installed games steam epic riot xbox fivem cards auto detect scan nvidia" },
+  { id: "games-custom", section: "games", tab: "detection", title: "Custom Games", description: "Manually add game executables for auto-detection", keywords: "custom exe add game detect" },
+  { id: "games-overrides", section: "games", tab: "overrides", title: "Per-Game Quality Overrides", description: "Custom resolution, fps, quality tier, and length per game", keywords: "override per game resolution fps bitrate ultra high" },
+  { id: "games-ignored", section: "games", tab: "detection", title: "Ignored Apps", description: "Apps never treated as games (launchers, wallpapers)", keywords: "ignore exclude apps launcher wallpaper" },
   // System
-  { id: "system-startup", section: "system", title: "Windows Startup & Tray", description: "Run on Windows startup, start minimized, keep clipping", keywords: "startup boot tray minimized background close" },
-  { id: "system-discord-rpc", section: "system", title: "Discord Rich Presence", description: "Show \"Clipping [Game]\" with game art & Download Clippy on Discord", keywords: "discord rich presence rpc status profile game art" },
-  { id: "system-logs", section: "system", title: "Error & Crash Logs", description: "Open rotating AppData logs for troubleshooting", keywords: "logs crash diagnostics debug appdata" },
-  { id: "system-updates", section: "system", title: "Updates, Version & What's New", description: "Check for updates, view changelog, or re-run Setup Wizard", keywords: "update version about changelog whats new wizard github" },
+  { id: "system-startup", section: "system", tab: "general", title: "Windows Startup & Tray", description: "Run on Windows startup, start minimized, keep clipping", keywords: "startup boot tray minimized background close" },
+  { id: "system-discord-rpc", section: "system", tab: "general", title: "Discord Rich Presence", description: "Show \"Clipping [Game]\" with game art & Download Clippy on Discord", keywords: "discord rich presence rpc status profile game art" },
+  { id: "system-auto-updates", section: "system", tab: "updates", title: "Automatically Check for Updates", description: "Check GitHub Releases quietly in the background (safe offline)", keywords: "auto update check startup background offline" },
+  { id: "system-logs", section: "system", tab: "updates", title: "Error & Crash Logs", description: "Open rotating AppData logs for troubleshooting", keywords: "logs crash diagnostics debug appdata" },
+  { id: "system-updates", section: "system", tab: "updates", title: "Updates, Version & What's New", description: "Check for updates, view changelog, or re-run Setup Wizard", keywords: "update version about changelog whats new wizard github" },
   // Accessibility
-  { id: "a11y-motion", section: "accessibility", title: "Reduce Motion", description: "Minimize UI animations and transitions", keywords: "reduced motion animations" },
-  { id: "a11y-contrast", section: "accessibility", title: "High-Contrast Borders", description: "Stronger card outlines and control borders", keywords: "high contrast borders readability" },
-  { id: "a11y-scale", section: "accessibility", title: "Interface Scale", description: "Smooth 80%–125% UI & text size slider", keywords: "scale text font size zoom ui" },
+  { id: "a11y-motion", section: "accessibility", tab: "display", title: "Reduce Motion", description: "Minimize UI animations and transitions", keywords: "reduced motion animations" },
+  { id: "a11y-contrast", section: "accessibility", tab: "display", title: "High-Contrast Borders", description: "Stronger card outlines and control borders", keywords: "high contrast borders readability" },
+  { id: "a11y-scale", section: "accessibility", tab: "display", title: "Interface Scale", description: "Smooth 80%–125% UI & text size slider", keywords: "scale text font size zoom ui" },
 ];
 
 const DURATIONS: { secs: number; label: string }[] = [
@@ -218,6 +305,7 @@ export function SettingsView({
   config: initial,
   clips,
   updateState,
+  initialSection,
   onInstallUpdate,
   onConfigSaved,
   onClipsChanged,
@@ -225,7 +313,13 @@ export function SettingsView({
   onRerunWizard,
   onOpenChangelog,
 }: SettingsViewProps) {
-  const [section, setSection] = useState<SettingsSection>("capture");
+  const [section, setSection] = useState<SettingsSection>(
+    initialSection ?? "capture"
+  );
+  const [subTab, setSubTab] = useState<string>(
+    SECTION_TABS[initialSection ?? "capture"][0]?.id ?? ""
+  );
+  const scrollBodyRef = useRef<HTMLDivElement | null>(null);
   const [search, setSearch] = useState("");
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteIdx, setPaletteIdx] = useState(0);
@@ -246,6 +340,20 @@ export function SettingsView({
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [audioLevels, setAudioLevels] = useState<Record<string, number>>({});
   const [runningApps, setRunningApps] = useState<RunningApp[]>([]);
+  const [installedGames, setInstalledGames] = useState<InstalledGame[]>([]);
+  const [gamesScanned, setGamesScanned] = useState(false);
+  const [scanningGames, setScanningGames] = useState(false);
+  const [gameCardFilter, setGameCardFilter] = useState("");
+  const [editingGame, setEditingGame] = useState<InstalledGame | null>(null);
+  const [modalOverrideOn, setModalOverrideOn] = useState(false);
+  const [modalRes, setModalRes] =
+    useState<AppConfig["capture"]["resolution"]>("p1080");
+  const [modalFps, setModalFps] = useState<number>(60);
+  const [modalTier, setModalTier] = useState<"standard" | "high" | "ultra">(
+    "standard"
+  );
+  const [modalDur, setModalDur] = useState<number>(60);
+  const [modalIgnored, setModalIgnored] = useState(false);
   const [newGameApp, setNewGameApp] = useState("");
   const [newIgnoredApp, setNewIgnoredApp] = useState("");
   const [showAllIgnored, setShowAllIgnored] = useState(false);
@@ -279,6 +387,21 @@ export function SettingsView({
   }, [initial]);
 
   useEffect(() => {
+    if (initialSection) {
+      setSection(initialSection);
+      setSubTab(SECTION_TABS[initialSection][0]?.id ?? "");
+      scrollBodyRef.current?.scrollTo({ top: 0 });
+    }
+  }, [initialSection]);
+
+  const selectSection = (next: SettingsSection) => {
+    setSearch("");
+    setSection(next);
+    setSubTab(SECTION_TABS[next][0]?.id ?? "");
+    scrollBodyRef.current?.scrollTo({ top: 0 });
+  };
+
+  useEffect(() => {
     api.estimateResources(draft).then(setEstimate).catch(() => {});
   }, [draft]);
 
@@ -296,6 +419,133 @@ export function SettingsView({
     api.getAudioDevices().then(setDevices).catch(() => {});
     api.getRunningApps().then(setRunningApps).catch(() => {});
   }, []);
+
+  // On-demand local installed game discovery when opening Games settings (0% background overhead)
+  const scanInstalledGames = async () => {
+    setScanningGames(true);
+    try {
+      const list = await api.discoverInstalledGames();
+      setInstalledGames(list);
+      setGamesScanned(true);
+    } catch {
+      setGamesScanned(true);
+    } finally {
+      setScanningGames(false);
+    }
+  };
+
+  useEffect(() => {
+    if ((section === "games" || search.trim().length > 0) && !gamesScanned && !scanningGames) {
+      void scanInstalledGames();
+    }
+  }, [section, search, gamesScanned, scanningGames]);
+
+  const normGameKey = (s: string) =>
+    s.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+  const findOverrideForGame = (g: InstalledGame): GameOverride | undefined => {
+    const gKey = normGameKey(g.name);
+    return (draft.games.overrides ?? []).find(
+      (o) =>
+        (g.process_name &&
+          o.process_name.toLowerCase() === g.process_name.toLowerCase()) ||
+        (gKey && normGameKey(o.display_name) === gKey)
+    );
+  };
+
+  const isGameIgnored = (g: InstalledGame): boolean => {
+    if (!g.process_name) return false;
+    return (draft.games.ignored_executables ?? []).some(
+      (x) => x.toLowerCase() === g.process_name.toLowerCase()
+    );
+  };
+
+  const inferTierForBitrate = (
+    res: AppConfig["capture"]["resolution"],
+    fps: number,
+    kbps: number
+  ): "standard" | "high" | "ultra" => {
+    const ultra = overrideBitrateKbps(res, fps, "ultra");
+    const high = overrideBitrateKbps(res, fps, "high");
+    if (kbps >= (high + ultra) / 2) return "ultra";
+    if (kbps >= (overrideBitrateKbps(res, fps, "standard") + high) / 2) {
+      return "high";
+    }
+    return "standard";
+  };
+
+  const openGameCardModal = (g: InstalledGame) => {
+    const existing = findOverrideForGame(g);
+    setEditingGame(g);
+    setModalOverrideOn(Boolean(existing));
+    const res = existing?.resolution ?? draft.capture.resolution;
+    const fps = existing?.fps ?? draft.capture.fps;
+    setModalRes(res);
+    setModalFps(fps);
+    setModalTier(
+      existing
+        ? inferTierForBitrate(res, fps, existing.bitrate_kbps)
+        : "standard"
+    );
+    setModalDur(existing?.replay_duration_secs ?? draft.capture.replay_duration_secs);
+    setModalIgnored(isGameIgnored(g));
+  };
+
+  const saveGameCardModal = async () => {
+    if (!editingGame) return;
+    const g = editingGame;
+    const gKey = normGameKey(g.name);
+    const cleanedOverrides = (draft.games.overrides ?? []).filter(
+      (o) =>
+        !(
+          (g.process_name &&
+            o.process_name.toLowerCase() === g.process_name.toLowerCase()) ||
+          (gKey && normGameKey(o.display_name) === gKey)
+        )
+    );
+    const nextOverrides = modalOverrideOn
+      ? [
+          ...cleanedOverrides,
+          {
+            process_name: g.process_name || `${gKey}.exe`,
+            display_name: g.name,
+            resolution: modalRes,
+            fps: modalFps,
+            replay_duration_secs: modalDur,
+            bitrate_kbps: overrideBitrateKbps(modalRes, modalFps, modalTier),
+          },
+        ]
+      : cleanedOverrides;
+
+    let nextIgnored = draft.games.ignored_executables ?? [];
+    if (g.process_name) {
+      const hasIt = nextIgnored.some(
+        (x) => x.toLowerCase() === g.process_name.toLowerCase()
+      );
+      if (modalIgnored && !hasIt) {
+        nextIgnored = [g.process_name, ...nextIgnored];
+      } else if (!modalIgnored && hasIt) {
+        nextIgnored = nextIgnored.filter(
+          (x) => x.toLowerCase() !== g.process_name.toLowerCase()
+        );
+      }
+    }
+
+    setEditingGame(null);
+    await persist({
+      ...draft,
+      games: {
+        ...draft.games,
+        overrides: nextOverrides,
+        ignored_executables: nextIgnored,
+      },
+    });
+    onNotify(
+      modalOverrideOn
+        ? `Saved custom settings for ${g.name}`
+        : `Reset ${g.name} to global defaults`
+    );
+  };
 
   // Poll live WASAPI peak levels ONLY while the Audio settings section is visible
   useEffect(() => {
@@ -514,6 +764,7 @@ export function SettingsView({
 
   const jumpToSetting = (item: SettingSearchItem) => {
     setSection(item.section);
+    setSubTab(item.tab);
     setPaletteOpen(false);
     setSearch("");
     setHighlightedId(item.id);
@@ -676,8 +927,8 @@ export function SettingsView({
       </header>
 
       <div className="flex-1 overflow-hidden flex">
-        {/* Sub-nav */}
-        <nav className="w-52 bg-[#17181d] border-r border-white/[0.06] p-3 space-y-4 shrink-0">
+        {/* Sub-nav: clean fixed 7-item category rail (zero layout shift) */}
+        <nav className="w-52 bg-[#17181d] border-r border-white/[0.06] p-3 space-y-4 overflow-y-auto shrink-0">
           {(["Capture", "Preferences"] as const).map((groupName) => (
             <div key={groupName} className="space-y-0.5">
               <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
@@ -690,10 +941,7 @@ export function SettingsView({
                   <button
                     key={s.id}
                     type="button"
-                    onClick={() => {
-                      setSearch("");
-                      setSection(s.id);
-                    }}
+                    onClick={() => selectSection(s.id)}
                     className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-md text-xs font-medium transition-colors ${
                       active
                         ? "bg-white/[0.09] text-white font-semibold"
@@ -711,24 +959,81 @@ export function SettingsView({
           ))}
         </nav>
 
-        {/* Body — clean spacious desktop Settings layout */}
-        <div className="flex-1 overflow-y-auto px-10 py-7">
-          <div key={section} className="max-w-3xl mx-auto space-y-6 animate-panel-in">
+        {/* Right column: pinned section header (fixed position across every tab) + underline sub-tabs */}
+        <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+          {(() => {
+            const activeMeta = SECTIONS.find((s) => s.id === section) ?? SECTIONS[0];
+            const tabs = SECTION_TABS[section] ?? [];
+            return (
+              <div className="px-10 pt-6 border-b border-white/[0.06] bg-surface-1 shrink-0">
+                <div className="max-w-3xl mx-auto">
+                  <div
+                    className={`flex items-start justify-between gap-4 ${
+                      tabs.length > 1 ? "pb-3.5" : "pb-4"
+                    }`}
+                  >
+                    <div>
+                      <h2 className="text-lg font-bold text-white tracking-tight">
+                        {activeMeta.title}
+                      </h2>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        {activeMeta.subtitle}
+                      </p>
+                    </div>
+                    {section === "storage" && storage && (
+                      <span className="px-3 py-1.5 rounded-md bg-surface-2 text-xs text-zinc-400 shrink-0 tabular-nums">
+                        Using{" "}
+                        <strong className="text-white font-mono">
+                          {formatBytes(storage.clippy_used_bytes)}
+                        </strong>{" "}
+                        · {storage.clip_count} clips
+                      </span>
+                    )}
+                  </div>
+
+                  {tabs.length > 1 && (
+                    <div className="flex items-center gap-6 overflow-x-auto -mb-px">
+                      {tabs.map((t) => {
+                        const active = subTab === t.id;
+                        return (
+                          <button
+                            key={t.id}
+                            type="button"
+                            onClick={() => {
+                              setSubTab(t.id);
+                              scrollBodyRef.current?.scrollTo({ top: 0 });
+                            }}
+                            className={`pb-2.5 pt-1 text-xs font-medium whitespace-nowrap border-b-2 transition-colors ${
+                              active
+                                ? "border-accent text-white font-semibold"
+                                : "border-transparent text-zinc-400 hover:text-zinc-100"
+                            }`}
+                          >
+                            {t.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Body — clean spacious desktop Settings layout */}
+          <div
+            ref={scrollBodyRef}
+            className="flex-1 overflow-y-auto px-10 py-6"
+          >
+          <div key={`${section}-${subTab}`} className="max-w-3xl mx-auto space-y-5 animate-panel-in">
           {/* CAPTURE */}
           {showSection("capture") &&
             matchesSearch(
               "capture quality resolution fps bitrate format 720p 1080p 1440p 2160p 4k duration length cursor sound notification alert display monitor desktop screen av1 hevc hdr tone mapping"
             ) && (
               <section className="space-y-5">
-                <div>
-                  <h2 className="text-lg font-bold text-white tracking-tight">
-                    Capture &amp; Quality
-                  </h2>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    Resolution, framerate, bitrate, and recording behavior.
-                  </p>
-                </div>
-
+                {subTab === "quality" && (
+                  <>
                 <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 -mb-2.5">
                   Video Quality
                 </div>
@@ -1056,112 +1361,99 @@ export function SettingsView({
                     )}
                   </div>
                 </div>
+                  </>
+                )}
 
-                <div className="rounded-xl clippy-surface p-4 flex items-center justify-between gap-4">
-                  <div>
-                    <div className="text-xs font-semibold text-zinc-100">
-                      Desktop Capture Display
+                {subTab === "source" && (
+                  <>
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 -mb-2.5">
+                  Source &amp; Behavior
+                </div>
+                <div
+                  data-setting-id="capture-source"
+                  className={`rounded-lg bg-surface-2 divide-y divide-white/[0.06] ${highlightRing("capture-source")}`}
+                >
+                  <div className="px-4 py-3.5 flex items-center justify-between gap-4 flex-wrap">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-semibold text-zinc-100">
+                        Capture Source
+                      </div>
+                      <div className="text-[11px] text-zinc-400 mt-0.5">
+                        {draft.capture.capture_mode === "active_game"
+                          ? "Records only the game window. Keeps notifications, Discord, and alt-tabbed apps private."
+                          : "Records the full monitor your game is on, including overlays and notifications. Clips still auto-tag with the game."}
+                      </div>
                     </div>
-                    <div className="text-xs text-zinc-400 mt-0.5">
-                      Used when no game is running (falls back to Desktop automatically).
+                    <div className="inline-flex p-0.5 rounded-md bg-surface-0 shrink-0">
+                      {(
+                        [
+                          { value: "primary_monitor", label: "Full Screen" },
+                          { value: "active_game", label: "Game Window" },
+                        ] as const
+                      ).map((opt) => {
+                        const active = draft.capture.capture_mode === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() =>
+                              persist({
+                                ...draft,
+                                capture: {
+                                  ...draft.capture,
+                                  capture_mode: opt.value,
+                                },
+                              })
+                            }
+                            className={`px-3 py-1.5 rounded text-xs font-semibold transition-colors ${
+                              active
+                                ? "bg-accent text-white"
+                                : "text-zinc-400 hover:text-zinc-100"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
-                  <Select
-                    className="w-64"
-                    value={draft.capture.display_id ?? ""}
-                    onChange={(val) =>
-                      persist({
-                        ...draft,
-                        capture: {
-                          ...draft.capture,
-                          display_id: val ? val : null,
-                        },
-                      })
-                    }
-                    options={[
-                      { value: "", label: "Windows Primary Display (Default)" },
-                      ...displays.map((d) => ({
-                        value: d.id,
-                        label: d.is_primary ? `${d.name} (Primary)` : d.name,
-                      })),
-                    ]}
-                  />
-                </div>
 
-                <div
-                  data-setting-id="capture-full-session"
-                  className={`rounded-xl clippy-surface p-4 space-y-3 ${highlightRing("capture-full-session")}`}
-                >
-                  <div className="flex items-center justify-between gap-4">
+                  <div className="px-4 py-3.5 flex items-center justify-between gap-4 flex-wrap">
                     <div>
                       <div className="text-xs font-semibold text-zinc-100">
-                        Full Session Recording
+                        Capture Display
                       </div>
-                      <div className="text-xs text-zinc-400 mt-0.5">
-                        Automatically record entire game sessions from launch to close, saved in clean parts. Closing a game mid-interval still saves everything up to that moment.
+                      <div className="text-[11px] text-zinc-400 mt-0.5">
+                        Fallback monitor when no game is running. Full Screen automatically follows your game's monitor.
                       </div>
                     </div>
-                    <ToggleSwitch
-                      checked={draft.capture.full_session_recording ?? false}
-                      onChange={(v) =>
+                    <Select
+                      className="w-64"
+                      value={draft.capture.display_id ?? ""}
+                      onChange={(val) =>
                         persist({
                           ...draft,
-                          capture: { ...draft.capture, full_session_recording: v },
+                          capture: {
+                            ...draft.capture,
+                            display_id: val ? val : null,
+                          },
                         })
                       }
-                      ariaLabel="Full Session Recording"
+                      options={[
+                        { value: "", label: "Windows Primary Display (Default)" },
+                        ...displays.map((d) => ({
+                          value: d.id,
+                          label: d.is_primary ? `${d.name} (Primary)` : d.name,
+                        })),
+                      ]}
                     />
                   </div>
-                  {(draft.capture.full_session_recording ?? false) && (
-                    <div className="pt-3 border-t border-zinc-800/80 flex flex-wrap items-center justify-between gap-3">
-                      <div>
-                        <div className="text-[11px] font-semibold text-zinc-200">
-                          Auto-Split Interval
-                        </div>
-                        <div className="text-[11px] text-zinc-500">
-                          Saves a new part automatically to keep memory low. Instant Replay clips still work while recording.
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        {[5, 10, 15, 30, 60].map((mins) => {
-                          const active = (draft.capture.full_session_split_mins ?? 15) === mins;
-                          return (
-                            <button
-                              key={mins}
-                              type="button"
-                              onClick={() =>
-                                persist({
-                                  ...draft,
-                                  capture: {
-                                    ...draft.capture,
-                                    full_session_split_mins: mins,
-                                  },
-                                })
-                              }
-                              className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
-                                active
-                                  ? "bg-accent/20 border-accent text-white"
-                                  : "bg-surface-2 border-zinc-800 text-zinc-400 hover:text-zinc-200 hover:border-zinc-700"
-                              }`}
-                            >
-                              {mins}m
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-                </div>
 
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 px-0.5 -mb-2.5">
-                  Recording &amp; Alerts
-                </div>
-                <div className="rounded-xl clippy-surface divide-y divide-white/[0.06]">
                   {[
                     {
                       settingId: "capture-game-only",
                       label: "Only Capture While a Game Is Running",
-                      sub: "Stay completely idle (0% GPU) on Desktop and automatically start clipping the moment a game launches",
+                      sub: "Stay idle (0% GPU) on Desktop and start automatically when a game launches.",
                       val: draft.capture.only_capture_games ?? false,
                       onChange: (v: boolean) =>
                         persist({
@@ -1172,8 +1464,8 @@ export function SettingsView({
                     {
                       label: "Auto HDR Tone-Mapping",
                       sub: hwCaps?.hdr_display_active
-                        ? "HDR display active. Automatically converts HDR gameplay into accurate, vibrant colors."
-                        : "Automatically converts HDR gameplay into vibrant colors instead of washed-out footage",
+                        ? "HDR display active. Automatically converts HDR gameplay into accurate colors."
+                        : "Automatically converts HDR gameplay into vibrant colors instead of washed-out footage.",
                       val: draft.capture.hdr_tone_mapping ?? true,
                       onChange: (v: boolean) =>
                         persist({
@@ -1182,48 +1474,9 @@ export function SettingsView({
                         }),
                     },
                     {
-                      settingId: "capture-notifications",
-                      label: "In-Game Clip Notification",
-                      sub: "Show a subtle banner over your game when a clip saves",
-                      val: draft.capture.show_clip_notification,
-                      onChange: (v: boolean) =>
-                        persist({
-                          ...draft,
-                          capture: {
-                            ...draft.capture,
-                            show_clip_notification: v,
-                          },
-                        }),
-                    },
-                    {
-                      settingId: "capture-rec-pill",
-                      label: "Long Recording Corner Indicator",
-                      sub: "Show a tiny pulsing REC timer pill in the corner while Long Recording is active",
-                      val: draft.capture.show_recording_indicator ?? false,
-                      onChange: (v: boolean) =>
-                        persist({
-                          ...draft,
-                          capture: {
-                            ...draft.capture,
-                            show_recording_indicator: v,
-                          },
-                        }),
-                    },
-                    {
-                      settingId: "capture-sound",
-                      label: "Clip Saved Sound",
-                      sub: "Play a soft chime when a clip is saved",
-                      val: draft.capture.save_sound,
-                      onChange: (v: boolean) =>
-                        persist({
-                          ...draft,
-                          capture: { ...draft.capture, save_sound: v },
-                        }),
-                    },
-                    {
                       settingId: "capture-cursor",
                       label: "Show Mouse Cursor",
-                      sub: "Include your mouse pointer inside saved clips",
+                      sub: "Include your mouse pointer inside saved clips.",
                       val: draft.capture.capture_cursor,
                       onChange: (v: boolean) =>
                         persist({
@@ -1245,7 +1498,223 @@ export function SettingsView({
                         <div className="text-xs font-semibold text-zinc-100">
                           {item.label}
                         </div>
-                        <div className="text-xs text-zinc-400 mt-0.5">
+                        <div className="text-[11px] text-zinc-400 mt-0.5">
+                          {item.sub}
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={item.val}
+                        onChange={item.onChange}
+                        ariaLabel={item.label}
+                      />
+                    </div>
+                  ))}
+                </div>
+                  </>
+                )}
+
+                {subTab === "modes" && (
+                  <>
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 -mb-2.5">
+                  Recording Modes &amp; Hands-Free
+                </div>
+                <div className="rounded-lg bg-surface-2 divide-y divide-white/[0.06]">
+                  <div
+                    data-setting-id="capture-full-session"
+                    className={`px-4 py-3.5 space-y-3 ${highlightRing("capture-full-session")}`}
+                  >
+                    <div className="flex items-center justify-between gap-4">
+                      <div>
+                        <div className="text-xs font-semibold text-zinc-100">
+                          Full Session Recording
+                        </div>
+                        <div className="text-[11px] text-zinc-400 mt-0.5">
+                          Auto-record entire game sessions from launch to close, saved in clean parts. Closing mid-interval still saves everything.
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={draft.capture.full_session_recording ?? false}
+                        onChange={(v) =>
+                          persist({
+                            ...draft,
+                            capture: { ...draft.capture, full_session_recording: v },
+                          })
+                        }
+                        ariaLabel="Full Session Recording"
+                      />
+                    </div>
+                    {(draft.capture.full_session_recording ?? false) && (
+                      <div className="pt-3 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <div className="text-[11px] font-semibold text-zinc-200">
+                            Auto-Split Interval
+                          </div>
+                          <div className="text-[11px] text-zinc-500">
+                            Saves a new part automatically. Instant Replay clips still work while recording.
+                          </div>
+                        </div>
+                        <div className="inline-flex p-0.5 rounded-md bg-surface-0">
+                          {[5, 10, 15, 30, 60].map((mins) => {
+                            const active = (draft.capture.full_session_split_mins ?? 15) === mins;
+                            return (
+                              <button
+                                key={mins}
+                                type="button"
+                                onClick={() =>
+                                  persist({
+                                    ...draft,
+                                    capture: {
+                                      ...draft.capture,
+                                      full_session_split_mins: mins,
+                                    },
+                                  })
+                                }
+                                className={`px-2.5 py-1 rounded text-xs font-semibold transition-colors ${
+                                  active
+                                    ? "bg-accent text-white"
+                                    : "text-zinc-400 hover:text-zinc-100"
+                                }`}
+                              >
+                                {mins}m
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div
+                    data-setting-id="capture-voice-clip"
+                    className={`px-4 py-3.5 space-y-3 ${highlightRing("capture-voice-clip")}`}
+                  >
+                    <div className="flex items-center justify-between gap-4">
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-semibold text-zinc-100">
+                            Voice Clip Command
+                          </span>
+                          <span className="px-1.5 py-0.2 rounded bg-amber-500/15 text-[9px] font-bold uppercase tracking-wide text-amber-300">
+                            Beta
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-zinc-400 mt-0.5">
+                          Say your wake phrase hands-free to save a clip using Windows offline speech recognition.
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={draft.capture.voice_clip_enabled ?? false}
+                        onChange={(v) =>
+                          persist({
+                            ...draft,
+                            capture: { ...draft.capture, voice_clip_enabled: v },
+                          })
+                        }
+                        ariaLabel="Voice Clip Command"
+                      />
+                    </div>
+
+                    {(draft.capture.voice_clip_enabled ?? false) && (
+                      <div className="pt-3 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <div className="text-[11px] font-semibold text-zinc-200">
+                            Wake Phrase
+                          </div>
+                          <div className="text-[11px] text-zinc-500">
+                            Short 2–4 word phrases work best (8s cooldown between saves).
+                          </div>
+                        </div>
+                        <input
+                          type="text"
+                          value={draft.capture.voice_clip_phrase ?? "clippy clip that"}
+                          maxLength={48}
+                          onChange={(e) =>
+                            setDraft((prev) => ({
+                              ...prev,
+                              capture: {
+                                ...prev.capture,
+                                voice_clip_phrase: e.target.value,
+                              },
+                            }))
+                          }
+                          onBlur={() =>
+                            persist({
+                              ...draft,
+                              capture: {
+                                ...draft.capture,
+                                voice_clip_phrase:
+                                  draft.capture.voice_clip_phrase?.trim() ||
+                                  "clippy clip that",
+                              },
+                            })
+                          }
+                          placeholder="clippy clip that"
+                          className="w-56 px-3 py-1.5 rounded-md bg-surface-0 border border-white/[0.08] focus:border-accent focus:outline-none text-xs font-medium text-zinc-100"
+                        />
+                      </div>
+                    )}
+                  </div>
+                </div>
+                  </>
+                )}
+
+                {subTab === "alerts" && (
+                  <>
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 -mb-2.5">
+                  Alerts &amp; Sounds
+                </div>
+                <div className="rounded-lg bg-surface-2 divide-y divide-white/[0.06]">
+                  {[
+                    {
+                      settingId: "capture-notifications",
+                      label: "In-Game Clip Notification",
+                      sub: "Show a subtle banner over your game when a clip saves.",
+                      val: draft.capture.show_clip_notification,
+                      onChange: (v: boolean) =>
+                        persist({
+                          ...draft,
+                          capture: {
+                            ...draft.capture,
+                            show_clip_notification: v,
+                          },
+                        }),
+                    },
+                    {
+                      settingId: "capture-rec-pill",
+                      label: "Long Recording Corner Indicator",
+                      sub: "Show a tiny pulsing REC timer pill in the corner while Long Recording is active.",
+                      val: draft.capture.show_recording_indicator ?? false,
+                      onChange: (v: boolean) =>
+                        persist({
+                          ...draft,
+                          capture: {
+                            ...draft.capture,
+                            show_recording_indicator: v,
+                          },
+                        }),
+                    },
+                    {
+                      settingId: "capture-sound",
+                      label: "Clip Saved Sound",
+                      sub: "Play a soft chime when a clip is saved.",
+                      val: draft.capture.save_sound,
+                      onChange: (v: boolean) =>
+                        persist({
+                          ...draft,
+                          capture: { ...draft.capture, save_sound: v },
+                        }),
+                    },
+                  ].map((item) => (
+                    <div
+                      key={item.label}
+                      data-setting-id={item.settingId}
+                      className={`flex items-center justify-between gap-4 px-4 py-3.5 ${highlightRing(item.settingId)}`}
+                    >
+                      <div>
+                        <div className="text-xs font-semibold text-zinc-100">
+                          {item.label}
+                        </div>
+                        <div className="text-[11px] text-zinc-400 mt-0.5">
                           {item.sub}
                         </div>
                       </div>
@@ -1267,8 +1736,8 @@ export function SettingsView({
                         <div className="text-xs font-semibold text-zinc-100">
                           Overlay Corner Position
                         </div>
-                        <div className="text-xs text-zinc-400 mt-0.5">
-                          Choose which screen corner in-game popups and the REC pill appear in
+                        <div className="text-[11px] text-zinc-400 mt-0.5">
+                          Choose which screen corner in-game popups and the REC pill appear in.
                         </div>
                       </div>
                       <Select<ToastPosition>
@@ -1298,11 +1767,11 @@ export function SettingsView({
                             <div className="font-semibold text-zinc-100">
                               Save Sound Volume
                             </div>
-                            <div className="text-zinc-400 mt-0.5">
-                              Adjust how loud the clip-saved sound plays
+                            <div className="text-[11px] text-zinc-400 mt-0.5">
+                              Adjust how loud the clip-saved sound plays.
                             </div>
                           </div>
-                          <span className="font-semibold text-accent tabular-nums">
+                          <span className="font-mono font-semibold text-zinc-200 tabular-nums">
                             {Math.round((draft.capture.save_sound_volume ?? 0.8) * 100)}%
                           </span>
                         </div>
@@ -1346,9 +1815,9 @@ export function SettingsView({
                         />
                       </div>
 
-                      <div className="pt-2.5 border-t border-zinc-800/70 flex flex-wrap items-center justify-between gap-3">
+                      <div className="pt-2.5 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-3">
                         <div className="flex items-center gap-2.5 min-w-0">
-                          <div className="w-7 h-7 rounded-lg bg-accent/15 text-accent flex items-center justify-center shrink-0">
+                          <div className="w-7 h-7 rounded-md bg-surface-0 text-zinc-300 flex items-center justify-center shrink-0">
                             <Music className="w-3.5 h-3.5" />
                           </div>
                           <div className="min-w-0">
@@ -1372,7 +1841,7 @@ export function SettingsView({
                                 )
                                 .catch(() => {})
                             }
-                            className="px-2.5 py-1.5 rounded-lg bg-surface-2 hover:bg-surface-3 border border-zinc-800 text-[11px] font-semibold text-zinc-200 flex items-center gap-1 transition-colors"
+                            className="px-2.5 py-1.5 rounded-md bg-surface-0 hover:bg-surface-3 text-[11px] font-semibold text-zinc-200 flex items-center gap-1 transition-colors"
                           >
                             <Play className="w-3 h-3 text-emerald-400 fill-emerald-400" />
                             Test
@@ -1406,7 +1875,7 @@ export function SettingsView({
                                 onNotify(`Could not load sound: ${String(err)}`);
                               }
                             }}
-                            className="px-2.5 py-1.5 rounded-lg bg-accent/15 hover:bg-accent/25 border border-accent/35 text-[11px] font-semibold text-white transition-colors"
+                            className="px-2.5 py-1.5 rounded-md bg-accent hover:bg-accent-hover text-[11px] font-semibold text-white transition-colors"
                           >
                             Choose File
                           </button>
@@ -1424,7 +1893,7 @@ export function SettingsView({
                                 })
                               }
                               title="Reset to default Clippy chime"
-                              className="p-1.5 rounded-lg bg-surface-2 hover:bg-surface-3 border border-zinc-800 text-zinc-400 hover:text-white transition-colors"
+                              className="p-1.5 rounded-md bg-surface-0 hover:bg-surface-3 text-zinc-400 hover:text-white transition-colors"
                             >
                               <RotateCcw className="w-3 h-3" />
                             </button>
@@ -1434,102 +1903,25 @@ export function SettingsView({
                     </div>
                   )}
                 </div>
-
-                {/* Offline Voice Command ("Clippy, clip that") — Off by default */}
-                <div
-                  data-setting-id="capture-voice-clip"
-                  className={`rounded-xl clippy-surface p-4 space-y-3 ${highlightRing("capture-voice-clip")}`}
-                >
-                  <div className="flex items-center justify-between gap-4">
-                    <div className="flex items-start gap-2.5">
-                      <div className="w-8 h-8 rounded-xl bg-accent/15 text-accent flex items-center justify-center shrink-0 mt-0.5">
-                        <Mic className="w-4 h-4" />
-                      </div>
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <span className="text-xs font-semibold text-zinc-100">
-                            Voice Clip Command
-                          </span>
-                          <span className="px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-500/35 text-[9px] font-bold uppercase tracking-wide text-amber-300">
-                            Beta
-                          </span>
-                        </div>
-                        <div className="text-xs text-zinc-400 mt-0.5">
-                          Say your wake phrase hands-free to save a clip. Uses Windows built-in offline speech recognition (off by default, nothing leaves your PC).
-                        </div>
-                      </div>
-                    </div>
-                    <ToggleSwitch
-                      checked={draft.capture.voice_clip_enabled ?? false}
-                      onChange={(v) =>
-                        persist({
-                          ...draft,
-                          capture: { ...draft.capture, voice_clip_enabled: v },
-                        })
-                      }
-                      ariaLabel="Voice Clip Command"
-                    />
-                  </div>
-
-                  {(draft.capture.voice_clip_enabled ?? false) && (
-                    <div className="pt-3 border-t border-zinc-800/80 flex flex-wrap items-center justify-between gap-3">
-                      <div>
-                        <div className="text-[11px] font-semibold text-zinc-200">
-                          Wake Phrase
-                        </div>
-                        <div className="text-[11px] text-zinc-500">
-                          Short, distinct 2–4 word phrases work best (8s cooldown between saves).
-                        </div>
-                      </div>
-                      <input
-                        type="text"
-                        value={draft.capture.voice_clip_phrase ?? "clippy clip that"}
-                        maxLength={48}
-                        onChange={(e) =>
-                          setDraft((prev) => ({
-                            ...prev,
-                            capture: {
-                              ...prev.capture,
-                              voice_clip_phrase: e.target.value,
-                            },
-                          }))
-                        }
-                        onBlur={() =>
-                          persist({
-                            ...draft,
-                            capture: {
-                              ...draft.capture,
-                              voice_clip_phrase:
-                                draft.capture.voice_clip_phrase?.trim() ||
-                                "clippy clip that",
-                            },
-                          })
-                        }
-                        placeholder="clippy clip that"
-                        className="w-56 px-3 py-1.5 rounded-xl bg-surface-0 border border-zinc-800 focus:border-accent focus:outline-none text-xs font-medium text-zinc-100"
-                      />
-                    </div>
-                  )}
-                </div>
+                  </>
+                )}
               </section>
             )}
 
-          {/* AUDIO — Clean Input & Output Device Sections */}
+          {/* AUDIO — Grouped cleanly into Output (Game & Desktop) and Input (Microphone) */}
           {showSection("audio") &&
             matchesSearch(
               "audio input output mic microphone speaker headset volume device track mute youtube music spotify chrome browser exclude app game only discord noise gate push to talk meter"
             ) && (
               <section className="space-y-5">
+                {/* OUTPUT SUB-CATEGORY */}
+                {subTab === "output" && (
+                  <>
                 <div
                   data-setting-id="audio-devices"
-                  className={`rounded-lg ${highlightRing("audio-devices")}`}
+                  className={`text-[10px] font-semibold uppercase tracking-wider text-zinc-500 -mb-2.5 scroll-mt-4 ${highlightRing("audio-devices")}`}
                 >
-                  <h2 className="text-lg font-bold text-white tracking-tight">
-                    Audio &amp; Devices
-                  </h2>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    Toggle output or input devices to record on separate tracks for live mixing in the editor.
-                  </p>
+                  Output (Game &amp; Desktop)
                 </div>
 
                 <AudioDevicePicker
@@ -1564,204 +1956,68 @@ export function SettingsView({
                   }
                 />
 
-                <AudioDevicePicker
-                  title="Input Devices (Microphones)"
-                  subtitle="Select 1 or more microphones to capture on separate tracks"
-                  kind="input"
-                  devices={inputs}
-                  selectedIds={draft.audio.input_device_ids ?? []}
-                  deviceGains={draft.audio.device_gains ?? {}}
-                  levels={audioLevels}
-                  onChangeSelected={(input_device_ids) =>
-                    persist({
-                      ...draft,
-                      audio: {
-                        ...draft.audio,
-                        input_device_ids,
-                        mic_device_id: input_device_ids[0] ?? null,
-                      },
-                    })
-                  }
-                  onChangeGain={(id, gain) =>
-                    persist({
-                      ...draft,
-                      audio: {
-                        ...draft.audio,
-                        device_gains: {
-                          ...(draft.audio.device_gains ?? {}),
-                          [id]: gain,
-                        },
-                      },
-                    })
-                  }
-                />
-
-                {/* Microphone Noise Gate & Push-to-Talk */}
-                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-4">
-                  <div>
-                    <div className="text-sm font-semibold text-zinc-100">
-                      Microphone Cleanup
-                    </div>
-                    <div className="text-xs text-zinc-400 mt-0.5">
-                      Keep mechanical keyboard clatter, PC fans, and background
-                      hum out of your mic track.
-                    </div>
-                  </div>
-
-                  <div className="rounded-xl bg-surface-0/70 border border-zinc-800/80 divide-y divide-zinc-800/70">
-                    <div
-                      data-setting-id="audio-noise-gate"
-                      className={`px-3.5 py-3 space-y-3 rounded-t-xl ${highlightRing("audio-noise-gate")}`}
-                    >
-                      <div className="flex items-center justify-between gap-4">
-                        <div>
-                          <div className="text-xs font-semibold text-zinc-100">
-                            Mic Noise Gate
-                          </div>
-                          <div className="text-[11px] text-zinc-400 mt-0.5">
-                            Smoothly mutes your mic between sentences when volume
-                            drops below the threshold.
-                          </div>
-                        </div>
-                        <ToggleSwitch
-                          checked={draft.audio.mic_noise_gate ?? false}
-                          onChange={(mic_noise_gate) =>
-                            persist({
-                              ...draft,
-                              audio: { ...draft.audio, mic_noise_gate },
-                            })
-                          }
-                          ariaLabel="Mic Noise Gate"
-                        />
+                {/* App Audio Filtering — Output routing */}
+                <div className="rounded-lg bg-surface-2 divide-y divide-white/[0.06]">
+                  <div
+                    data-setting-id="audio-game-only"
+                    className={`flex items-center justify-between gap-4 px-4 py-3.5 ${highlightRing("audio-game-only")}`}
+                  >
+                    <div>
+                      <div className="text-xs font-semibold text-zinc-100">
+                        Record Game Audio Only
                       </div>
-
-                      {draft.audio.mic_noise_gate && (
-                        <div className="pt-2 border-t border-zinc-800/70 space-y-1.5">
-                          <div className="flex items-center justify-between text-[11px]">
-                            <span className="text-zinc-400">
-                              Gate Sensitivity Threshold
-                            </span>
-                            <span className="font-semibold text-accent tabular-nums">
-                              {Math.round(draft.audio.mic_noise_gate_db ?? -42)} dB
-                            </span>
-                          </div>
-                          <input
-                            type="range"
-                            min={-60}
-                            max={-20}
-                            step={2}
-                            value={draft.audio.mic_noise_gate_db ?? -42}
-                            onChange={(e) =>
-                              persist({
-                                ...draft,
-                                audio: {
-                                  ...draft.audio,
-                                  mic_noise_gate_db: Number(e.target.value),
-                                },
-                              })
-                            }
-                            className="w-full clippy-slider"
-                          />
-                          <div className="flex justify-between text-[10px] text-zinc-500">
-                            <span>Light (-60 dB)</span>
-                            <span>Balanced (-42 dB)</span>
-                            <span>Strong (-20 dB)</span>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-
-                    <div
-                      data-setting-id="audio-ptt"
-                      className={`p-2 rounded-b-xl ${highlightRing("audio-ptt")}`}
-                    >
-                      <KeybindRecorder
-                        label="Push-to-Talk Key"
-                        description="Optional: only record your mic while holding this key (unset = always active)"
-                        value={draft.audio.mic_push_to_talk_key ?? ""}
-                        onChange={(mic_push_to_talk_key) =>
-                          persist({
-                            ...draft,
-                            audio: { ...draft.audio, mic_push_to_talk_key },
-                          })
-                        }
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                {/* App Audio Filtering — Mute YouTube Music / Spotify / Chrome or record Game Only */}
-                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-4">
-                  <div>
-                    <div className="text-sm font-semibold text-zinc-100">
-                      App Audio Filtering
-                    </div>
-                    <div className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
-                      Keep background music or browsers (like YouTube Music or
-                      Spotify) out of your clips without needing virtual audio
-                      cables.
-                    </div>
-                  </div>
-
-                  <div className="rounded-xl bg-surface-0/70 border border-zinc-800/80 divide-y divide-zinc-800/70">
-                    <div
-                      data-setting-id="audio-game-only"
-                      className={`flex items-center justify-between gap-4 px-3.5 py-3 rounded-t-xl ${highlightRing("audio-game-only")}`}
-                    >
-                      <div>
-                        <div className="text-xs font-semibold text-zinc-100">
-                          Record Game Audio Only
-                        </div>
-                        <div className="text-[11px] text-zinc-400 mt-0.5">
-                          Automatically records only the active game and silences
-                          YouTube Music, Spotify, browsers, and Windows alerts.
-                        </div>
+                      <div className="text-[11px] text-zinc-400 mt-0.5">
+                        Records only the active game and silences YouTube Music, Spotify, browsers, and Windows alerts.
                       </div>
-                      <ToggleSwitch
-                        checked={draft.audio.game_audio_only ?? false}
-                        onChange={(game_audio_only) =>
-                          persist({
-                            ...draft,
-                            audio: { ...draft.audio, game_audio_only },
-                          })
-                        }
-                        ariaLabel="Record Game Audio Only"
-                      />
                     </div>
-
-                    <div
-                      data-setting-id="audio-isolate-discord"
-                      className={`flex items-center justify-between gap-4 px-3.5 py-3 rounded-b-xl ${highlightRing("audio-isolate-discord")}`}
-                    >
-                      <div>
-                        <div className="text-xs font-semibold text-zinc-100">
-                          Isolate Discord on Separate Track
-                        </div>
-                        <div className="text-[11px] text-zinc-400 mt-0.5">
-                          Records Discord voice chat on its own track so you can
-                          mute or rebalance friends in the editor.
-                        </div>
-                      </div>
-                      <ToggleSwitch
-                        checked={draft.audio.capture_comms_track}
-                        onChange={(capture_comms_track) =>
-                          persist({
-                            ...draft,
-                            audio: { ...draft.audio, capture_comms_track },
-                          })
-                        }
-                        ariaLabel="Isolate Discord on Separate Track"
-                      />
-                    </div>
+                    <ToggleSwitch
+                      checked={draft.audio.game_audio_only ?? false}
+                      onChange={(game_audio_only) =>
+                        persist({
+                          ...draft,
+                          audio: { ...draft.audio, game_audio_only },
+                        })
+                      }
+                      ariaLabel="Record Game Audio Only"
+                    />
                   </div>
 
-                  {/* Quick-Mute Apps (Excluded from clip audio via Windows 11 Process Loopback) */}
+                  <div
+                    data-setting-id="audio-isolate-discord"
+                    className={`flex items-center justify-between gap-4 px-4 py-3.5 ${highlightRing("audio-isolate-discord")}`}
+                  >
+                    <div>
+                      <div className="text-xs font-semibold text-zinc-100">
+                        Isolate Discord on Separate Track
+                      </div>
+                      <div className="text-[11px] text-zinc-400 mt-0.5">
+                        Records Discord voice chat on its own track so you can mute or rebalance friends in the editor.
+                      </div>
+                    </div>
+                    <ToggleSwitch
+                      checked={draft.audio.capture_comms_track}
+                      onChange={(capture_comms_track) =>
+                        persist({
+                          ...draft,
+                          audio: { ...draft.audio, capture_comms_track },
+                        })
+                      }
+                      ariaLabel="Isolate Discord on Separate Track"
+                    />
+                  </div>
+
+                  {/* Quick-Mute Apps */}
                   <div
                     data-setting-id="audio-mute-apps"
-                    className={`space-y-2.5 rounded-xl p-1 -m-1 ${highlightRing("audio-mute-apps")}`}
+                    className={`px-4 py-3.5 space-y-2.5 ${highlightRing("audio-mute-apps")}`}
                   >
-                    <div className="text-xs font-semibold text-zinc-200">
-                      Mute Specific Apps in Clips
+                    <div>
+                      <div className="text-xs font-semibold text-zinc-100">
+                        Mute Specific Apps in Clips
+                      </div>
+                      <div className="text-[11px] text-zinc-400 mt-0.5">
+                        Keep music players or browsers out of your clips without virtual audio cables.
+                      </div>
                     </div>
                     <div className="flex flex-wrap gap-1.5">
                       {[
@@ -1792,10 +2048,10 @@ export function SettingsView({
                                 audio: { ...draft.audio, excluded_apps: next },
                               });
                             }}
-                            className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-all ${
+                            className={`px-2.5 py-1.5 rounded-md text-xs font-semibold border transition-colors ${
                               active
                                 ? "bg-rose-500/18 border-rose-500/45 text-rose-300"
-                                : "bg-surface-0 border-zinc-800 text-zinc-400 hover:text-zinc-100 hover:border-zinc-700"
+                                : "bg-surface-0 border-white/[0.07] text-zinc-400 hover:text-zinc-100 hover:border-white/[0.14]"
                             }`}
                           >
                             {active ? `Muted: ${preset.label}` : `+ ${preset.label}`}
@@ -1829,7 +2085,7 @@ export function SettingsView({
                           .map((exe) => (
                             <span
                               key={exe}
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/35 text-xs text-rose-200"
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-rose-500/15 border border-rose-500/35 text-xs text-rose-200"
                             >
                               {exe}
                               <button
@@ -1860,7 +2116,7 @@ export function SettingsView({
                         placeholder="Add custom app to mute (e.g. YouTube Music.exe)"
                         value={newExcludedApp}
                         onChange={(e) => setNewExcludedApp(e.target.value)}
-                        className="flex-1 bg-surface-0 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-accent"
+                        className="flex-1 bg-surface-0 border border-white/[0.07] rounded-md px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-accent"
                       />
                       <button
                         type="button"
@@ -1884,13 +2140,140 @@ export function SettingsView({
                             },
                           });
                         }}
-                        className="px-3.5 py-2 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-700 text-xs font-semibold text-white flex items-center gap-1"
+                        className="px-3.5 py-2 rounded-md bg-surface-0 hover:bg-surface-3 border border-white/[0.08] text-xs font-semibold text-white flex items-center gap-1"
                       >
                         <Plus className="w-3.5 h-3.5" /> Mute App
                       </button>
                     </div>
                   </div>
                 </div>
+                  </>
+                )}
+
+                {/* INPUT (MICROPHONE) SUB-CATEGORY */}
+                {subTab === "input" && (
+                  <>
+                <div
+                  data-setting-id="audio-input-section"
+                  className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 pt-1 -mb-2.5 scroll-mt-4"
+                >
+                  Input (Microphone)
+                </div>
+
+                <AudioDevicePicker
+                  title="Input Devices"
+                  subtitle="Select 1 or more microphones to capture on separate tracks"
+                  kind="input"
+                  devices={inputs}
+                  selectedIds={draft.audio.input_device_ids ?? []}
+                  deviceGains={draft.audio.device_gains ?? {}}
+                  levels={audioLevels}
+                  onChangeSelected={(input_device_ids) =>
+                    persist({
+                      ...draft,
+                      audio: {
+                        ...draft.audio,
+                        input_device_ids,
+                        mic_device_id: input_device_ids[0] ?? null,
+                      },
+                    })
+                  }
+                  onChangeGain={(id, gain) =>
+                    persist({
+                      ...draft,
+                      audio: {
+                        ...draft.audio,
+                        device_gains: {
+                          ...(draft.audio.device_gains ?? {}),
+                          [id]: gain,
+                        },
+                      },
+                    })
+                  }
+                />
+
+                {/* Microphone Cleanup & Push-to-Talk */}
+                <div className="rounded-lg bg-surface-2 divide-y divide-white/[0.06]">
+                  <div
+                    data-setting-id="audio-noise-gate"
+                    className={`px-4 py-3.5 space-y-3 ${highlightRing("audio-noise-gate")}`}
+                  >
+                    <div className="flex items-center justify-between gap-4">
+                      <div>
+                        <div className="text-xs font-semibold text-zinc-100">
+                          Mic Noise Gate
+                        </div>
+                        <div className="text-[11px] text-zinc-400 mt-0.5">
+                          Smoothly mutes your mic between sentences to cut keyboard clatter and fan hum.
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={draft.audio.mic_noise_gate ?? false}
+                        onChange={(mic_noise_gate) =>
+                          persist({
+                            ...draft,
+                            audio: { ...draft.audio, mic_noise_gate },
+                          })
+                        }
+                        ariaLabel="Mic Noise Gate"
+                      />
+                    </div>
+
+                    {draft.audio.mic_noise_gate && (
+                      <div className="pt-2.5 border-t border-white/[0.06] space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-zinc-400">
+                            Gate Sensitivity Threshold
+                          </span>
+                          <span className="font-mono font-semibold text-zinc-200 tabular-nums">
+                            {Math.round(draft.audio.mic_noise_gate_db ?? -42)} dB
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={-60}
+                          max={-20}
+                          step={2}
+                          value={draft.audio.mic_noise_gate_db ?? -42}
+                          onChange={(e) =>
+                            persist({
+                              ...draft,
+                              audio: {
+                                ...draft.audio,
+                                mic_noise_gate_db: Number(e.target.value),
+                              },
+                            })
+                          }
+                          className="w-full clippy-slider"
+                        />
+                        <div className="flex justify-between text-[10px] text-zinc-500">
+                          <span>Light (-60 dB)</span>
+                          <span>Balanced (-42 dB)</span>
+                          <span>Strong (-20 dB)</span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div
+                    data-setting-id="audio-ptt"
+                    className={`p-2 ${highlightRing("audio-ptt")}`}
+                  >
+                    <KeybindRecorder
+                      label="Push-to-Talk Key"
+                      description="Optional: only record your mic while holding this key (unset = always active)"
+                      value={draft.audio.mic_push_to_talk_key ?? ""}
+                      onChange={(mic_push_to_talk_key) =>
+                        persist({
+                          ...draft,
+                          audio: { ...draft.audio, mic_push_to_talk_key },
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+                  </>
+                )}
               </section>
             )}
 
@@ -1898,18 +2281,15 @@ export function SettingsView({
           {showSection("hotkeys") &&
             matchesSearch("hotkey keybind shortcut save clip bookmark long recording hold tap screenshot controller gamepad xbox") && (
               <section className="space-y-5">
-                <div>
-                  <h2 className="text-lg font-bold text-white tracking-tight">
-                    Capture Keybinds
-                  </h2>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    Customize shortcuts for instant clips, long recordings, and timeline bookmarks.
-                  </p>
+                {subTab === "recording" && (
+                  <>
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 -mb-2.5">
+                  Clipping &amp; Recording
                 </div>
 
                 <div
                   data-setting-id="hotkey-save"
-                  className={`rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-3 ${highlightRing("hotkey-save")}`}
+                  className={`rounded-lg bg-surface-2 p-4 space-y-3 ${highlightRing("hotkey-save")}`}
                 >
                   <KeybindRecorder
                     label="Save Clip"
@@ -1993,7 +2373,7 @@ export function SettingsView({
                 {/* Long Recording row with Tap / Hold trigger mode */}
                 <div
                   data-setting-id="hotkey-long-rec"
-                  className={`rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-3 ${highlightRing("hotkey-long-rec")}`}
+                  className={`rounded-lg bg-surface-2 p-4 space-y-3 ${highlightRing("hotkey-long-rec")}`}
                 >
                   <KeybindRecorder
                     label="Start / Stop Long Recording"
@@ -2031,52 +2411,64 @@ export function SettingsView({
                     />
                   </div>
                 </div>
+                  </>
+                )}
 
-                <div
-                  data-setting-id="hotkey-screenshot"
-                  className={`rounded-2xl ${highlightRing("hotkey-screenshot")}`}
-                >
-                  <KeybindRecorder
-                    label="Take Screenshot"
-                    description="Captures a full-resolution lossless PNG into your Screenshots tab (unset by default)"
-                    value={draft.hotkeys.take_screenshot ?? ""}
-                    onChange={(take_screenshot) =>
-                      persist({
-                        ...draft,
-                        hotkeys: { ...draft.hotkeys, take_screenshot },
-                      })
-                    }
-                  />
+                {subTab === "utilities" && (
+                  <>
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 pt-1 -mb-2.5">
+                  Utilities
                 </div>
+                <div className="rounded-lg bg-surface-2 divide-y divide-white/[0.06]">
+                  <div
+                    data-setting-id="hotkey-screenshot"
+                    className={`p-2 ${highlightRing("hotkey-screenshot")}`}
+                  >
+                    <KeybindRecorder
+                      label="Take Screenshot"
+                      description="Captures a full-resolution lossless PNG into your Screenshots tab (unset by default)"
+                      value={draft.hotkeys.take_screenshot ?? ""}
+                      onChange={(take_screenshot) =>
+                        persist({
+                          ...draft,
+                          hotkeys: { ...draft.hotkeys, take_screenshot },
+                        })
+                      }
+                    />
+                  </div>
 
-                <div
-                  data-setting-id="hotkey-bookmark"
-                  className={`rounded-2xl ${highlightRing("hotkey-bookmark")}`}
-                >
-                  <KeybindRecorder
-                    label="Bookmark Moment"
-                    description="Drops a marker on your clip timeline (unset by default)"
-                    value={draft.hotkeys.bookmark_moment ?? ""}
-                    onChange={(bookmark_moment) =>
-                      persist({
-                        ...draft,
-                        hotkeys: { ...draft.hotkeys, bookmark_moment },
-                      })
-                    }
-                  />
+                  <div
+                    data-setting-id="hotkey-bookmark"
+                    className={`p-2 ${highlightRing("hotkey-bookmark")}`}
+                  >
+                    <KeybindRecorder
+                      label="Bookmark Moment"
+                      description="Drops a marker on your clip timeline (unset by default)"
+                      value={draft.hotkeys.bookmark_moment ?? ""}
+                      onChange={(bookmark_moment) =>
+                        persist({
+                          ...draft,
+                          hotkeys: { ...draft.hotkeys, bookmark_moment },
+                        })
+                      }
+                    />
+                  </div>
                 </div>
 
                 {/* Controller / Gamepad Shortcut (XInput — unset by default) */}
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 pt-1 -mb-2.5">
+                  Controller
+                </div>
                 <div
                   data-setting-id="hotkey-controller"
-                  className={`rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 flex items-center justify-between gap-4 ${highlightRing("hotkey-controller")}`}
+                  className={`rounded-lg bg-surface-2 px-4 py-3.5 flex items-center justify-between gap-4 ${highlightRing("hotkey-controller")}`}
                 >
                   <div>
-                    <div className="text-sm font-semibold text-zinc-100">
+                    <div className="text-xs font-semibold text-zinc-100">
                       Controller Clip Shortcut
                     </div>
-                    <div className="text-xs text-zinc-400 mt-0.5">
-                      Save a clip directly from your Xbox / XInput controller (unset by default)
+                    <div className="text-[11px] text-zinc-400 mt-0.5">
+                      Save a clip directly from your Xbox / XInput controller (unset by default).
                     </div>
                   </div>
                   <Select
@@ -2099,6 +2491,8 @@ export function SettingsView({
                     ]}
                   />
                 </div>
+                  </>
+                )}
               </section>
             )}
 
@@ -2106,29 +2500,15 @@ export function SettingsView({
           {showSection("storage") &&
             matchesSearch("storage folder drive disk space limit custom manual cleanup delete older game gb") && (
               <section className="space-y-5">
-                <div className="flex items-center justify-between gap-4">
-                  <div>
-                    <h2 className="text-lg font-bold text-white tracking-tight">
-                      Storage &amp; Cleanup
-                    </h2>
-                    <p className="text-xs text-zinc-400 mt-0.5">
-                      Choose where clips are saved, set a storage cap, or clear older footage.
-                    </p>
-                  </div>
-                  {storage && (
-                    <span className="px-3 py-1.5 rounded-md bg-surface-2 text-xs text-zinc-400 shrink-0 tabular-nums">
-                      Using{" "}
-                      <strong className="text-white font-mono">
-                        {formatBytes(storage.clippy_used_bytes)}
-                      </strong>{" "}
-                      · {storage.clip_count} clips
-                    </span>
-                  )}
+                {subTab === "location" && (
+                  <>
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 -mb-2.5">
+                  Clip Folder &amp; Limit
                 </div>
 
                 <div
                   data-setting-id="storage-location"
-                  className={`space-y-2.5 rounded-2xl p-1 -m-1 ${highlightRing("storage-location")}`}
+                  className={`space-y-2.5 rounded-lg p-1 -m-1 ${highlightRing("storage-location")}`}
                 >
                   {storage?.drives.map((drive: DriveInfo) => (
                     <DriveBar
@@ -2156,7 +2536,7 @@ export function SettingsView({
                   ))}
                 </div>
 
-                <div className="rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-4">
+                <div className="rounded-lg bg-surface-2 p-4 space-y-4">
                   <div className="flex items-center gap-2">
                     <input
                       type="text"
@@ -2322,12 +2702,20 @@ export function SettingsView({
                     )}
                   </div>
                 </div>
+                  </>
+                )}
+
+                {subTab === "cleanup" && (
+                  <>
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 pt-1 -mb-2.5">
+                  Usage &amp; Cleanup
+                </div>
 
                 {/* Storage Breakdown by Game */}
                 {storageByGame.length > 0 && totalGameBytes > 0 && (
                   <div
                     data-setting-id="storage-breakdown"
-                    className={`rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-3 ${highlightRing("storage-breakdown")}`}
+                    className={`rounded-lg bg-surface-2 p-4 space-y-3 ${highlightRing("storage-breakdown")}`}
                   >
                     <div className="flex items-center justify-between">
                       <div>
@@ -2382,7 +2770,7 @@ export function SettingsView({
                 {/* Manual Clip Cleanup */}
                 <div
                   data-setting-id="storage-cleanup"
-                  className={`rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-4 ${highlightRing("storage-cleanup")}`}
+                  className={`rounded-lg bg-surface-2 p-4 space-y-4 ${highlightRing("storage-cleanup")}`}
                 >
                   <div>
                     <div className="text-sm font-semibold text-zinc-100">
@@ -2481,25 +2869,180 @@ export function SettingsView({
                     </button>
                   </div>
                 </div>
+                  </>
+                )}
               </section>
             )}
 
           {/* GAMES */}
           {showSection("games") &&
-            matchesSearch("games apps auto detect custom exe override quality resolution fps duration") && (
+            matchesSearch("games apps auto detect custom exe override quality resolution fps duration installed steam epic riot xbox fivem cards") && (
               <section className="space-y-5">
-                <div>
-                  <h2 className="text-lg font-bold text-white tracking-tight">
-                    Game Detection
-                  </h2>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    Add custom games, ignore apps, and set per-game capture quality overrides.
-                  </p>
-                </div>
+                {/* Installed Games (Auto-Detected Cards) */}
+                {subTab === "installed" && (
+                <div
+                  data-setting-id="games-installed"
+                  className={`space-y-3 rounded-lg ${highlightRing("games-installed")}`}
+                >
+                  <div className="flex items-center justify-between gap-3 flex-wrap">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                        Installed Games
+                      </span>
+                      {installedGames.length > 0 && (
+                        <span className="px-1.5 py-0.5 rounded bg-surface-2 text-[10px] font-mono font-semibold text-zinc-400 tabular-nums">
+                          {installedGames.length}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {installedGames.length > 6 && (
+                        <div className="relative w-44">
+                          <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={gameCardFilter}
+                            onChange={(e) => setGameCardFilter(e.target.value)}
+                            placeholder="Filter games..."
+                            className="w-full bg-surface-0 border border-white/[0.07] rounded-md pl-8 pr-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-accent"
+                          />
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        disabled={scanningGames}
+                        onClick={scanInstalledGames}
+                        className="px-2.5 py-1.5 rounded-md bg-surface-2 hover:bg-surface-3 disabled:opacity-50 text-xs font-semibold text-zinc-200 hover:text-white flex items-center gap-1.5 transition-colors"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 text-zinc-400 ${scanningGames ? "animate-spin" : ""}`}
+                        />
+                        {scanningGames ? "Scanning..." : "Rescan"}
+                      </button>
+                    </div>
+                  </div>
 
+                  {scanningGames && installedGames.length === 0 ? (
+                    <div className="rounded-lg bg-surface-2 p-6 text-center text-xs text-zinc-400 flex items-center justify-center gap-2">
+                      <Loader2 className="w-4 h-4 animate-spin text-accent" />
+                      Scanning local Steam, Epic, Riot, Xbox, and FiveM manifests...
+                    </div>
+                  ) : installedGames.length === 0 ? (
+                    <div className="rounded-lg bg-surface-2 p-5 text-center space-y-1">
+                      <div className="text-xs font-semibold text-zinc-200">
+                        No installed games detected automatically
+                      </div>
+                      <div className="text-[11px] text-zinc-400">
+                        Games from Steam, Epic, Riot, Xbox, FiveM, and your clip library appear here automatically, or add any custom executable below.
+                      </div>
+                    </div>
+                  ) : (
+                    (() => {
+                      const q = gameCardFilter.trim().toLowerCase();
+                      const visible = installedGames
+                        .filter(
+                          (g) =>
+                            !q ||
+                            g.name.toLowerCase().includes(q) ||
+                            g.launcher.toLowerCase().includes(q) ||
+                            g.process_name.toLowerCase().includes(q)
+                        )
+                        .sort((a, b) => {
+                          const aOv = findOverrideForGame(a) ? 0 : 1;
+                          const bOv = findOverrideForGame(b) ? 0 : 1;
+                          if (aOv !== bOv) return aOv - bOv;
+                          return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+                        });
+
+                      if (visible.length === 0) {
+                        return (
+                          <div className="rounded-lg bg-surface-2 p-4 text-center text-xs text-zinc-500">
+                            No installed games match &ldquo;{gameCardFilter}&rdquo;
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                          {visible.map((g) => {
+                            const ov = findOverrideForGame(g);
+                            const ignored = isGameIgnored(g);
+                            return (
+                              <button
+                                key={g.id}
+                                type="button"
+                                onClick={() => openGameCardModal(g)}
+                                className={`group text-left rounded-lg bg-surface-2 hover:bg-surface-3/85 overflow-hidden border transition-colors ${
+                                  ov
+                                    ? "border-accent/60"
+                                    : "border-white/[0.06] hover:border-white/[0.14]"
+                                }`}
+                              >
+                                <div className="relative aspect-[16/8] bg-surface-0 overflow-hidden flex items-center justify-center">
+                                  {g.cover_path ? (
+                                    <img
+                                      src={api.mediaUrl(g.cover_path)}
+                                      alt={g.name}
+                                      loading="lazy"
+                                      className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-200"
+                                    />
+                                  ) : g.icon_path ? (
+                                    <img
+                                      src={api.mediaUrl(g.icon_path)}
+                                      alt=""
+                                      className="w-11 h-11 object-contain"
+                                    />
+                                  ) : (
+                                    <Gamepad2 className="w-8 h-8 text-zinc-700" />
+                                  )}
+
+                                  <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-black/25 pointer-events-none" />
+
+                                  <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-semibold text-zinc-200">
+                                    {g.launcher}
+                                  </span>
+
+                                  {ov ? (
+                                    <span className="absolute top-2 right-2 px-1.5 py-0.5 rounded bg-accent text-[10px] font-semibold text-white">
+                                      Custom
+                                    </span>
+                                  ) : ignored ? (
+                                    <span className="absolute top-2 right-2 px-1.5 py-0.5 rounded bg-rose-600/90 text-[10px] font-semibold text-white">
+                                      Ignored
+                                    </span>
+                                  ) : null}
+                                </div>
+
+                                <div className="px-3 py-2.5 space-y-0.5">
+                                  <div className="text-xs font-semibold text-zinc-100 truncate">
+                                    {g.name}
+                                  </div>
+                                  <div className="text-[11px] text-zinc-400 truncate tabular-nums">
+                                    {ov
+                                      ? `${ov.resolution === "native" ? "Native" : ov.resolution === "p2160" ? "4K" : `${ov.resolution.replace("p", "")}p`} · ${ov.fps}fps · ${Math.round(ov.bitrate_kbps / 1000)}M · ${formatLengthLabel(ov.replay_duration_secs)}`
+                                      : ignored
+                                        ? "Ignored from auto-capture"
+                                        : "Global defaults"}
+                                  </div>
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()
+                  )}
+                </div>
+                )}
+
+                {subTab === "detection" && (
+                  <>
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 pt-1 -mb-2.5">
+                  Manual Game Detection
+                </div>
                 <div
                   data-setting-id="games-custom"
-                  className={`rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-3 ${highlightRing("games-custom")}`}
+                  className={`rounded-lg bg-surface-2 p-4 space-y-3 ${highlightRing("games-custom")}`}
                 >
                   <div className="text-xs font-semibold text-zinc-100">
                     Custom Games
@@ -2580,11 +3123,18 @@ export function SettingsView({
                     </button>
                   </div>
                 </div>
+                  </>
+                )}
 
                 {/* Per-Game Quality & Duration Overrides */}
+                {subTab === "overrides" && (
+                  <>
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 pt-1 -mb-2.5">
+                  Per-Game Quality Overrides
+                </div>
                 <div
                   data-setting-id="games-overrides"
-                  className={`rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-4 ${highlightRing("games-overrides")}`}
+                  className={`rounded-lg bg-surface-2 p-4 space-y-4 ${highlightRing("games-overrides")}`}
                 >
                   <div>
                     <div className="text-sm font-semibold text-zinc-100">
@@ -2731,11 +3281,18 @@ export function SettingsView({
                     </button>
                   </div>
                 </div>
+                  </>
+                )}
 
                 {/* Ignored Apps / Exclusions */}
+                {subTab === "detection" && (
+                  <>
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 pt-1 -mb-2.5">
+                  Exclusions
+                </div>
                 <div
                   data-setting-id="games-ignored"
-                  className={`rounded-2xl bg-surface-1 border border-zinc-800/90 p-4 space-y-3 ${highlightRing("games-ignored")}`}
+                  className={`rounded-lg bg-surface-2 p-4 space-y-3 ${highlightRing("games-ignored")}`}
                 >
                   <div className="flex items-center justify-between gap-3">
                     <div>
@@ -2831,6 +3388,8 @@ export function SettingsView({
                     </button>
                   </div>
                 </div>
+                  </>
+                )}
               </section>
             )}
 
@@ -2840,15 +3399,8 @@ export function SettingsView({
               "system startup windows boot minimized tray discord rich presence status updates about version logs crash diagnostics"
             ) && (
               <section className="space-y-5">
-                <div>
-                  <h2 className="text-lg font-bold text-white tracking-tight">
-                    System
-                  </h2>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    Windows startup behavior, Discord Rich Presence, logs, and updates.
-                  </p>
-                </div>
-
+                {subTab === "general" && (
+                  <>
                 <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 -mb-2.5">
                   Startup &amp; Integrations
                 </div>
@@ -2908,14 +3460,40 @@ export function SettingsView({
                     </div>
                   ))}
                 </div>
+                  </>
+                )}
 
                 {/* Diagnostics & Crash Logs */}
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 px-0.5 -mb-2.5">
+                {subTab === "updates" && (
+                  <>
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 pt-1 -mb-2.5">
                   Diagnostics &amp; Updates
                 </div>
+
+                <div
+                  data-setting-id="system-auto-updates"
+                  className={`flex items-center justify-between gap-4 rounded-lg bg-surface-2 px-4 py-3.5 ${highlightRing("system-auto-updates")}`}
+                >
+                  <div>
+                    <div className="text-xs font-semibold text-zinc-100">
+                      Automatically Check for Updates
+                    </div>
+                    <div className="text-[11px] text-zinc-400 mt-0.5">
+                      Quietly checks GitHub Releases on startup and in the background. Fails silently when offline so it never interrupts you.
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    checked={draft.auto_check_updates ?? true}
+                    onChange={(auto_check_updates) =>
+                      persist({ ...draft, auto_check_updates })
+                    }
+                    ariaLabel="Automatically Check for Updates"
+                  />
+                </div>
+
                 <div
                   data-setting-id="system-logs"
-                  className={`flex items-center justify-between gap-3 rounded-xl clippy-surface px-4 py-3.5 ${highlightRing("system-logs")}`}
+                  className={`flex items-center justify-between gap-3 rounded-lg bg-surface-2 px-4 py-3.5 ${highlightRing("system-logs")}`}
                 >
                   <div>
                     <div className="text-xs font-semibold text-zinc-100">
@@ -2939,7 +3517,7 @@ export function SettingsView({
                 {/* About & Version */}
                 <div
                   data-setting-id="system-updates"
-                  className={`rounded-xl clippy-surface px-4 py-4 space-y-3 ${highlightRing("system-updates")}`}
+                  className={`rounded-lg bg-surface-2 px-4 py-4 space-y-3 ${highlightRing("system-updates")}`}
                 >
                   <div className="flex items-center justify-between gap-3">
                     <div className="space-y-1">
@@ -2987,7 +3565,9 @@ export function SettingsView({
                               : manualCheckPhase === "checked" &&
                                   updateState.state === "up_to_date"
                                 ? "You're running the latest version of Clippy."
-                                : "Checks for updates automatically on startup from GitHub Releases."}
+                                : (draft.auto_check_updates ?? true)
+                                  ? "Checks for updates automatically on startup from GitHub Releases."
+                                  : "Automatic update checks are off. Click Check for Updates anytime."}
                       </div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
@@ -3061,6 +3641,8 @@ export function SettingsView({
                     </div>
                   )}
                 </div>
+                  </>
+                )}
               </section>
             )}
 
@@ -3070,15 +3652,6 @@ export function SettingsView({
               "accessibility reduced motion high contrast borders text size scale font readability"
             ) && (
               <section className="space-y-5">
-                <div>
-                  <h2 className="text-lg font-bold text-white tracking-tight">
-                    Accessibility
-                  </h2>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    Adjust motion, contrast, and interface scaling for your display.
-                  </p>
-                </div>
-
                 <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 -mb-2.5">
                   Display &amp; Motion
                 </div>
@@ -3217,8 +3790,188 @@ export function SettingsView({
               </section>
             )}
           </div>
+          </div>
         </div>
       </div>
+
+      {/* Per-Game Card Override Modal */}
+      {editingGame && (
+        <div
+          onClick={() => setEditingGame(null)}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-xl bg-[#191b20] border border-white/[0.1] shadow-2xl overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-white/[0.06] flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                {editingGame.icon_path ? (
+                  <img
+                    src={api.mediaUrl(editingGame.icon_path)}
+                    alt=""
+                    className="w-8 h-8 rounded-md object-contain shrink-0 bg-surface-0 p-1"
+                  />
+                ) : (
+                  <div className="w-8 h-8 rounded-md bg-surface-0 flex items-center justify-center shrink-0">
+                    <Gamepad2 className="w-4 h-4 text-zinc-400" />
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-white truncate">
+                    {editingGame.name}
+                  </h3>
+                  <div className="text-[11px] text-zinc-400 truncate">
+                    {editingGame.launcher}
+                    {editingGame.process_name ? ` · ${editingGame.process_name}` : ""}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingGame(null)}
+                className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="rounded-lg bg-surface-2 px-4 py-3 flex items-center justify-between gap-4">
+                <div>
+                  <div className="text-xs font-semibold text-zinc-100">
+                    Custom Quality Override
+                  </div>
+                  <div className="text-[11px] text-zinc-400 mt-0.5">
+                    Use dedicated resolution, framerate, bitrate, and clip length for this game.
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={modalOverrideOn}
+                  onChange={setModalOverrideOn}
+                  ariaLabel="Custom Quality Override"
+                />
+              </div>
+
+              {modalOverrideOn && (
+                <div className="rounded-lg bg-surface-2 divide-y divide-white/[0.06]">
+                  <div className="px-4 py-3 flex items-center justify-between gap-3">
+                    <span className="text-xs font-semibold text-zinc-200">
+                      Resolution
+                    </span>
+                    <Select
+                      className="w-40"
+                      value={modalRes}
+                      onChange={setModalRes}
+                      options={[
+                        { value: "p720", label: "720p" },
+                        { value: "p1080", label: "1080p" },
+                        { value: "p1440", label: "1440p" },
+                        { value: "p2160", label: "4K (2160p)" },
+                        { value: "native", label: "Native" },
+                      ]}
+                    />
+                  </div>
+                  <div className="px-4 py-3 flex items-center justify-between gap-3">
+                    <span className="text-xs font-semibold text-zinc-200">
+                      Framerate
+                    </span>
+                    <div className="inline-flex p-0.5 rounded-md bg-surface-0">
+                      {([30, 60, 120] as const).map((fps) => (
+                        <button
+                          key={fps}
+                          type="button"
+                          onClick={() => setModalFps(fps)}
+                          className={`px-3 py-1 rounded text-xs font-semibold tabular-nums transition-colors ${
+                            modalFps === fps
+                              ? "bg-accent text-white"
+                              : "text-zinc-400 hover:text-zinc-100"
+                          }`}
+                        >
+                          {fps} fps
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="px-4 py-3 flex items-center justify-between gap-3">
+                    <span className="text-xs font-semibold text-zinc-200">
+                      Bitrate Tier
+                    </span>
+                    <Select<"standard" | "high" | "ultra">
+                      className="w-44"
+                      value={modalTier}
+                      onChange={setModalTier}
+                      options={[
+                        {
+                          value: "standard",
+                          label: `Standard (${Math.round(overrideBitrateKbps(modalRes, modalFps, "standard") / 1000)} Mbps)`,
+                        },
+                        {
+                          value: "high",
+                          label: `High (${Math.round(overrideBitrateKbps(modalRes, modalFps, "high") / 1000)} Mbps)`,
+                        },
+                        {
+                          value: "ultra",
+                          label: `Ultra (${Math.round(overrideBitrateKbps(modalRes, modalFps, "ultra") / 1000)} Mbps)`,
+                        },
+                      ]}
+                    />
+                  </div>
+                  <div className="px-4 py-3 flex items-center justify-between gap-3">
+                    <span className="text-xs font-semibold text-zinc-200">
+                      Clip Length
+                    </span>
+                    <Select
+                      className="w-40"
+                      value={modalDur}
+                      onChange={setModalDur}
+                      options={DURATIONS.map((d) => ({
+                        value: d.secs,
+                        label: formatLengthLabel(d.secs),
+                      }))}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {editingGame.process_name && (
+                <div className="rounded-lg bg-surface-2 px-4 py-3 flex items-center justify-between gap-4">
+                  <div>
+                    <div className="text-xs font-semibold text-zinc-100">
+                      Ignore This App
+                    </div>
+                    <div className="text-[11px] text-zinc-400 mt-0.5">
+                      Never auto-detect or trigger game capture for {editingGame.process_name}.
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    checked={modalIgnored}
+                    onChange={setModalIgnored}
+                    ariaLabel="Ignore This App"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-white/[0.06] flex items-center justify-end gap-2 bg-surface-0/50">
+              <button
+                type="button"
+                onClick={() => setEditingGame(null)}
+                className="px-3.5 py-2 rounded-md bg-surface-2 hover:bg-surface-3 text-xs font-semibold text-zinc-300 transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={saveGameCardModal}
+                className="px-4 py-2 rounded-md bg-accent hover:bg-accent-hover text-xs font-semibold text-white transition-colors"
+              >
+                Save Changes
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <ConfirmModal
         open={cleanupConfirmOpen}

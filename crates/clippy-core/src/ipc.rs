@@ -2,6 +2,24 @@ use serde::{Deserialize, Serialize};
 
 pub const DAEMON_IPC_ADDR: &str = "127.0.0.1:47821";
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum CaptureTargetOverride {
+    #[default]
+    Auto,
+    FullScreen {
+        #[serde(default)]
+        display_id: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+    },
+    Window {
+        hwnd: isize,
+        title: String,
+        process_name: String,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub running: bool,
@@ -15,6 +33,8 @@ pub struct DaemonStatus {
     pub active_game: Option<String>,
     pub active_process: Option<String>,
     pub active_comms_pid: Option<u32>,
+    #[serde(default)]
+    pub capture_override: CaptureTargetOverride,
     pub buffer_seconds_filled: f64,
     pub buffer_ram_mb: f64,
     pub encoder_name: String,
@@ -39,6 +59,7 @@ impl Default for DaemonStatus {
             active_game: None,
             active_process: None,
             active_comms_pid: None,
+            capture_override: CaptureTargetOverride::Auto,
             buffer_seconds_filled: 0.0,
             buffer_ram_mb: 0.0,
             encoder_name: "Offline".to_string(),
@@ -60,6 +81,7 @@ pub enum DaemonCommand {
     TogglePause,
     ToggleMicMute,
     AddBookmark,
+    SetCaptureOverride { target: CaptureTargetOverride },
     ReloadConfig,
     Shutdown,
 }

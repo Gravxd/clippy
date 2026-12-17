@@ -209,3 +209,122 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
     }
     total
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureWindowInfo {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub title: String,
+    pub process_name: String,
+}
+
+/// Enumerates visible top-level windows that can be selected in the TitleBar capture switcher.
+#[cfg(windows)]
+pub fn list_capture_windows() -> Vec<CaptureWindowInfo> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+        IsIconic, IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
+    };
+
+    const SKIP_EXES: &[&str] = &[
+        "clippy-ui.exe",
+        "clippy-background.exe",
+        "clippy-daemon.exe",
+        "textinputhost.exe",
+        "shellexperiencehost.exe",
+        "startmenuexperiencehost.exe",
+        "searchhost.exe",
+        "applicationframehost.exe",
+        "lockapp.exe",
+        "explorer.exe",
+        "nvidia overlay.exe",
+        "gamebar.exe",
+    ];
+
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let out = &mut *(lparam.0 as *mut Vec<CaptureWindowInfo>);
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        if (ex & WS_EX_TOOLWINDOW.0 as i32) != 0 {
+            return BOOL(1);
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err()
+            || (rect.right - rect.left) < 200
+            || (rect.bottom - rect.top) < 120
+        {
+            return BOOL(1);
+        }
+
+        let mut title_buf = vec![0u16; 256];
+        let tlen = GetWindowTextW(hwnd, &mut title_buf);
+        if tlen <= 0 {
+            return BOOL(1);
+        }
+        let title = String::from_utf16_lossy(&title_buf[..tlen as usize])
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            return BOOL(1);
+        }
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return BOOL(1);
+        }
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return BOOL(1);
+        };
+        let mut path_buf = vec![0u16; 1024];
+        let mut size = path_buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(path_buf.as_mut_ptr()),
+            &mut size,
+        );
+        let _ = CloseHandle(handle);
+        if ok.is_err() || size == 0 {
+            return BOOL(1);
+        }
+
+        let full_path = String::from_utf16_lossy(&path_buf[..size as usize]);
+        let proc_name = Path::new(&full_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        let lower = proc_name.to_lowercase();
+        if proc_name.is_empty() || SKIP_EXES.contains(&lower.as_str()) {
+            return BOOL(1);
+        }
+
+        out.push(CaptureWindowInfo {
+            hwnd: hwnd.0 as isize,
+            pid,
+            title,
+            process_name: proc_name,
+        });
+        BOOL(1)
+    }
+
+    let mut windows = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut windows as *mut _ as isize));
+    }
+    windows
+}
+
+#[cfg(not(windows))]
+pub fn list_capture_windows() -> Vec<CaptureWindowInfo> {
+    Vec::new()
+}

@@ -2094,6 +2094,327 @@ pub fn export_clip_audio(
     })
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ProbedVideoMeta {
+    pub duration_secs: f64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub codec: String,
+    pub audio_streams: usize,
+}
+
+/// Parses duration, dimensions, fps, codec, and audio stream count from `ffmpeg -i` stderr
+/// so Clippy needs only its single bundled `ffmpeg.exe` (no extra `ffprobe.exe`).
+pub(crate) fn parse_ffmpeg_probe_output(stderr: &str) -> ProbedVideoMeta {
+    let mut duration_secs = 0.0f64;
+    let mut width = 1920u32;
+    let mut height = 1080u32;
+    let mut fps = 60u32;
+    let mut codec = "h264".to_string();
+    let mut audio_streams = 0usize;
+
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Duration:") {
+            if let Some(hms) = rest.split(',').next() {
+                let parts: Vec<&str> = hms.trim().split(':').collect();
+                if parts.len() == 3 {
+                    let h: f64 = parts[0].parse().unwrap_or(0.0);
+                    let m: f64 = parts[1].parse().unwrap_or(0.0);
+                    let s: f64 = parts[2].parse().unwrap_or(0.0);
+                    duration_secs = (h * 3600.0 + m * 60.0 + s).max(0.0);
+                }
+            }
+        } else if trimmed.starts_with("Stream #") && trimmed.contains("Video:") {
+            if let Some(after_vid) = trimmed.split("Video:").nth(1) {
+                let first_tok = after_vid.trim().split(|c: char| c.is_whitespace() || c == ',' || c == '(').next().unwrap_or("h264");
+                if !first_tok.is_empty() {
+                    codec = first_tok.to_ascii_lowercase();
+                }
+                for seg in after_vid.split(',') {
+                    let s = seg.trim();
+                    // Match WxH like "1920x1080" or "1920x1080 [SAR 1:1 DAR 16:9]"
+                    if let Some(dim_tok) = s.split_whitespace().next() {
+                        if let Some((ws, hs)) = dim_tok.split_once('x') {
+                            if let (Ok(w), Ok(h)) = (ws.parse::<u32>(), hs.parse::<u32>()) {
+                                if w >= 160 && h >= 120 {
+                                    width = w;
+                                    height = h;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(fps_str) = s.strip_suffix(" fps") {
+                        if let Ok(f) = fps_str.trim().parse::<f64>() {
+                            if f >= 1.0 && f <= 240.0 {
+                                fps = f.round() as u32;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if trimmed.starts_with("Stream #") && trimmed.contains("Audio:") {
+            audio_streams += 1;
+        }
+    }
+
+    ProbedVideoMeta {
+        duration_secs: if duration_secs > 0.1 { (duration_secs * 10.0).round() / 10.0 } else { 1.0 },
+        width,
+        height,
+        fps,
+        codec,
+        audio_streams,
+    }
+}
+
+/// Imports an external video file (from Medal, NVIDIA, SteelSeries, Discord, OBS, etc.)
+/// cleanly into Clippy's library with thumbnail generation and metadata probing.
+pub fn import_external_clip(
+    source_path: &Path,
+    game_name: Option<&str>,
+    config: &AppConfig,
+) -> Result<ClipRecord> {
+    if !source_path.exists() || !source_path.is_file() {
+        bail!("File not found: {}", source_path.display());
+    }
+    let ext = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "mp4" | "mkv" | "webm" | "mov" | "m4v" | "avi") {
+        bail!("Unsupported video format '.{ext}'");
+    }
+
+    let stem = source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Imported Clip")
+        .trim()
+        .to_string();
+    let clean_game = game_name
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Imported")
+        .to_string();
+
+    let out_dir = config.clip_output_dir(&clean_game);
+    fs::create_dir_all(&out_dir)?;
+    let now = Local::now();
+    let short_id = Uuid::new_v4().to_string();
+    let short_prefix = short_id.split('-').next().unwrap_or("imp");
+    let safe_stem: String = stem
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' })
+        .collect();
+    let out_mp4 = out_dir.join(format!("{}_{short_prefix}.mp4", safe_stem.trim().replace(' ', "_")));
+
+    let ffmpeg = find_ffmpeg();
+    if ext == "mp4" || ext == "m4v" {
+        fs::copy(source_path, &out_mp4).context("failed copying video file into library")?;
+    } else {
+        // Fast stream-copy remux to MP4 first; if container codecs aren't MP4-friendly (e.g. VP9 WebM), transcode
+        let copy_out = new_hidden_cmd(&ffmpeg)
+            .args([
+                "-y",
+                "-i",
+                &source_path.to_string_lossy(),
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a?",
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&out_mp4)
+            .output()
+            .context("failed remuxing imported clip")?;
+        if !copy_out.status.success() || !out_mp4.exists() {
+            let mut args = vec![
+                "-y".to_string(),
+                "-i".to_string(),
+                source_path.to_string_lossy().to_string(),
+                "-map".to_string(),
+                "0:v:0".to_string(),
+                "-map".to_string(),
+                "0:a?".to_string(),
+            ];
+            push_video_encode_args(&mut args, preferred_video_encoder(), None);
+            args.extend(
+                ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+                    .into_iter()
+                    .map(String::from),
+            );
+            let trans = new_hidden_cmd(&ffmpeg)
+                .args(&args)
+                .arg(&out_mp4)
+                .output()
+                .context("failed converting imported clip to MP4")?;
+            if !trans.status.success() {
+                bail!(
+                    "Could not import clip: {}",
+                    String::from_utf8_lossy(&trans.stderr)
+                );
+            }
+        }
+    }
+
+    let probe_out = new_hidden_cmd(&ffmpeg)
+        .args(["-i", &out_mp4.to_string_lossy()])
+        .output()
+        .context("failed probing imported video")?;
+    let meta = parse_ffmpeg_probe_output(&String::from_utf8_lossy(&probe_out.stderr));
+
+    let size = fs::metadata(&out_mp4)?.len();
+    let thumb_path = AppConfig::cache_dir()
+        .join("thumbs")
+        .join(format!("{short_id}.jpg"));
+    let thumbnail_path = generate_thumbnail(&out_mp4, &thumb_path)
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+
+    let mut tracks = Vec::new();
+    for i in 0..meta.audio_streams.max(1) {
+        if meta.audio_streams == 0 {
+            break;
+        }
+        tracks.push(AudioTrackMeta {
+            id: if i == 0 { "mix".to_string() } else { format!("track_{i}") },
+            stream_index: i,
+            label: if i == 0 {
+                "Full Mix".to_string()
+            } else {
+                format!("Audio Track {}", i + 1)
+            },
+            kind: if i == 0 { AudioTrackKind::Mix } else { AudioTrackKind::App },
+            process_name: None,
+        });
+    }
+
+    let record = ClipRecord {
+        id: short_id,
+        title: if stem.is_empty() { "Imported Clip".to_string() } else { stem },
+        game_name: clean_game,
+        process_name: "imported".to_string(),
+        file_path: out_mp4.to_string_lossy().to_string(),
+        thumbnail_path,
+        created_at: now.to_rfc3339(),
+        duration_secs: meta.duration_secs,
+        file_size_bytes: size,
+        width: meta.width,
+        height: meta.height,
+        fps: meta.fps,
+        codec: meta.codec,
+        favorite: false,
+        clip_type: "clip".to_string(),
+        tags: vec!["imported".to_string()],
+        tracks,
+        edits: ClipEdits::default(),
+        bookmarks: Vec::new(),
+    };
+
+    let db = ClippyDb::open(&AppConfig::db_path())?;
+    db.insert_clip(&record)?;
+    Ok(record)
+}
+
+/// Extracts a standalone highlight clip centered around `bookmark_secs` (`±half_window_secs`)
+/// without altering the original clip or Full Session recording, preserving all audio tracks.
+pub fn extract_bookmark_clip(
+    clip: &ClipRecord,
+    bookmark_secs: f64,
+    half_window_secs: f64,
+    config: &AppConfig,
+) -> Result<ClipRecord> {
+    let half = half_window_secs.clamp(3.0, 120.0);
+    let start = (bookmark_secs - half).max(0.0);
+    let end = (bookmark_secs + half).min(clip.duration_secs).max(start + 1.0);
+    let dur = (end - start).max(1.0);
+
+    let out_dir = config.clip_output_dir(&clip.game_name);
+    fs::create_dir_all(&out_dir)?;
+    let now = Local::now();
+    let clip_id = Uuid::new_v4().to_string();
+    let short_prefix = clip_id.split('-').next().unwrap_or("bm");
+    let stamp = now.format("%Y-%m-%d_%H-%M-%S").to_string();
+    let safe_game: String = clip
+        .game_name
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect();
+    let out_mp4 = out_dir.join(format!("{safe_game}_highlight_{stamp}_{short_prefix}.mp4"));
+
+    let ffmpeg = find_ffmpeg();
+    let output = new_hidden_cmd(&ffmpeg)
+        .args([
+            "-y",
+            "-ss",
+            &format!("{start:.3}"),
+            "-to",
+            &format!("{end:.3}"),
+            "-i",
+            &clip.file_path,
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a?",
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&out_mp4)
+        .output()
+        .context("failed extracting bookmark clip")?;
+
+    if !output.status.success() || !out_mp4.exists() {
+        bail!(
+            "Could not extract bookmark clip: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let size = fs::metadata(&out_mp4)?.len();
+    let thumb_path = AppConfig::cache_dir()
+        .join("thumbs")
+        .join(format!("{clip_id}.jpg"));
+    let thumbnail_path = generate_thumbnail(&out_mp4, &thumb_path)
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+
+    let bm_mins = (bookmark_secs as u64) / 60;
+    let bm_secs = (bookmark_secs as u64) % 60;
+    let record = ClipRecord {
+        id: clip_id,
+        title: format!("{} · Highlight ({bm_mins}:{bm_secs:02})", clip.game_name),
+        game_name: clip.game_name.clone(),
+        process_name: clip.process_name.clone(),
+        file_path: out_mp4.to_string_lossy().to_string(),
+        thumbnail_path,
+        created_at: now.to_rfc3339(),
+        duration_secs: (dur * 10.0).round() / 10.0,
+        file_size_bytes: size,
+        width: clip.width,
+        height: clip.height,
+        fps: clip.fps,
+        codec: clip.codec.clone(),
+        favorite: false,
+        clip_type: "clip".to_string(),
+        tags: vec!["bookmark".to_string()],
+        tracks: clip.tracks.clone(),
+        edits: ClipEdits::default(),
+        bookmarks: vec![(bookmark_secs - start).max(0.0)],
+    };
+
+    let db = ClippyDb::open(&AppConfig::db_path())?;
+    db.insert_clip(&record)?;
+    Ok(record)
+}
+
 /// Captures a single full-resolution PNG frame from a clip at `options.timestamp_secs`,
 /// applying Blur boxes, aspect crop, active subtitles, and optional caption text,
 /// and saves it straight into the Screenshots library.
@@ -2236,6 +2557,23 @@ mod tests {
         // Verify muted volume zeros PCM data payload
         let muted = scale_pcm16_wav_in_memory(&base, 0.0).expect("should mute");
         assert!(muted[44..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn parses_ffmpeg_probe_metadata_for_imports() {
+        let sample = r#"
+  Duration: 00:01:23.45, start: 0.000000, bitrate: 14500 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv), 2560x1440 [SAR 1:1 DAR 16:9], 60 fps, 60 tbr
+  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 192 kb/s
+  Stream #0:2[0x3](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 160 kb/s
+"#;
+        let meta = parse_ffmpeg_probe_output(sample);
+        assert!((meta.duration_secs - 83.5).abs() < 0.1);
+        assert_eq!(meta.width, 2560);
+        assert_eq!(meta.height, 1440);
+        assert_eq!(meta.fps, 60);
+        assert_eq!(meta.codec, "h264");
+        assert_eq!(meta.audio_streams, 2);
     }
 
     #[test]

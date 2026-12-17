@@ -82,21 +82,25 @@ pub fn start_voice_trigger(
     let thread = std::thread::spawn(move || {
         // Offline Windows SAPI 5 continuous speech recognizer via inline C# delegate:
         // - Direct native SpeechRecognized callback (zero PowerShell event lag)
-        // - Exact + Wildcard-prefix grammars catch both standalone and mid-sentence triggers
-        //   without loading the ~150 MB DictationGrammar
-        // - Watches parent daemon PID so force-closing Clippy never orphans a background process
+        // - Exact + Wildcard grammars catch standalone and mid-sentence triggers without
+        //   loading the ~150 MB DictationGrammar
+        // - Exact-only suffix decoy grammar prevents "clip that" from false-triggering
+        //   multi-word wake phrases like "leo clip that" or "clippy clip that"
+        // - Auto-retries if Windows audio devices are still waking from sleep/boot
+        // - Watches parent daemon PID so force-closing Clippy never orphans a process
         let parent_pid = std::process::id();
         let cs_phrase = phrase_c.replace('\\', "").replace('"', "");
         let min_conf = if phrase_c.split_whitespace().count() >= 2 {
-            "0.46"
+            "0.48"
         } else {
-            "0.58"
+            "0.60"
         };
         let script = format!(
             r#"
 $ErrorActionPreference = 'Stop'
 $code = @'
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.Speech.Recognition;
@@ -133,6 +137,8 @@ public class ClippyVoiceListener {{
         watcher.IsBackground = true;
         watcher.Start();
 
+        var phraseWords = phrase.Split(new[] {{ ' ' }}, StringSplitOptions.RemoveEmptyEntries);
+
         using (var rec = CreateEngine()) {{
             rec.SetInputToDefaultAudioDevice();
             rec.InitialSilenceTimeout = TimeSpan.Zero;
@@ -158,32 +164,99 @@ public class ClippyVoiceListener {{
 
             var gbExact = new GrammarBuilder();
             gbExact.Append(choices);
-            rec.LoadGrammar(new Grammar(gbExact) {{ Name = "exact" }});
+            rec.LoadGrammar(new Grammar(gbExact) {{ Name = "exact", Weight = 1.0f }});
 
             var gbBefore = new GrammarBuilder();
             gbBefore.AppendWildcard();
             gbBefore.Append(choices);
-            rec.LoadGrammar(new Grammar(gbBefore) {{ Name = "wild_before" }});
+            rec.LoadGrammar(new Grammar(gbBefore) {{ Name = "wild_before", Weight = 0.85f }});
 
             var gbAfter = new GrammarBuilder();
             gbAfter.Append(choices);
             gbAfter.AppendWildcard();
-            rec.LoadGrammar(new Grammar(gbAfter) {{ Name = "wild_after" }});
+            rec.LoadGrammar(new Grammar(gbAfter) {{ Name = "wild_after", Weight = 0.85f }});
 
             var gbBoth = new GrammarBuilder();
             gbBoth.AppendWildcard();
             gbBoth.Append(choices);
             gbBoth.AppendWildcard();
-            rec.LoadGrammar(new Grammar(gbBoth) {{ Name = "wild_both" }});
+            rec.LoadGrammar(new Grammar(gbBoth) {{ Name = "wild_both", Weight = 0.75f }});
+
+            // Competing EXACT decoy grammar (NO leading wildcard! A leading wildcard
+            // before "clip that" would swallow "clippy"/"leo" and kill real triggers).
+            var decoySet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (phraseWords.Length >= 2) {{
+                for (int i = 1; i < phraseWords.Length; i++) {{
+                    string suffix = string.Join(" ", phraseWords, i, phraseWords.Length - i);
+                    if (!suffix.Equals(phrase, StringComparison.OrdinalIgnoreCase)) {{
+                        decoySet.Add(suffix);
+                    }}
+                }}
+            }}
+            string[] commonDecoys = new[] {{
+                "clip that", "clip it", "clipped that", "save that",
+                "nice", "bro", "wait", "what", "yeah", "no", "okay", "hello", "lets go"
+            }};
+            foreach (var d in commonDecoys) {{
+                if (!d.Equals(phrase, StringComparison.OrdinalIgnoreCase)) {{
+                    decoySet.Add(d);
+                }}
+            }}
+            if (decoySet.Count > 0) {{
+                var decoyChoices = new Choices();
+                foreach (var d in decoySet) decoyChoices.Add(d);
+                var gbDecoy = new GrammarBuilder();
+                gbDecoy.Append(decoyChoices);
+                rec.LoadGrammar(new Grammar(gbDecoy) {{ Name = "decoy", Weight = 0.9f }});
+            }}
 
             rec.SpeechRecognized += (s, e) => {{
-                if (e.Result == null) return;
+                if (e.Result == null || e.Result.Grammar == null) return;
+                string gName = e.Result.Grammar.Name ?? "";
+                if (gName == "decoy") {{
+                    Console.Out.WriteLine("DECOY:" + Math.Round(e.Result.Confidence, 2).ToString("0.00", CultureInfo.InvariantCulture) + ":" + e.Result.Text);
+                    Console.Out.Flush();
+                    return;
+                }}
+
                 double conf = Math.Round(e.Result.Confidence, 2);
-                if (e.Result.Confidence >= minConf) {{
+
+                // Ensure the first wake word actually had real acoustic confidence (missing
+                // words forced-aligned to silence score < 0.15, whereas accented/OOV wake
+                // words like "clippy" or "leo" score >= 0.22).
+                double minWordConf = 1.0;
+                double firstWordConf = 1.0;
+                int matchedWords = 0;
+                if (e.Result.Words != null && phraseWords.Length >= 2) {{
+                    var realWords = new List<RecognizedWordUnit>();
+                    foreach (var wu in e.Result.Words) {{
+                        string wt = (wu.Text ?? "").Trim();
+                        if (wt.Length > 0 && wt != "...") realWords.Add(wu);
+                    }}
+                    int startIdx = 0;
+                    if (realWords.Count > phraseWords.Length) {{
+                        string w0 = (realWords[0].Text ?? "").Trim();
+                        if ((w0.Equals("hey", StringComparison.OrdinalIgnoreCase) || w0.Equals("ok", StringComparison.OrdinalIgnoreCase))
+                            && !phraseWords[0].Equals(w0, StringComparison.OrdinalIgnoreCase)) {{
+                            startIdx = 1;
+                        }}
+                    }}
+                    for (int i = startIdx; i < realWords.Count; i++) {{
+                        double wc = realWords[i].Confidence;
+                        if (matchedWords == 0) firstWordConf = wc;
+                        if (wc < minWordConf) minWordConf = wc;
+                        matchedWords++;
+                    }}
+                }}
+
+                bool wordsValid = phraseWords.Length < 2
+                    || (matchedWords >= phraseWords.Length && firstWordConf >= 0.22 && minWordConf >= 0.18);
+
+                if (e.Result.Confidence >= minConf && wordsValid) {{
                     Console.Out.WriteLine("TRIGGER:" + conf.ToString("0.00", CultureInfo.InvariantCulture) + ":" + e.Result.Text);
                     Console.Out.Flush();
                 }} else {{
-                    Console.Out.WriteLine("LOW:" + conf.ToString("0.00", CultureInfo.InvariantCulture) + ":" + e.Result.Text);
+                    Console.Out.WriteLine("LOW:" + conf.ToString("0.00", CultureInfo.InvariantCulture) + ":w0=" + Math.Round(firstWordConf, 2).ToString("0.00", CultureInfo.InvariantCulture) + ":wmin=" + Math.Round(minWordConf, 2).ToString("0.00", CultureInfo.InvariantCulture) + ":" + e.Result.Text);
                     Console.Out.Flush();
                 }}
             }};
@@ -203,77 +276,92 @@ Add-Type -TypeDefinition $code -ReferencedAssemblies System.Speech
 "#
         );
 
-        let mut cmd = Command::new("powershell.exe");
-        cmd.args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            &script,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW);
-
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("could not start offline voice trigger: {e}");
-                return;
-            }
-        };
-
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            return;
-        };
-        if let Some(stderr) = child.stderr.take() {
-            std::thread::spawn(move || {
-                let err_reader = BufReader::new(stderr);
-                for line in err_reader.lines().map_while(Result::ok) {
-                    let t = line.trim();
-                    if !t.is_empty() {
-                        warn!("voice trigger stderr: {t}");
-                    }
-                }
-            });
-        }
-        *child_c.lock() = Some(child);
-
-        let reader = BufReader::new(stdout);
         let mut last_fired = Instant::now() - Duration::from_secs(30);
         const COOLDOWN: Duration = Duration::from_secs(3);
 
-        for line in reader.lines() {
+        while !stop_c.load(Ordering::Relaxed) {
+            let mut cmd = Command::new("powershell.exe");
+            cmd.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &script,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW);
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!("could not start offline voice trigger: {e}");
+                    break;
+                }
+            };
+
+            let Some(stdout) = child.stdout.take() else {
+                let _ = child.kill();
+                break;
+            };
+            if let Some(stderr) = child.stderr.take() {
+                std::thread::spawn(move || {
+                    let err_reader = BufReader::new(stderr);
+                    for line in err_reader.lines().map_while(Result::ok) {
+                        let t = line.trim();
+                        if !t.is_empty() {
+                            warn!("voice trigger stderr: {t}");
+                        }
+                    }
+                });
+            }
+            *child_c.lock() = Some(child);
+
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                if stop_c.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(text) = line else {
+                    break;
+                };
+                let trimmed = text.trim();
+                if trimmed == "READY" || trimmed.starts_with("READY:") {
+                    info!("offline voice trigger active ({trimmed}) for phrase: \"{phrase_c}\"");
+                } else if trimmed.starts_with("TRIGGER:") {
+                    if mic_muted.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    if last_fired.elapsed() >= COOLDOWN {
+                        last_fired = Instant::now();
+                        info!("voice trigger matched \"{phrase_c}\" ({trimmed}) — saving clip");
+                        on_trigger();
+                    }
+                } else if trimmed.starts_with("LOW:") {
+                    info!("voice trigger near-miss ({trimmed})");
+                } else if trimmed.starts_with("DECOY:") {
+                    info!("voice trigger ignored decoy ({trimmed})");
+                }
+            }
+
+            if let Some(mut c) = child_c.lock().take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+
             if stop_c.load(Ordering::Relaxed) {
                 break;
             }
-            let Ok(text) = line else {
-                break;
-            };
-            let trimmed = text.trim();
-            if trimmed == "READY" || trimmed.starts_with("READY:") {
-                info!("offline voice trigger active ({trimmed}) for phrase: \"{phrase_c}\"");
-            } else if trimmed.starts_with("TRIGGER:") {
-                if mic_muted.load(Ordering::Relaxed) {
-                    continue;
+            // Audio device may still be initializing after boot/sleep — retry cleanly
+            for _ in 0..50 {
+                if stop_c.load(Ordering::Relaxed) {
+                    break;
                 }
-                if last_fired.elapsed() >= COOLDOWN {
-                    last_fired = Instant::now();
-                    info!("voice trigger matched \"{phrase_c}\" ({trimmed}) — saving clip");
-                    on_trigger();
-                }
-            } else if trimmed.starts_with("LOW:") {
-                info!("voice trigger near-miss ({trimmed})");
+                std::thread::sleep(Duration::from_millis(100));
             }
-        }
-
-        if let Some(mut c) = child_c.lock().take() {
-            let _ = c.kill();
-            let _ = c.wait();
         }
     });
 

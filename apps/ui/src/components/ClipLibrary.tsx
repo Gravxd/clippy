@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   ArrowUpDown,
   Bell,
   BellOff,
+  Bookmark,
   Check,
   CheckSquare,
   Clock,
@@ -10,6 +12,7 @@ import {
   Film,
   FolderOpen,
   Gamepad2,
+  Import,
   Layers,
   Loader2,
   Pencil,
@@ -84,6 +87,9 @@ interface ClipLibraryProps {
   clips: ClipRecord[];
   gameIcons?: Record<string, string>;
   onlyFavorites: boolean;
+  onlyRecordings?: boolean;
+  selectedGame?: string;
+  onSelectedGameChange?: (game: string) => void;
   saveHotkey: string;
   showNotifications: boolean;
   onToggleNotifications: () => void;
@@ -96,12 +102,16 @@ interface ClipLibraryProps {
   onBulkFavoriteClips: (clipIds: string[], favorite: boolean) => Promise<void>;
   onCopyClip: (clip: ClipRecord) => void;
   onStitchClips: (clipIds: string[]) => Promise<void>;
+  onImportClips: (paths: string[], gameName?: string | null) => Promise<void>;
 }
 
 export function ClipLibrary({
   clips,
   gameIcons = {},
   onlyFavorites,
+  onlyRecordings = false,
+  selectedGame: controlledGame,
+  onSelectedGameChange,
   saveHotkey,
   showNotifications,
   onToggleNotifications,
@@ -114,10 +124,21 @@ export function ClipLibrary({
   onBulkFavoriteClips,
   onCopyClip,
   onStitchClips,
+  onImportClips,
 }: ClipLibraryProps) {
   const [query, setQuery] = useState("");
-  const [selectedGame, setSelectedGame] = useState<string>("All");
-  const [selectedType, setSelectedType] = useState<"all" | "clip" | "recording">("all");
+  const [internalGame, setInternalGame] = useState<string>("All");
+  const selectedGame = controlledGame ?? internalGame;
+  const setSelectedGame = (next: string) => {
+    setInternalGame(next);
+    onSelectedGameChange?.(next);
+  };
+  const [selectedType, setSelectedType] = useState<"all" | "clip" | "recording">(
+    onlyRecordings ? "recording" : "all"
+  );
+  useEffect(() => {
+    setSelectedType(onlyRecordings ? "recording" : "all");
+  }, [onlyRecordings]);
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
   const [sortBy, setSortBy] = useState<SortOption>("newest");
   const [selectMode, setSelectMode] = useState(false);
@@ -130,6 +151,19 @@ export function ClipLibrary({
     y: number;
     clip: ClipRecord;
   } | null>(null);
+  const [gameMenu, setGameMenu] = useState<{
+    x: number;
+    y: number;
+    game: string;
+  } | null>(null);
+  const [pendingGameDelete, setPendingGameDelete] = useState<{
+    game: string;
+    ids: string[];
+    title: string;
+    description: string;
+  } | null>(null);
+  const [importing, setImporting] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const renameInputRef = useRef<HTMLInputElement | null>(null);
@@ -249,6 +283,165 @@ export function ClipLibrary({
       .reduce((sum, c) => sum + c.file_size_bytes, 0);
   }, [clips, selectedIds]);
 
+  const selectedGameRef = useRef(selectedGame);
+  selectedGameRef.current = selectedGame;
+  const onImportClipsRef = useRef(onImportClips);
+  onImportClipsRef.current = onImportClips;
+
+  // Ctrl+A selects all currently filtered clips; Escape exits select mode
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        target?.isContentEditable ||
+        renamingId !== null ||
+        tagModalClip !== null
+      ) {
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
+        if (filtered.length === 0) return;
+        e.preventDefault();
+        setSelectMode(true);
+        setSelectedIds(filtered.map((c) => c.id));
+      } else if (e.key === "Escape" && selectMode) {
+        setSelectMode(false);
+        setSelectedIds([]);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [filtered, selectMode, renamingId, tagModalClip]);
+
+  // Native Tauri drag-and-drop video import (MP4, MKV, WebM, MOV, M4V, AVI)
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    const videoExts = new Set(["mp4", "mkv", "webm", "mov", "m4v", "avi"]);
+    getCurrentWebview()
+      .onDragDropEvent(async (event) => {
+        const p = event.payload;
+        if (p.type === "enter" || p.type === "over") {
+          setDragOver(true);
+        } else if (p.type === "leave") {
+          setDragOver(false);
+        } else if (p.type === "drop") {
+          setDragOver(false);
+          const videoPaths = p.paths.filter((fp) => {
+            const ext = fp.split(".").pop()?.toLowerCase() ?? "";
+            return videoExts.has(ext);
+          });
+          if (videoPaths.length > 0) {
+            setImporting(true);
+            try {
+              const targetGame =
+                selectedGameRef.current !== "All"
+                  ? selectedGameRef.current
+                  : null;
+              await onImportClipsRef.current(videoPaths, targetGame);
+            } finally {
+              setImporting(false);
+            }
+          }
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
+  const handlePickImport = async () => {
+    if (importing) return;
+    const paths = await api.pickImportVideos().catch(() => [] as string[]);
+    if (paths.length === 0) return;
+    setImporting(true);
+    try {
+      await onImportClips(paths, selectedGame !== "All" ? selectedGame : null);
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const buildGameMenuItems = (game: string): ContextMenuEntry[] => {
+    const gameClips = baseClips.filter(
+      (c) => (c.game_name || "Desktop") === game
+    );
+    const ids = gameClips.map((c) => c.id);
+    const nonFavs = gameClips.filter((c) => !c.favorite);
+    const totalBytes = gameClips.reduce((s, c) => s + c.file_size_bytes, 0);
+    const nonFavBytes = nonFavs.reduce((s, c) => s + c.file_size_bytes, 0);
+
+    const items: ContextMenuEntry[] = [
+      {
+        kind: "command",
+        label: `Select All (${ids.length})`,
+        icon: CheckSquare,
+        tone: "edit",
+        bold: true,
+        run: () => {
+          setSelectedGame(game);
+          setSelectMode(true);
+          setSelectedIds(ids);
+        },
+      },
+    ];
+
+    if (nonFavs.length > 0) {
+      items.push({
+        kind: "command",
+        label: "Favorite All",
+        icon: Star,
+        tone: "star",
+        run: () => {
+          void onBulkFavoriteClips(ids, true);
+        },
+      });
+    }
+
+    items.push({ kind: "separator" });
+
+    if (nonFavs.length > 0 && nonFavs.length < ids.length) {
+      items.push({
+        kind: "command",
+        label: `Delete Non-Favorites (${nonFavs.length})`,
+        icon: Trash2,
+        danger: true,
+        run: () =>
+          setPendingGameDelete({
+            game,
+            ids: nonFavs.map((c) => c.id),
+            title: `Delete ${nonFavs.length} non-favorite ${game} ${nonFavs.length === 1 ? "clip" : "clips"}?`,
+            description: `This will permanently remove ${nonFavs.length} non-favorite ${nonFavs.length === 1 ? "clip" : "clips"} (${formatBytes(nonFavBytes)}) while keeping your favorites safe.`,
+          }),
+      });
+    }
+
+    items.push({
+      kind: "command",
+      label: `Delete All ${game} Clips`,
+      icon: Trash2,
+      danger: true,
+      run: () =>
+        setPendingGameDelete({
+          game,
+          ids,
+          title: `Delete all ${ids.length} ${game} ${ids.length === 1 ? "clip" : "clips"}?`,
+          description: `This will permanently remove all ${ids.length} ${game} ${ids.length === 1 ? "clip" : "clips"} (${formatBytes(totalBytes)}) from your computer.`,
+        }),
+    });
+
+    return items;
+  };
+
   const startRename = (clip: ClipRecord) => {
     setRenamingId(clip.id);
     setRenameDraft(clip.title);
@@ -341,12 +534,32 @@ export function ClipLibrary({
   ];
 
   return (
-    <div className="h-full flex flex-col overflow-hidden bg-surface-1">
+    <div className="h-full flex flex-col overflow-hidden bg-surface-1 relative">
+      {dragOver && (
+        <div className="pointer-events-none absolute inset-3 z-40 rounded-xl bg-[#141519]/92 border-2 border-dashed border-accent flex flex-col items-center justify-center gap-2 text-center">
+          <div className="w-12 h-12 rounded-xl bg-accent/15 text-accent flex items-center justify-center">
+            <Import className="w-6 h-6" />
+          </div>
+          <div className="text-base font-bold text-white">
+            Drop videos to import into Clippy
+          </div>
+          <div className="text-xs text-zinc-400">
+            Supports MP4, MKV, WebM, MOV, and AVI
+            {selectedGame !== "All" ? ` · Adding to ${selectedGame}` : ""}
+          </div>
+        </div>
+      )}
       {/* Top bar */}
       <header className="px-7 py-4 flex items-center justify-between gap-4 shrink-0">
         <div>
           <h1 className="text-xl font-bold text-white tracking-tight">
-            {onlyFavorites ? "Favorite Clips" : "Your Clips"}
+            {onlyFavorites
+              ? "Favorite Clips"
+              : onlyRecordings
+                ? "Recordings"
+                : selectedGame !== "All"
+                  ? selectedGame
+                  : "Your Clips"}
           </h1>
           <p className="text-xs text-zinc-400 mt-0.5">
             Click a clip to edit, or right-click for quick actions.
@@ -413,6 +626,21 @@ export function ClipLibrary({
               ]}
             />
           </div>
+
+          <button
+            type="button"
+            disabled={importing}
+            onClick={handlePickImport}
+            title="Import MP4, MKV, WebM, or MOV clips from Medal, Discord, NVIDIA, or disk"
+            className="px-3 py-2 rounded-md bg-surface-2 hover:bg-surface-3 disabled:opacity-50 text-xs font-semibold text-zinc-200 hover:text-white flex items-center gap-1.5 transition-colors shrink-0"
+          >
+            {importing ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-accent" />
+            ) : (
+              <Import className="w-3.5 h-3.5 text-zinc-400" />
+            )}
+            Import
+          </button>
 
           {clips.length >= 1 && (
             <button
@@ -491,6 +719,11 @@ export function ClipLibrary({
                 key={game}
                 type="button"
                 onClick={() => setSelectedGame(active ? "All" : game)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setGameMenu({ x: e.clientX, y: e.clientY, game });
+                }}
+                title={`Right-click for bulk ${game} actions`}
                 className={`py-2.5 text-xs font-medium whitespace-nowrap flex items-center gap-1.5 border-b-2 transition-colors ${
                   active
                     ? "border-accent text-white font-semibold"
@@ -745,6 +978,15 @@ export function ClipLibrary({
                           Montage
                         </span>
                       )}
+                      {(clip.bookmarks ?? []).length > 0 && (
+                        <span
+                          title={`${clip.bookmarks.length} ${clip.bookmarks.length === 1 ? "bookmark" : "bookmarks"}`}
+                          className="px-1.5 py-0.5 rounded-md bg-black/75 backdrop-blur text-[11px] font-semibold text-amber-300 flex items-center gap-1"
+                        >
+                          <Bookmark className="w-3 h-3 fill-amber-300" />
+                          {clip.bookmarks.length}
+                        </span>
+                      )}
                     </div>
 
                     <button
@@ -920,6 +1162,33 @@ export function ClipLibrary({
           onClose={() => setMenu(null)}
         />
       )}
+
+      {gameMenu && (
+        <ContextMenu
+          x={gameMenu.x}
+          y={gameMenu.y}
+          items={buildGameMenuItems(gameMenu.game)}
+          onClose={() => setGameMenu(null)}
+        />
+      )}
+
+      <ConfirmModal
+        open={pendingGameDelete !== null}
+        title={pendingGameDelete?.title ?? ""}
+        description={pendingGameDelete?.description ?? ""}
+        confirmLabel="Delete Clips"
+        danger
+        onCancel={() => setPendingGameDelete(null)}
+        onConfirm={async () => {
+          if (!pendingGameDelete) return;
+          const target = pendingGameDelete;
+          setPendingGameDelete(null);
+          await onBulkDeleteClips(target.ids);
+          if (selectedGame === target.game) {
+            setSelectedGame("All");
+          }
+        }}
+      />
 
       {/* Quick Edit Tags Modal */}
       {tagModalClip && (
