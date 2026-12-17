@@ -76,11 +76,33 @@ jobs:
           New-Item -ItemType Directory -Force -Path "ffmpeg-cache" | Out-Null
           $ffZip = "ffmpeg-essentials.zip"
           $expectedSha = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
-          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-essentials_build.zip" -OutFile $ffZip -UseBasicParsing
-          $actualSha = (Get-FileHash $ffZip -Algorithm SHA256).Hash.ToLower()
-          if ($actualSha -ne $expectedSha) {
-            Remove-Item $ffZip -Force -ErrorAction SilentlyContinue
-            throw "FFmpeg SHA-256 mismatch! Expected $expectedSha, got $actualSha"
+          $mirrors = @(
+            "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip",
+            "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-essentials_build.zip"
+          )
+          $downloaded = $false
+          foreach ($url in $mirrors) {
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                Write-Output "Downloading FFmpeg from $url (attempt $attempt/3)..."
+                Invoke-WebRequest -Uri $url -OutFile $ffZip -UseBasicParsing -ErrorAction Stop
+                $actualSha = (Get-FileHash $ffZip -Algorithm SHA256).Hash.ToLower()
+                if ($actualSha -eq $expectedSha) {
+                  $downloaded = $true
+                  break
+                }
+                Remove-Item $ffZip -Force -ErrorAction SilentlyContinue
+                Write-Warning "FFmpeg SHA-256 mismatch from $url (got $actualSha)"
+              } catch {
+                Remove-Item $ffZip -Force -ErrorAction SilentlyContinue
+                Write-Warning "Download failed from $url (attempt $attempt/3): $($_.Exception.Message)"
+                if ($attempt -lt 3) { Start-Sleep -Seconds (5 * $attempt) }
+              }
+            }
+            if ($downloaded) { break }
+          }
+          if (-not $downloaded) {
+            throw "Failed to download and verify FFmpeg (expected SHA-256 $expectedSha) from all mirrors"
           }
           Expand-Archive -Path $ffZip -DestinationPath "ffmpeg-tmp" -Force
           $ffExe = Get-ChildItem -Path "ffmpeg-tmp" -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
