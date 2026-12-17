@@ -35,6 +35,16 @@ impl Resolution {
             Resolution::Native => "Native",
         }
     }
+
+    pub fn rank(self) -> u32 {
+        match self {
+            Resolution::P720 => 720,
+            Resolution::P1080 => 1080,
+            Resolution::P1440 => 1440,
+            Resolution::P2160 => 2160,
+            Resolution::Native => 10_000,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -536,26 +546,94 @@ impl AppConfig {
         process_name: &str,
         game_name: &str,
     ) -> CaptureSettings {
-        let norm_game: String = game_name
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .map(|c| c.to_ascii_lowercase())
+        let procs = if process_name.is_empty() {
+            Vec::new()
+        } else {
+            vec![process_name]
+        };
+        let names = if game_name.is_empty() {
+            Vec::new()
+        } else {
+            vec![game_name]
+        };
+        self.effective_capture_for_running_apps(&procs, &names)
+    }
+
+    /// Resolves effective capture settings across all currently running applications.
+    /// Overrides apply whenever an override app is running (independent of window focus).
+    /// When multiple override apps are running at once, the one with the highest override
+    /// settings (resolution -> fps -> bitrate -> buffer duration) takes priority.
+    pub fn effective_capture_for_running_apps<P: AsRef<str>, N: AsRef<str>>(
+        &self,
+        running_processes: &[P],
+        running_game_names: &[N],
+    ) -> CaptureSettings {
+        if self.games.overrides.is_empty() {
+            return self.capture.clone();
+        }
+
+        let norm = |s: &str| -> String {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect()
+        };
+
+        let norm_names: Vec<String> = running_game_names
+            .iter()
+            .map(|n| norm(n.as_ref()))
+            .filter(|n| !n.is_empty())
             .collect();
 
-        let matched = self.games.overrides.iter().find(|o| {
-            (!o.process_name.is_empty() && o.process_name.eq_ignore_ascii_case(process_name))
-                || (!norm_game.is_empty() && {
-                    let norm_ov: String = o
-                        .display_name
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric())
-                        .map(|c| c.to_ascii_lowercase())
-                        .collect();
-                    !norm_ov.is_empty() && norm_ov == norm_game
+        let best = self
+            .games
+            .overrides
+            .iter()
+            .filter(|o| {
+                let proc_match = !o.process_name.is_empty() && {
+                    let ov_proc = o.process_name.to_ascii_lowercase();
+                    let ov_is_fivem = ov_proc.starts_with("fivem");
+                    running_processes.iter().any(|rp| {
+                        let rp_l = rp.as_ref().to_ascii_lowercase();
+                        rp_l == ov_proc
+                            || (ov_is_fivem
+                                && (rp_l == "fivem_gtaprocess.exe"
+                                    || rp_l.starts_with("fivem_b")
+                                    || rp_l == "fivem.exe"))
+                    })
+                };
+                if proc_match {
+                    return true;
+                }
+                let norm_ov = norm(&o.display_name);
+                !norm_ov.is_empty() && norm_names.iter().any(|n| n == &norm_ov)
+            })
+            .max_by(|a, b| {
+                let ka = (
+                    a.resolution.rank(),
+                    a.fps,
+                    a.bitrate_kbps,
+                    a.replay_duration_secs,
+                );
+                let kb = (
+                    b.resolution.rank(),
+                    b.fps,
+                    b.bitrate_kbps,
+                    b.replay_duration_secs,
+                );
+                ka.cmp(&kb).then_with(|| {
+                    b.display_name
+                        .to_ascii_lowercase()
+                        .cmp(&a.display_name.to_ascii_lowercase())
+                        .then_with(|| {
+                            b.process_name
+                                .to_ascii_lowercase()
+                                .cmp(&a.process_name.to_ascii_lowercase())
+                        })
                 })
-        });
+            });
 
-        if let Some(ov) = matched {
+        if let Some(ov) = best {
             let mut c = self.capture.clone();
             c.resolution = ov.resolution;
             c.fps = ov.fps;
@@ -571,4 +649,81 @@ impl AppConfig {
 pub fn ensure_dir(path: &Path) -> Result<()> {
     fs::create_dir_all(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_override(
+        proc_name: &str,
+        display_name: &str,
+        res: Resolution,
+        fps: u32,
+        bitrate: u32,
+        duration: u32,
+    ) -> GameOverride {
+        GameOverride {
+            process_name: proc_name.to_string(),
+            display_name: display_name.to_string(),
+            resolution: res,
+            fps,
+            replay_duration_secs: duration,
+            bitrate_kbps: bitrate,
+        }
+    }
+
+    #[test]
+    fn running_overrides_pick_highest_settings_regardless_of_focus() {
+        let mut cfg = AppConfig::default();
+        cfg.capture.resolution = Resolution::P1080;
+        cfg.capture.fps = 60;
+        cfg.capture.bitrate_kbps = 18_000;
+        cfg.capture.replay_duration_secs = 30;
+
+        cfg.games.overrides = vec![
+            sample_override("low.exe", "Low Game", Resolution::P720, 30, 8_000, 15),
+            sample_override("FiveM.exe", "FiveM", Resolution::P1080, 60, 24_000, 120),
+            sample_override("cs2.exe", "Counter-Strike 2", Resolution::P1440, 60, 30_000, 60),
+        ];
+
+        // No override running -> global defaults
+        let eff_none = cfg.effective_capture_for_running_apps(&["chrome.exe"], &["Desktop"]);
+        assert_eq!(eff_none.resolution, Resolution::P1080);
+        assert_eq!(eff_none.replay_duration_secs, 30);
+
+        // Single lower override running -> respects intentional lower override
+        let eff_low = cfg.effective_capture_for_running_apps(&["low.exe"], &["Desktop"]);
+        assert_eq!(eff_low.resolution, Resolution::P720);
+        assert_eq!(eff_low.fps, 30);
+        assert_eq!(eff_low.replay_duration_secs, 15);
+
+        // FiveM variant exe matches even when Desktop/Discord is focused
+        let eff_fivem = cfg.effective_capture_for_running_apps(
+            &["Discord.exe", "FiveM_b3095_GTAProcess.exe"],
+            &["Desktop"],
+        );
+        assert_eq!(eff_fivem.bitrate_kbps, 24_000);
+        assert_eq!(eff_fivem.replay_duration_secs, 120);
+
+        // Multiple overrides running -> highest settings (CS2 1440p > FiveM 1080p > Low 720p) win
+        let eff_multi = cfg.effective_capture_for_running_apps(
+            &["low.exe", "FiveM_b3095_GTAProcess.exe", "cs2.exe"],
+            &["Desktop"],
+        );
+        assert_eq!(eff_multi.resolution, Resolution::P1440);
+        assert_eq!(eff_multi.bitrate_kbps, 30_000);
+        assert_eq!(eff_multi.replay_duration_secs, 60);
+    }
+
+    #[test]
+    fn running_overrides_break_same_quality_ties_by_longer_duration() {
+        let mut cfg = AppConfig::default();
+        cfg.games.overrides = vec![
+            sample_override("a.exe", "Game A", Resolution::P1080, 60, 18_000, 45),
+            sample_override("b.exe", "Game B", Resolution::P1080, 60, 18_000, 120),
+        ];
+        let eff = cfg.effective_capture_for_running_apps(&["a.exe", "b.exe"], &[] as &[&str]);
+        assert_eq!(eff.replay_duration_secs, 120);
+    }
 }

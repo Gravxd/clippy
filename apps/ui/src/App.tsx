@@ -53,6 +53,7 @@ export function App() {
   const [screenshots, setScreenshots] = useState<ScreenshotRecord[]>([]);
   const [gameIcons, setGameIcons] = useState<Record<string, string>>({});
   const [selectedClip, setSelectedClip] = useState<ClipRecord | null>(null);
+  const [editorQueueIds, setEditorQueueIds] = useState<string[]>([]);
   const [editorMode, setEditorMode] = useState(false);
   const [editorDirty, setEditorDirty] = useState(false);
   const editorDirtyRef = useRef(false);
@@ -266,6 +267,34 @@ export function App() {
     [clips, screenshots]
   );
 
+  // Ordered clip queue for Next / Previous browsing inside ClipEditor
+  const editorQueue = useMemo(() => {
+    if (editorQueueIds.length === 0) return clips;
+    const byId = new Map(clips.map((c) => [c.id, c]));
+    const resolved = editorQueueIds
+      .map((id) => byId.get(id))
+      .filter((c): c is ClipRecord => Boolean(c));
+    return resolved.length > 0 ? resolved : clips;
+  }, [editorQueueIds, clips]);
+
+  const editorIndex = useMemo(
+    () =>
+      selectedClip
+        ? editorQueue.findIndex((c) => c.id === selectedClip.id)
+        : -1,
+    [editorQueue, selectedClip]
+  );
+  const prevEditorClip =
+    editorIndex > 0 ? editorQueue[editorIndex - 1] : null;
+  const nextEditorClip =
+    editorIndex >= 0 && editorIndex + 1 < editorQueue.length
+      ? editorQueue[editorIndex + 1]
+      : null;
+  const clipPositionLabel =
+    editorIndex >= 0 && editorQueue.length > 1
+      ? `${editorIndex + 1} / ${editorQueue.length}`
+      : null;
+
   if (!config) {
     return (
       <div className="h-screen w-screen bg-surface-0 flex flex-col overflow-hidden">
@@ -455,8 +484,9 @@ export function App() {
       />
 
       <main className="flex-1 overflow-hidden">
-        {selectedClip ? (
+        {selectedClip && (
           <ClipEditor
+            key={selectedClip.id}
             clip={selectedClip}
             gameIconUrl={gameIcons[selectedClip.game_name] ?? null}
             defaultExportDir={config.storage.clips_dir}
@@ -465,6 +495,19 @@ export function App() {
               setEditorMode(false);
               setEditorDirty(false);
             }}
+            hasPrev={prevEditorClip !== null}
+            hasNext={nextEditorClip !== null}
+            clipPositionLabel={clipPositionLabel}
+            onPrevClip={() => {
+              if (!prevEditorClip) return;
+              setEditorDirty(false);
+              setSelectedClip(prevEditorClip);
+            }}
+            onNextClip={() => {
+              if (!nextEditorClip) return;
+              setEditorDirty(false);
+              setSelectedClip(nextEditorClip);
+            }}
             onEditorModeChange={setEditorMode}
             onDirtyChange={setEditorDirty}
             saveActionRef={editorSaveRef}
@@ -472,9 +515,11 @@ export function App() {
             onNotify={notify}
             onRequestDelete={(clip) => setPendingDelete(clip)}
           />
-        ) : activeTab === "plugins" ? (
+        )}
+        {!selectedClip && activeTab === "plugins" && (
           <PluginsView onNotify={notify} />
-        ) : activeTab === "settings" ? (
+        )}
+        {!selectedClip && activeTab === "settings" && (
           <SettingsView
             config={config}
             clips={clips}
@@ -496,7 +541,8 @@ export function App() {
               setChangelogOpen(true);
             }}
           />
-        ) : activeTab === "screenshots" ? (
+        )}
+        {!selectedClip && activeTab === "screenshots" && (
           <ScreenshotGallery
             screenshots={screenshots}
             gameIcons={gameIcons}
@@ -524,63 +570,73 @@ export function App() {
               notify("Copied screenshot file to clipboard");
             }}
           />
-        ) : (
-          <ClipLibrary
-            clips={clips}
-            gameIcons={gameIcons}
-            onlyFavorites={activeTab === "favorites"}
-            onlyRecordings={activeTab === "recordings"}
-            selectedGame={sidebarGame}
-            onSelectedGameChange={setSidebarGame}
-            saveHotkey={config.hotkeys.save_clip}
-            showNotifications={config.capture.show_clip_notification}
-            onToggleNotifications={toggleNotifications}
-            onOpenClip={setSelectedClip}
-            onRenameClip={async (clip, nextTitle) => {
-              await api.renameClip(clip.id, nextTitle);
-              refreshClips();
-              notify("Clip renamed");
-            }}
-            onToggleFavorite={async (clip) => {
-              await api.toggleFavorite(clip.id, !clip.favorite);
-              refreshClips();
-            }}
-            onUpdateTags={async (clip, tags) => {
-              await api.updateClipTags(clip.id, tags);
-              refreshClips();
-              notify("Updated clip tags");
-            }}
-            onDeleteClip={(clip) => setPendingDelete(clip)}
-            onBulkDeleteClips={async (clipIds) => {
-              const res = await api.deleteClipsBulk(clipIds);
-              refreshClips();
-              notify(
-                `Deleted ${res.deleted_count} ${res.deleted_count === 1 ? "clip" : "clips"} (${formatBytes(res.freed_bytes)} freed)`
-              );
-            }}
-            onBulkFavoriteClips={async (clipIds, favorite) => {
-              await api.setFavoritesBulk(clipIds, favorite);
-              refreshClips();
-              notify(
-                `Added ${clipIds.length} ${clipIds.length === 1 ? "clip" : "clips"} to Favorites`
-              );
-            }}
-            onCopyClip={async (clip) => {
-              await api.copyClipToClipboard(clip.file_path);
-              notify("Copied clip file to clipboard");
-            }}
-            onStitchClips={async (clipIds) => {
-              try {
-                const created = await api.stitchSelectedClips(clipIds, "");
-                await refreshClips();
-                setSelectedClip(created);
-                notify(`Stitched ${clipIds.length} clips into montage`);
-              } catch (e) {
-                notify(`Stitch failed: ${String(e)}`);
-              }
-            }}
-            onImportClips={handleImportClips}
-          />
+        )}
+        {(activeTab === "clips" ||
+          activeTab === "recordings" ||
+          activeTab === "favorites") && (
+          <div className={selectedClip ? "hidden" : "h-full"}>
+            <ClipLibrary
+              active={selectedClip === null}
+              clips={clips}
+              gameIcons={gameIcons}
+              onlyFavorites={activeTab === "favorites"}
+              onlyRecordings={activeTab === "recordings"}
+              selectedGame={sidebarGame}
+              onSelectedGameChange={setSidebarGame}
+              saveHotkey={config.hotkeys.save_clip}
+              showNotifications={config.capture.show_clip_notification}
+              onToggleNotifications={toggleNotifications}
+              onOpenClip={(clip, orderedList) => {
+                setEditorQueueIds(orderedList.map((c) => c.id));
+                setSelectedClip(clip);
+              }}
+              onRenameClip={async (clip, nextTitle) => {
+                await api.renameClip(clip.id, nextTitle);
+                refreshClips();
+                notify("Clip renamed");
+              }}
+              onToggleFavorite={async (clip) => {
+                await api.toggleFavorite(clip.id, !clip.favorite);
+                refreshClips();
+              }}
+              onUpdateTags={async (clip, tags) => {
+                await api.updateClipTags(clip.id, tags);
+                refreshClips();
+                notify("Updated clip tags");
+              }}
+              onDeleteClip={(clip) => setPendingDelete(clip)}
+              onBulkDeleteClips={async (clipIds) => {
+                const res = await api.deleteClipsBulk(clipIds);
+                refreshClips();
+                notify(
+                  `Deleted ${res.deleted_count} ${res.deleted_count === 1 ? "clip" : "clips"} (${formatBytes(res.freed_bytes)} freed)`
+                );
+              }}
+              onBulkFavoriteClips={async (clipIds, favorite) => {
+                await api.setFavoritesBulk(clipIds, favorite);
+                refreshClips();
+                notify(
+                  `Added ${clipIds.length} ${clipIds.length === 1 ? "clip" : "clips"} to Favorites`
+                );
+              }}
+              onCopyClip={async (clip) => {
+                await api.copyClipToClipboard(clip.file_path);
+                notify("Copied clip file to clipboard");
+              }}
+              onStitchClips={async (clipIds) => {
+                try {
+                  const created = await api.stitchSelectedClips(clipIds, "");
+                  await refreshClips();
+                  setEditorQueueIds([]);
+                  setSelectedClip(created);
+                  notify(`Stitched ${clipIds.length} clips into montage`);
+                } catch (e) {
+                  notify(`Stitch failed: ${String(e)}`);
+                }
+              }}
+              onImportClips={handleImportClips}
+            />
+          </div>
         )}
       </main>
       </div>
@@ -599,6 +655,12 @@ export function App() {
           if (!pendingDelete) return;
           const target = pendingDelete;
           setPendingDelete(null);
+          if (selectedClip?.id === target.id) {
+            const fallbackNext = nextEditorClip ?? prevEditorClip ?? null;
+            setEditorDirty(false);
+            setSelectedClip(fallbackNext);
+            if (!fallbackNext) setEditorMode(false);
+          }
           await api.deleteClip(target.id);
           refreshClips();
           notify("Clip deleted");
@@ -726,7 +788,7 @@ export function App() {
 
       <ChangelogModal
         open={changelogOpen && !showWizard}
-        currentVersion={appVersion || "0.1.11"}
+        currentVersion={appVersion || "0.1.12"}
         previousVersion={previousVersion}
         onClose={() => setChangelogOpen(false)}
       />

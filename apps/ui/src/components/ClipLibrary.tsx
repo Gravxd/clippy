@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   ArrowUpDown,
@@ -84,6 +84,7 @@ interface ClipSessionGroup {
 }
 
 interface ClipLibraryProps {
+  active?: boolean;
   clips: ClipRecord[];
   gameIcons?: Record<string, string>;
   onlyFavorites: boolean;
@@ -93,7 +94,7 @@ interface ClipLibraryProps {
   saveHotkey: string;
   showNotifications: boolean;
   onToggleNotifications: () => void;
-  onOpenClip: (clip: ClipRecord) => void;
+  onOpenClip: (clip: ClipRecord, orderedClips: ClipRecord[]) => void;
   onRenameClip: (clip: ClipRecord, nextTitle: string) => void;
   onToggleFavorite: (clip: ClipRecord) => void;
   onUpdateTags: (clip: ClipRecord, tags: string[]) => Promise<void>;
@@ -106,6 +107,7 @@ interface ClipLibraryProps {
 }
 
 export function ClipLibrary({
+  active = true,
   clips,
   gameIcons = {},
   onlyFavorites,
@@ -283,13 +285,40 @@ export function ClipLibrary({
       .reduce((sum, c) => sum + c.file_size_bytes, 0);
   }, [clips, selectedIds]);
 
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const savedScrollTopRef = useRef(0);
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const selectedGameRef = useRef(selectedGame);
   selectedGameRef.current = selectedGame;
   const onImportClipsRef = useRef(onImportClips);
   onImportClipsRef.current = onImportClips;
 
+  // Reset scroll to top only when switching to a different library tab or game filter
+  useEffect(() => {
+    savedScrollTopRef.current = 0;
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = 0;
+    }
+  }, [onlyFavorites, onlyRecordings, selectedGame]);
+
+  // Restore exact scroll offset when returning from ClipEditor
+  useLayoutEffect(() => {
+    if (!active) return;
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    el.scrollTop = savedScrollTopRef.current;
+    const raf = requestAnimationFrame(() => {
+      if (scrollContainerRef.current) {
+        scrollContainerRef.current.scrollTop = savedScrollTopRef.current;
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [active]);
+
   // Ctrl+A selects all currently filtered clips; Escape exits select mode
   useEffect(() => {
+    if (!active) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
@@ -316,7 +345,7 @@ export function ClipLibrary({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [filtered, selectMode, renamingId, tagModalClip]);
+  }, [active, filtered, selectMode, renamingId, tagModalClip]);
 
   // Native Tauri drag-and-drop video import (MP4, MKV, WebM, MOV, M4V, AVI)
   useEffect(() => {
@@ -324,6 +353,7 @@ export function ClipLibrary({
     const videoExts = new Set(["mp4", "mkv", "webm", "mov", "m4v", "avi"]);
     getCurrentWebview()
       .onDragDropEvent(async (event) => {
+        if (!activeRef.current) return;
         const p = event.payload;
         if (p.type === "enter" || p.type === "over") {
           setDragOver(true);
@@ -481,7 +511,7 @@ export function ClipLibrary({
       icon: Play,
       tone: "edit",
       bold: true,
-      run: () => onOpenClip(clip),
+      run: () => onOpenClip(clip, filtered),
     },
     { kind: "separator" },
     {
@@ -866,7 +896,15 @@ export function ClipLibrary({
       )}
 
       {/* Grid / Session-Grouped Grid */}
-      <div className="flex-1 overflow-y-auto p-7">
+      <div
+        ref={scrollContainerRef}
+        onScroll={(e) => {
+          if (activeRef.current) {
+            savedScrollTopRef.current = e.currentTarget.scrollTop;
+          }
+        }}
+        className="flex-1 overflow-y-auto p-7"
+      >
         {filtered.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto">
             <div className="w-16 h-16 rounded-2xl bg-surface-1 border border-zinc-800 flex items-center justify-center mb-4">
@@ -910,7 +948,7 @@ export function ClipLibrary({
                           : [...prev, clip.id]
                       );
                     } else {
-                      onOpenClip(clip);
+                      onOpenClip(clip, filtered);
                     }
                   }}
                   onContextMenu={(e) => {
@@ -1013,7 +1051,25 @@ export function ClipLibrary({
                       </span>
                       <span className="px-2 py-0.5 rounded-md bg-black/80 backdrop-blur-sm border border-white/10 font-semibold text-white flex items-center gap-1 shadow-sm">
                         <Clock className="w-3 h-3 text-accent shrink-0" />
-                        {formatDuration(clip.duration_secs)}
+                        {formatDuration(
+                          (() => {
+                            const start = Math.max(0, clip.edits?.trim_start ?? 0);
+                            const end = Math.min(
+                              clip.duration_secs,
+                              clip.edits?.trim_end ?? clip.duration_secs
+                            );
+                            const cuts = (clip.edits?.cut_ranges ?? []).reduce(
+                              (sum, c) =>
+                                sum +
+                                Math.max(
+                                  0,
+                                  Math.min(end, c.end) - Math.max(start, c.start)
+                                ),
+                              0
+                            );
+                            return Math.max(0.5, end - start - cuts);
+                          })()
+                        )}
                       </span>
                     </div>
                   </div>

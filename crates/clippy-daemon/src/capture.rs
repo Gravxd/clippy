@@ -165,8 +165,25 @@ pub enum WgcTarget {
 #[cfg(windows)]
 pub fn monitor_handle_for_window(raw_hwnd: isize) -> isize {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTOPRIMARY};
-    unsafe { MonitorFromWindow(HWND(raw_hwnd as *mut _), MONITOR_DEFAULTTOPRIMARY).0 as isize }
+    use windows::Win32::Graphics::Gdi::{
+        MonitorFromRect, MonitorFromWindow, MONITOR_DEFAULTTOPRIMARY,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowPlacement, IsIconic, WINDOWPLACEMENT,
+    };
+    unsafe {
+        let hwnd = HWND(raw_hwnd as *mut _);
+        if IsIconic(hwnd).as_bool() {
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                return MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTOPRIMARY).0 as isize;
+            }
+        }
+        MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY).0 as isize
+    }
 }
 
 #[cfg(not(windows))]

@@ -30,7 +30,10 @@ use clippy_core::db::{ClippyDb, ScreenshotRecord};
 use clippy_core::ipc::{CaptureTargetOverride, DaemonCommand, DaemonStatus, DAEMON_IPC_ADDR};
 use clippy_core::media::save_bgra_png;
 use crossbeam_channel::unbounded;
-use game_detect::{detect_best_game_target, find_comms_root_pid, find_root_pids_for_apps};
+use game_detect::{
+    detect_best_game_target, find_comms_root_pid, find_root_pids_for_apps,
+    list_running_game_names, list_running_process_names,
+};
 use gamepad::spawn_gamepad_thread;
 use hotkeys::{spawn_hotkey_thread, HotkeyAction};
 use notify::{
@@ -755,16 +758,20 @@ fn main() -> Result<()> {
             last_scan = Instant::now();
             let cfg = shared.lock().config.clone();
 
-            let comms_list: Vec<String> = if cfg.audio.comms_apps.is_empty() {
-                vec![
-                    "Discord.exe".to_string(),
-                    "DiscordPTB.exe".to_string(),
-                    "DiscordCanary.exe".to_string(),
-                ]
+            let comms_pid = if cfg.audio.capture_comms_track {
+                let comms_list: Vec<String> = if cfg.audio.comms_apps.is_empty() {
+                    vec![
+                        "Discord.exe".to_string(),
+                        "DiscordPTB.exe".to_string(),
+                        "DiscordCanary.exe".to_string(),
+                    ]
+                } else {
+                    cfg.audio.comms_apps.clone()
+                };
+                find_comms_root_pid(&comms_list)
             } else {
-                cfg.audio.comms_apps.clone()
+                None
             };
-            let comms_pid = find_comms_root_pid(&comms_list);
             let excluded_pids = find_root_pids_for_apps(&cfg.audio.excluded_apps);
             let detected_game = detect_best_game_target(&cfg, current_sticky_game_hwnd);
             current_sticky_game_hwnd = detected_game.as_ref().map(|g| g.hwnd);
@@ -866,26 +873,38 @@ fn main() -> Result<()> {
             };
 
             if let Some((wgc_target, target_pid, game_name, proc_name, is_game_running)) = desired {
-                let eff_cap = cfg.effective_capture_for_target(&proc_name, &game_name);
+                // Evaluate per-application overrides across ALL running apps (not window focus);
+                // when multiple override apps are running, the highest override settings win.
+                let eff_cap = if cfg.games.overrides.is_empty() {
+                    cfg.capture.clone()
+                } else {
+                    let running_procs = list_running_process_names();
+                    let mut running_names = list_running_game_names(&cfg);
+                    if !game_name.is_empty()
+                        && !running_names.iter().any(|n| n.eq_ignore_ascii_case(&game_name))
+                    {
+                        running_names.push(game_name.clone());
+                    }
+                    cfg.effective_capture_for_running_apps(&running_procs, &running_names)
+                };
                 let eff_profile = (eff_cap.resolution, eff_cap.fps, eff_cap.bitrate_kbps);
-                let needs_restart = active_capture.is_none()
+                let needs_video_restart = active_capture.is_none()
                     || Some(wgc_target) != current_wgc_target
-                    || Some(eff_profile) != current_capture_profile
+                    || Some(eff_profile) != current_capture_profile;
+                let needs_audio_restart = active_audio.is_none()
                     || comms_pid != current_comms_pid
                     || excluded_pids != current_excluded_pids
                     || (cfg.audio.game_audio_only && target_pid != current_target_pid);
 
-                if needs_restart {
+                if needs_video_restart {
                     // Flush ANY active disk recording (full-session OR manual) BEFORE restarting
-                    // capture/audio so resolution, codec, or track counts never mix inside one file.
+                    // video capture so resolution, codec, or target never mix inside one file.
                     let target_changed = Some(wgc_target) != current_wgc_target;
                     let mut resume_auto_part: Option<u32> = None;
                     if buffer.is_long_recording().is_some() {
                         let prev_auto = auto_session.take();
                         let part_num = prev_auto.as_ref().map(|s| s.part);
                         if !target_changed {
-                            // Same game, only audio tracks changed (e.g. Discord opened/closed):
-                            // cleanly split into the next part after restart.
                             resume_auto_part = part_num.map(|p| p + 1);
                         }
                         if let Some(ind) = active_rec_indicator.take() {
@@ -1008,7 +1027,28 @@ fn main() -> Result<()> {
                         }
                     }
                 } else {
-                    // Seamless metadata & Full Session sync when monitor stays identical (zero flicker!)
+                    // Continuous video buffer: only swap audio capture if audio targets changed,
+                    // without interrupting GPU video encoding or clearing the replay buffer.
+                    if needs_audio_restart {
+                        if let Some(a) = active_audio.take() {
+                            a.stop();
+                        }
+                        let audio_handle = start_multi_track_audio(
+                            &cfg.audio,
+                            target_pid,
+                            comms_pid,
+                            &excluded_pids,
+                            buffer.clone(),
+                            epoch,
+                            mic_muted.clone(),
+                        );
+                        active_audio = Some(audio_handle);
+                        current_comms_pid = comms_pid;
+                        current_excluded_pids = excluded_pids;
+                        shared.lock().status.active_comms_pid = comms_pid;
+                    }
+
+                    // Seamless metadata, buffer length & Full Session sync (zero flicker / zero buffer reset!)
                     let (out_w, out_h, out_codec, is_paused) = {
                         let mut s = shared.lock();
                         if s.status.active_game.as_deref() != Some(game_name.as_str())

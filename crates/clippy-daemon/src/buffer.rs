@@ -335,11 +335,18 @@ impl ReplayBuffer {
 
     pub fn set_tracks(&self, specs: Vec<TrackSpec>) {
         let mut inner = self.inner.lock();
-        inner.audio_tracks.clear();
-        inner.audio_bytes = 0;
+        let mut next_tracks = HashMap::with_capacity(specs.len());
+        let mut next_bytes = 0usize;
         for s in &specs {
-            inner.audio_tracks.insert(s.id.clone(), VecDeque::new());
+            let queue = inner.audio_tracks.remove(&s.id).unwrap_or_default();
+            next_bytes += queue
+                .iter()
+                .map(|c| c.samples.len() * std::mem::size_of::<i16>())
+                .sum::<usize>();
+            next_tracks.insert(s.id.clone(), queue);
         }
+        inner.audio_tracks = next_tracks;
+        inner.audio_bytes = next_bytes;
         inner.track_specs = specs;
     }
 

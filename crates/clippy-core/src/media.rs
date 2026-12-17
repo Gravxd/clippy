@@ -325,15 +325,30 @@ pub fn new_hidden_cmd(program: impl AsRef<std::ffi::OsStr>) -> Command {
 }
 
 pub fn generate_thumbnail(video_path: &Path, out_jpg: &Path) -> Result<PathBuf> {
+    generate_thumbnail_at(video_path, out_jpg, 0.5)
+}
+
+/// Captures a single JPEG thumbnail at `timestamp_secs` (clamped safely with a first-frame fallback).
+pub fn generate_thumbnail_at(
+    video_path: &Path,
+    out_jpg: &Path,
+    timestamp_secs: f64,
+) -> Result<PathBuf> {
     if let Some(parent) = out_jpg.parent() {
         fs::create_dir_all(parent)?;
     }
     let ffmpeg = find_ffmpeg();
+    let ts = format!("{:.3}", timestamp_secs.max(0.0));
     let status = new_hidden_cmd(&ffmpeg)
         .args([
             "-y",
+            "-v",
+            "error",
+            "-an",
+            "-sn",
+            "-dn",
             "-ss",
-            "0.5",
+            &ts,
             "-i",
             &video_path.to_string_lossy(),
             "-frames:v",
@@ -347,11 +362,16 @@ pub fn generate_thumbnail(video_path: &Path, out_jpg: &Path) -> Result<PathBuf> 
         .status()
         .context("failed spawning ffmpeg for thumbnail")?;
 
-    if !status.success() {
-        // Fallback to first frame for very short clips
+    if !status.success() || !fs::metadata(out_jpg).map(|m| m.len() > 0).unwrap_or(false) {
+        // Fallback to first frame for very short clips or edge timestamps
         let status2 = new_hidden_cmd(&ffmpeg)
             .args([
                 "-y",
+                "-v",
+                "error",
+                "-an",
+                "-sn",
+                "-dn",
                 "-i",
                 &video_path.to_string_lossy(),
                 "-frames:v",
@@ -370,8 +390,9 @@ pub fn generate_thumbnail(video_path: &Path, out_jpg: &Path) -> Result<PathBuf> 
     Ok(out_jpg.to_path_buf())
 }
 
-/// Generates a cached horizontal 10-frame filmstrip JPEG for the Medal/Clipchamp-style
-/// timeline scrubber (~250ms first time, instant on subsequent opens).
+/// Generates a cached horizontal 10-frame filmstrip JPEG for the timeline scrubber.
+/// Uses 10 direct keyframe seeks in a single FFmpeg call so even multi-minute recordings
+/// decode only 10 frames (~350ms first time, instant from disk cache afterwards).
 pub fn generate_filmstrip(clip_id: &str, video_path: &Path, duration_secs: f64) -> Result<PathBuf> {
     let out_dir = AppConfig::cache_dir().join("filmstrips");
     fs::create_dir_all(&out_dir)?;
@@ -380,30 +401,97 @@ pub fn generate_filmstrip(clip_id: &str, video_path: &Path, duration_secs: f64) 
         return Ok(out_jpg);
     }
 
-    const TILES: f64 = 10.0;
+    const TILES: usize = 10;
     let dur = duration_secs.max(1.0);
-    let sample_fps = (TILES / dur).max(0.05);
-    let vf = format!("fps={sample_fps:.4},scale=160:90:force_original_aspect_ratio=increase,crop=160:90,tile=10x1");
-
     let ffmpeg = find_ffmpeg();
+    let video_str = video_path.to_string_lossy().to_string();
+    let tmp_jpg = out_dir.join(format!("{clip_id}.{}.tmp.jpg", Uuid::new_v4().simple()));
+    let tmp_str = tmp_jpg.to_string_lossy().to_string();
+
+    // Fast path: 10 direct keyframe seeks (decodes only 10 frames total instead of the entire video)
+    if dur >= 2.0 {
+        let mut args: Vec<String> = vec!["-y".into(), "-v".into(), "error".into()];
+        let mut fc = String::with_capacity(768);
+        let mut inputs = String::with_capacity(64);
+        let max_seek = (dur - 0.5).max(0.0);
+
+        for i in 0..TILES {
+            let t = (((i as f64) + 0.5) * (dur / TILES as f64)).min(max_seek);
+            args.extend([
+                "-an".into(),
+                "-sn".into(),
+                "-dn".into(),
+                "-threads".into(),
+                "1".into(),
+                "-skip_frame".into(),
+                "nokey".into(),
+                "-ss".into(),
+                format!("{t:.3}"),
+                "-noaccurate_seek".into(),
+                "-i".into(),
+                video_str.clone(),
+            ]);
+            fc.push_str(&format!(
+                "[{i}:v]scale=160:90:force_original_aspect_ratio=increase,crop=160:90[v{i}];"
+            ));
+            inputs.push_str(&format!("[v{i}]"));
+        }
+        fc.push_str(&format!("{inputs}hstack=inputs={TILES}"));
+        args.extend([
+            "-filter_complex".into(),
+            fc,
+            "-frames:v".into(),
+            "1".into(),
+            "-q:v".into(),
+            "5".into(),
+            tmp_str.clone(),
+        ]);
+
+        if let Ok(status) = new_hidden_cmd(&ffmpeg).args(&args).status() {
+            if status.success() && fs::metadata(&tmp_jpg).map(|m| m.len() > 0).unwrap_or(false) {
+                let _ = fs::rename(&tmp_jpg, &out_jpg);
+                if out_jpg.exists() {
+                    return Ok(out_jpg);
+                }
+            }
+        }
+        let _ = fs::remove_file(&tmp_jpg);
+    }
+
+    // Fallback for very short clips or containers without a keyframe seek index
+    let sample_fps = (TILES as f64 / dur).max(0.05);
+    let vf = format!(
+        "fps={sample_fps:.4},scale=160:90:force_original_aspect_ratio=increase,crop=160:90,tile={TILES}x1"
+    );
+
     let status = new_hidden_cmd(&ffmpeg)
         .args([
             "-y",
+            "-v",
+            "error",
+            "-an",
+            "-sn",
+            "-dn",
             "-i",
-            &video_path.to_string_lossy(),
+            &video_str,
             "-vf",
             &vf,
             "-frames:v",
             "1",
             "-q:v",
             "5",
-            &out_jpg.to_string_lossy(),
+            &tmp_str,
         ])
         .status()
         .context("failed spawning ffmpeg for filmstrip")?;
 
-    if !status.success() || !out_jpg.exists() {
+    if !status.success() || !tmp_jpg.exists() {
+        let _ = fs::remove_file(&tmp_jpg);
         bail!("ffmpeg failed generating filmstrip");
+    }
+    let _ = fs::rename(&tmp_jpg, &out_jpg);
+    if !out_jpg.exists() {
+        bail!("ffmpeg failed saving filmstrip");
     }
     Ok(out_jpg)
 }
@@ -431,6 +519,9 @@ pub fn generate_waveform_peaks(clip_id: &str, video_path: &Path, bars: usize) ->
         .args([
             "-v",
             "error",
+            "-vn",
+            "-sn",
+            "-dn",
             "-i",
             &video_path.to_string_lossy(),
             "-map",
@@ -438,7 +529,7 @@ pub fn generate_waveform_peaks(clip_id: &str, video_path: &Path, bars: usize) ->
             "-ac",
             "1",
             "-ar",
-            "4000",
+            "2000",
             "-f",
             "f32le",
             "pipe:1",
@@ -500,6 +591,7 @@ pub fn generate_waveform_peaks(clip_id: &str, video_path: &Path, bars: usize) ->
 }
 
 /// Computes and caches normalized amplitude peaks per isolated audio track for Editor Mode.
+/// Extracts all tracks in parallel so multi-track clips render in ~200ms instead of serially.
 pub fn generate_track_waveforms(
     clip: &ClipRecord,
     bars: usize,
@@ -530,83 +622,101 @@ pub fn generate_track_waveforms(
     };
 
     let ffmpeg = find_ffmpeg();
-    let mut result = HashMap::with_capacity(targets.len());
+    let file_path = clip.file_path.as_str();
 
-    for track in targets {
-        let output = new_hidden_cmd(&ffmpeg)
-            .args([
-                "-v",
-                "error",
-                "-i",
-                &clip.file_path,
-                "-map",
-                &format!("0:a:{}", track.stream_index),
-                "-ac",
-                "1",
-                "-ar",
-                "8000",
-                "-f",
-                "f32le",
-                "pipe:1",
-            ])
-            .output();
+    let pairs: Vec<(String, Vec<f32>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = targets
+            .into_iter()
+            .map(|track| {
+                let ffmpeg_ref = &ffmpeg;
+                scope.spawn(move || {
+                    let output = new_hidden_cmd(ffmpeg_ref)
+                        .args([
+                            "-v",
+                            "error",
+                            "-vn",
+                            "-sn",
+                            "-dn",
+                            "-i",
+                            file_path,
+                            "-map",
+                            &format!("0:a:{}", track.stream_index),
+                            "-ac",
+                            "1",
+                            "-ar",
+                            "2000",
+                            "-f",
+                            "f32le",
+                            "pipe:1",
+                        ])
+                        .output();
 
-        let Ok(out) = output else {
-            result.insert(track.id.clone(), vec![0.0; bars]);
-            continue;
-        };
-        if !out.status.success() || out.stdout.len() < 4 {
-            result.insert(track.id.clone(), vec![0.0; bars]);
-            continue;
-        }
+                    let Ok(out) = output else {
+                        return (track.id.clone(), vec![0.0; bars]);
+                    };
+                    if !out.status.success() || out.stdout.len() < 4 {
+                        return (track.id.clone(), vec![0.0; bars]);
+                    }
 
-        let sample_count = out.stdout.len() / 4;
-        let mut samples = Vec::with_capacity(sample_count);
-        for chunk in out.stdout.chunks_exact(4) {
-            let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            samples.push(if s.is_finite() { s.abs() } else { 0.0 });
-        }
+                    let sample_count = out.stdout.len() / 4;
+                    let mut samples = Vec::with_capacity(sample_count);
+                    for chunk in out.stdout.chunks_exact(4) {
+                        let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        samples.push(if s.is_finite() { s.abs() } else { 0.0 });
+                    }
+                    if samples.is_empty() {
+                        return (track.id.clone(), vec![0.0; bars]);
+                    }
 
-        let mut raw_bars = Vec::with_capacity(bars);
-        let mut max_val = 0.0f32;
-        for i in 0..bars {
-            let s = (i * samples.len()) / bars;
-            let e = (((i + 1) * samples.len()) / bars)
-                .max(s + 1)
-                .min(samples.len());
-            let slice = &samples[s..e];
-            let mut sum_sq = 0.0f32;
-            let mut peak = 0.0f32;
-            for &v in slice {
-                sum_sq += v * v;
-                if v > peak {
-                    peak = v;
-                }
-            }
-            let rms = (sum_sq / slice.len().max(1) as f32).sqrt();
-            let lvl = rms * 0.65 + peak * 0.35;
-            if lvl > max_val {
-                max_val = lvl;
-            }
-            raw_bars.push(lvl);
-        }
+                    let mut raw_bars = Vec::with_capacity(bars);
+                    let mut max_val = 0.0f32;
+                    for i in 0..bars {
+                        let s = (i * samples.len()) / bars;
+                        let e = (((i + 1) * samples.len()) / bars)
+                            .max(s + 1)
+                            .min(samples.len());
+                        let slice = &samples[s..e];
+                        let mut sum_sq = 0.0f32;
+                        let mut peak = 0.0f32;
+                        for &v in slice {
+                            sum_sq += v * v;
+                            if v > peak {
+                                peak = v;
+                            }
+                        }
+                        let rms = (sum_sq / slice.len().max(1) as f32).sqrt();
+                        let lvl = rms * 0.65 + peak * 0.35;
+                        if lvl > max_val {
+                            max_val = lvl;
+                        }
+                        raw_bars.push(lvl);
+                    }
 
-        // Preserve silence honestly: if a virtual channel is essentially silent (< -50 dB), keep it flat!
-        let peaks: Vec<f32> = if max_val < 0.003 {
-            vec![0.0; bars]
-        } else {
-            let norm_denom = max_val.max(0.05);
-            raw_bars
-                .into_iter()
-                .map(|v| {
-                    let norm = (v / norm_denom).clamp(0.0, 1.0);
-                    let shaped = norm.powf(0.75);
-                    (shaped * 1000.0).round() / 1000.0
+                    let peaks: Vec<f32> = if max_val < 0.003 {
+                        vec![0.0; bars]
+                    } else {
+                        let norm_denom = max_val.max(0.05);
+                        raw_bars
+                            .into_iter()
+                            .map(|v| {
+                                let norm = (v / norm_denom).clamp(0.0, 1.0);
+                                let shaped = norm.powf(0.75);
+                                (shaped * 1000.0).round() / 1000.0
+                            })
+                            .collect()
+                    };
+                    (track.id.clone(), peaks)
                 })
-                .collect()
-        };
-        result.insert(track.id.clone(), peaks);
-    }
+            })
+            .collect();
+
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    });
+
+    let result: HashMap<String, Vec<f32>> = pairs.into_iter().collect();
 
     if let Ok(json) = serde_json::to_string(&result) {
         let _ = fs::write(&cache_path, json);

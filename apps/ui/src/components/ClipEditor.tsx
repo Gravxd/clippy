@@ -5,6 +5,8 @@ import {
   Bookmark,
   Camera,
   Captions,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Download,
   Eye,
@@ -66,6 +68,11 @@ interface ClipEditorProps {
   gameIconUrl?: string | null;
   defaultExportDir: string;
   onBack: () => void;
+  hasPrev?: boolean;
+  hasNext?: boolean;
+  clipPositionLabel?: string | null;
+  onPrevClip?: () => void;
+  onNextClip?: () => void;
   onUpdated: () => void;
   onNotify: (msg: string) => void;
   onRequestDelete: (clip: ClipRecord) => void;
@@ -175,6 +182,11 @@ export function ClipEditor({
   gameIconUrl = null,
   defaultExportDir,
   onBack,
+  hasPrev = false,
+  hasNext = false,
+  clipPositionLabel = null,
+  onPrevClip,
+  onNextClip,
   onUpdated,
   onNotify,
   onRequestDelete,
@@ -242,7 +254,9 @@ export function ClipEditor({
       clip.edits.subtitles?.style ?? DEFAULT_SUBTITLE_STYLE
     )
   );
-  const [confirmUnsavedOpen, setConfirmUnsavedOpen] = useState(false);
+  const [pendingLeaveAction, setPendingLeaveAction] = useState<
+    "back" | "prev" | "next" | null
+  >(null);
 
   const [exportPreset, setExportPreset] =
     useState<ExportTargetSize>("original");
@@ -841,13 +855,50 @@ export function ClipEditor({
     }
   });
 
-  const handleRequestBack = () => {
-    if (isDirty) {
-      setConfirmUnsavedOpen(true);
+  const runLeaveAction = (action: "back" | "prev" | "next") => {
+    if (action === "prev") {
+      onPrevClip?.();
+    } else if (action === "next") {
+      onNextClip?.();
     } else {
       onBack();
     }
   };
+
+  const handleRequestLeave = (action: "back" | "prev" | "next") => {
+    if (action === "prev" && !hasPrev) return;
+    if (action === "next" && !hasNext) return;
+    if (isDirty) {
+      setPendingLeaveAction(action);
+    } else {
+      runLeaveAction(action);
+    }
+  };
+
+  const handleRequestBack = () => handleRequestLeave("back");
+
+  const leaveRef = useRef(handleRequestLeave);
+  leaveRef.current = handleRequestLeave;
+
+  useEffect(() => {
+    const onNavKey = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) {
+        return;
+      }
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        leaveRef.current("prev");
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        leaveRef.current("next");
+      }
+    };
+    window.addEventListener("keydown", onNavKey);
+    return () => window.removeEventListener("keydown", onNavKey);
+  }, []);
 
   const handleExport = async (copyToClipboard: boolean) => {
     let outputPath: string | null = null;
@@ -1010,10 +1061,39 @@ export function ClipEditor({
           <button
             type="button"
             onClick={handleRequestBack}
-            className="p-2 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-800 text-zinc-300 hover:text-white transition-colors"
+            title="Back to clips"
+            className="p-2 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-800 text-zinc-300 hover:text-white transition-colors shrink-0"
           >
             <ArrowLeft className="w-4 h-4" />
           </button>
+
+          {(onPrevClip || onNextClip) && (
+            <div className="flex items-center rounded-xl bg-surface-2 border border-zinc-800 overflow-hidden shrink-0">
+              <button
+                type="button"
+                disabled={!hasPrev}
+                onClick={() => handleRequestLeave("prev")}
+                title="Previous clip (Alt+←)"
+                className="p-2 hover:bg-surface-3 text-zinc-300 hover:text-white disabled:opacity-30 disabled:pointer-events-none transition-colors"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              {clipPositionLabel && (
+                <span className="px-2 text-[11px] font-medium text-zinc-400 tabular-nums select-none border-x border-zinc-800">
+                  {clipPositionLabel}
+                </span>
+              )}
+              <button
+                type="button"
+                disabled={!hasNext}
+                onClick={() => handleRequestLeave("next")}
+                title="Next clip (Alt+→)"
+                className="p-2 hover:bg-surface-3 text-zinc-300 hover:text-white disabled:opacity-30 disabled:pointer-events-none transition-colors"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+          )}
 
           <div className="relative flex-1 min-w-0 max-w-xl group flex items-center">
             <input
@@ -1263,6 +1343,14 @@ export function ClipEditor({
                   const d = e.currentTarget.duration;
                   if (Number.isFinite(d) && d > 0) {
                     setDuration(d);
+                    const initialStart = Math.max(
+                      0,
+                      Math.min(clip.edits.trim_start ?? 0, Math.max(0, d - 0.05))
+                    );
+                    if (initialStart > 0.01 && Math.abs(e.currentTarget.currentTime - initialStart) > 0.05) {
+                      e.currentTarget.currentTime = initialStart;
+                      setCurrentTime(initialStart);
+                    }
                     setEdits((prev) => {
                       const nextEnd =
                         prev.trim_end === null
@@ -2030,9 +2118,9 @@ export function ClipEditor({
       </div>
 
       {/* Unsaved Edits Prompt when leaving clip */}
-      {confirmUnsavedOpen && (
+      {pendingLeaveAction !== null && (
         <div
-          onClick={() => setConfirmUnsavedOpen(false)}
+          onClick={() => setPendingLeaveAction(null)}
           className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
         >
           <div
@@ -2056,7 +2144,7 @@ export function ClipEditor({
             <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setConfirmUnsavedOpen(false)}
+                onClick={() => setPendingLeaveAction(null)}
                 className="px-3.5 py-2 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-800 text-xs font-semibold text-zinc-300 transition-colors"
               >
                 Cancel
@@ -2064,8 +2152,9 @@ export function ClipEditor({
               <button
                 type="button"
                 onClick={() => {
-                  setConfirmUnsavedOpen(false);
-                  onBack();
+                  const action = pendingLeaveAction;
+                  setPendingLeaveAction(null);
+                  runLeaveAction(action);
                 }}
                 className="px-3.5 py-2 rounded-xl bg-rose-600/15 hover:bg-rose-600/25 border border-rose-500/35 text-xs font-semibold text-rose-300 transition-colors"
               >
@@ -2074,9 +2163,10 @@ export function ClipEditor({
               <button
                 type="button"
                 onClick={async () => {
+                  const action = pendingLeaveAction;
                   const ok = await handleSaveEdits();
-                  setConfirmUnsavedOpen(false);
-                  if (ok) onBack();
+                  setPendingLeaveAction(null);
+                  if (ok) runLeaveAction(action);
                 }}
                 className="px-4 py-2 rounded-xl bg-accent hover:bg-accent-hover text-xs font-semibold text-white transition-colors shadow-sm shadow-accent/25"
               >

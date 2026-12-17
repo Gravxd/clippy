@@ -14,8 +14,47 @@ export interface ReleaseNotes {
 
 export const CHANGELOG: ReleaseNotes[] = [
   {
-    version: "0.1.11",
+    version: "0.1.12",
     date: "Latest",
+    headline: "Continuous Replay Buffer, Running-App Overrides, 10x Faster Editor Timeline & Clip Browsing",
+    changes: [
+      {
+        kind: "added",
+        text: "Next & Previous clip navigation buttons (plus Alt+Left / Alt+Right shortcuts) right in the Clip Editor header so you can step straight through your filtered clips. Deleting a clip inside the editor automatically advances to the next one.",
+      },
+      {
+        kind: "improved",
+        text: "Continuous replay buffer: clicking between apps, Alt+Tabbing out of fullscreen games, or audio source updates no longer reset or wipe your rolling clip buffer.",
+      },
+      {
+        kind: "improved",
+        text: "Per-application overrides now activate whenever an override app is running (regardless of window focus). If multiple override apps are running at the same time, the running app with the highest override settings takes priority.",
+      },
+      {
+        kind: "improved",
+        text: "Over 10x faster Clip Editor timeline loading: filmstrip thumbnails now use direct keyframe seeks (under 400ms even on multi-minute clips) and multi-track audio waveforms generate in parallel.",
+      },
+      {
+        kind: "improved",
+        text: "Library scroll position and active search, sort, and tag filters are now preserved when opening a clip and clicking Back.",
+      },
+      {
+        kind: "improved",
+        text: "Saving a trimmed clip now updates its library thumbnail to the trimmed start frame, displays the trimmed duration on the card, and opens the player directly at the trimmed start frame.",
+      },
+      {
+        kind: "fixed",
+        text: "Fixed a capture-restart loop when Discord ran multiple root processes by deterministically selecting Discord's main process tree and only scanning comms processes when separate Discord audio is enabled.",
+      },
+      {
+        kind: "fixed",
+        text: "Fixed Offline Voice Command false triggers during normal Discord conversation by adding a zero-RAM wildcard garbage sink, removing loose aliases, and scoring real phrase words without wildcard confidence inflation.",
+      },
+    ],
+  },
+  {
+    version: "0.1.11",
+    date: "Previous",
     headline: "Smart Full Screen Capture, Live Capture Switcher, Installed Game Cards & Library Upgrades",
     changes: [
       {

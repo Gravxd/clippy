@@ -240,23 +240,32 @@ fn is_known_game_exe(process_name: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn inspect_hwnd(hwnd: windows::Win32::Foundation::HWND, config: &AppConfig) -> Option<DetectedTarget> {
+fn inspect_hwnd(
+    hwnd: windows::Win32::Foundation::HWND,
+    config: &AppConfig,
+    allow_minimized: bool,
+) -> Option<DetectedTarget> {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::{CloseHandle, RECT};
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-        IsWindowVisible, GWL_STYLE, WS_CAPTION,
+        GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_STYLE, WINDOWPLACEMENT,
+        WS_CAPTION,
     };
 
     unsafe {
         if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() {
+            return None;
+        }
+        let minimized = IsIconic(hwnd).as_bool();
+        if minimized && !allow_minimized {
             return None;
         }
 
@@ -326,33 +335,60 @@ fn inspect_hwnd(hwnd: windows::Win32::Foundation::HWND, config: &AppConfig) -> O
             String::new()
         };
 
-        let mut win_rect = RECT::default();
-        let (has_size, covers_monitor) = if GetWindowRect(hwnd, &mut win_rect).is_ok() {
-            let ww = win_rect.right - win_rect.left;
-            let wh = win_rect.bottom - win_rect.top;
-            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        let (has_size, covers_monitor) = if minimized {
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
                 ..Default::default()
             };
-            let covers = if GetMonitorInfoW(mon, &mut mi).as_bool() {
-                let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(1);
-                let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1);
-                ww * 10 >= mw * 9 && wh * 10 >= mh * 9
+            if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                let r = wp.rcNormalPosition;
+                let ww = r.right - r.left;
+                let wh = r.bottom - r.top;
+                let mon = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let covers = if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(1);
+                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1);
+                    ww * 10 >= mw * 9 && wh * 10 >= mh * 9
+                } else {
+                    false
+                };
+                (ww >= 800 && wh >= 450, covers)
             } else {
-                false
-            };
-            (ww >= 800 && wh >= 450, covers)
+                (true, true)
+            }
         } else {
-            (false, false)
+            let mut win_rect = RECT::default();
+            if GetWindowRect(hwnd, &mut win_rect).is_ok() {
+                let ww = win_rect.right - win_rect.left;
+                let wh = win_rect.bottom - win_rect.top;
+                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let covers = if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(1);
+                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1);
+                    ww * 10 >= mw * 9 && wh * 10 >= mh * 9
+                } else {
+                    false
+                };
+                (ww >= 800 && wh >= 450, covers)
+            } else {
+                (false, false)
+            }
         };
 
         // Require the game to actually have opened its main window (skip tiny splash/minimized startup boxes).
         // Unknown apps must be true borderless/fullscreen (no WS_CAPTION titlebar) AND load a 3D game/graphics DLL
         // without being a browser, Electron, WinUI, WPF, or Qt desktop app.
         let is_game = if known_or_library {
-            has_size && !IsIconic(hwnd).as_bool()
-        } else if covers_monitor && !window_title.is_empty() && !IsIconic(hwnd).as_bool() {
+            has_size
+        } else if covers_monitor && !window_title.is_empty() {
             let style = GetWindowLongW(hwnd, GWL_STYLE);
             let has_titlebar = (style & WS_CAPTION.0 as i32) == WS_CAPTION.0 as i32;
             !has_titlebar && process_looks_like_3d_game(pid)
@@ -389,15 +425,16 @@ pub fn detect_best_game_target(
     unsafe {
         // 1. Check foreground window first
         let fg = GetForegroundWindow();
-        if let Some(target) = inspect_hwnd(fg, config) {
+        if let Some(target) = inspect_hwnd(fg, config, false) {
             return Some(target);
         }
 
-        // 2. If we were already capturing a game and its window is still alive, stay locked onto it!
+        // 2. If we were already capturing a game and its window is still alive, stay locked onto it
+        //    even while minimized (Alt+Tabbing out of fullscreen-exclusive games won't reset capture).
         if let Some(raw) = sticky_hwnd {
             let hwnd = HWND(raw as *mut _);
             if IsWindow(hwnd).as_bool() {
-                if let Some(target) = inspect_hwnd(hwnd, config) {
+                if let Some(target) = inspect_hwnd(hwnd, config, true) {
                     return Some(target);
                 }
             }
@@ -410,7 +447,7 @@ pub fn detect_best_game_target(
         }
         unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
             let ctx = &mut *(lparam.0 as *mut EnumCtx<'_>);
-            if let Some(target) = inspect_hwnd(hwnd, ctx.config) {
+            if let Some(target) = inspect_hwnd(hwnd, ctx.config, false) {
                 ctx.found = Some(target);
                 return BOOL(0); // stop at first top-most game window (Z-order)
             }
@@ -426,6 +463,93 @@ pub fn detect_best_game_target(
     }
 }
 
+/// Lists all currently running process executable names (lowercase, deduplicated) so
+/// per-application overrides apply whenever an override app is running regardless of focus.
+#[cfg(windows)]
+pub fn list_running_process_names() -> Vec<String> {
+    use std::collections::HashSet;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return Vec::new();
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+
+        let mut names: HashSet<String> = HashSet::new();
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                let nul = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe = String::from_utf16_lossy(&entry.szExeFile[..nul]);
+                if !exe.is_empty() {
+                    names.insert(exe.to_ascii_lowercase());
+                }
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+        names.into_iter().collect()
+    }
+}
+
+/// Lists display names of all open game windows (including minimized ones) so display-name
+/// overrides from Installed Game Cards stay active regardless of window focus.
+#[cfg(windows)]
+pub fn list_running_game_names(config: &AppConfig) -> Vec<String> {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+
+    struct EnumCtx<'a> {
+        config: &'a AppConfig,
+        names: Vec<String>,
+    }
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut EnumCtx<'_>);
+        if let Some(target) = inspect_hwnd(hwnd, ctx.config, true) {
+            if !ctx
+                .names
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(&target.game_name))
+            {
+                ctx.names.push(target.game_name);
+            }
+        }
+        BOOL(1)
+    }
+
+    unsafe {
+        let mut ctx = EnumCtx {
+            config,
+            names: Vec::new(),
+        };
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut _ as isize));
+        ctx.names
+    }
+}
+
+#[cfg(not(windows))]
+pub fn list_running_process_names() -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(not(windows))]
+pub fn list_running_game_names(_config: &AppConfig) -> Vec<String> {
+    Vec::new()
+}
+
 #[cfg(not(windows))]
 pub fn detect_best_game_target(
     _config: &AppConfig,
@@ -434,11 +558,40 @@ pub fn detect_best_game_target(
     None
 }
 
+/// Picks the primary root PID from a map of `pid -> parent_pid` for a single executable.
+/// Prefers roots (whose parent is not in the map) that own the most child processes in the
+/// map (e.g. Discord's main process tree over an independent crash/clips helper), breaking
+/// ties by lowest PID so repeated scans never oscillate due to HashMap iteration order.
+fn pick_primary_root_pid(procs: &HashMap<u32, u32>) -> Option<u32> {
+    if procs.is_empty() {
+        return None;
+    }
+    let mut child_counts: HashMap<u32, usize> = HashMap::new();
+    for &parent in procs.values() {
+        if procs.contains_key(&parent) {
+            *child_counts.entry(parent).or_insert(0) += 1;
+        }
+    }
+    let roots: Vec<u32> = procs
+        .iter()
+        .filter(|(_, parent)| !procs.contains_key(parent))
+        .map(|(&pid, _)| pid)
+        .collect();
+    let candidates = if roots.is_empty() {
+        procs.keys().copied().collect()
+    } else {
+        roots
+    };
+    candidates.into_iter().min_by_key(|&pid| {
+        let children = child_counts.get(&pid).copied().unwrap_or(0);
+        (std::cmp::Reverse(children), pid)
+    })
+}
+
 /// Finds the root PID of a running comms app (e.g. Discord.exe) so Process Loopback
 /// captures the entire Discord process tree (audio utility subprocess included).
 #[cfg(windows)]
 pub fn find_comms_root_pid(comms_apps: &[String]) -> Option<u32> {
-    use std::collections::HashMap;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -471,11 +624,7 @@ pub fn find_comms_root_pid(comms_apps: &[String]) -> Option<u32> {
         }
         let _ = CloseHandle(snapshot);
 
-        matches
-            .iter()
-            .find(|(_, parent)| !matches.contains_key(parent))
-            .map(|(&pid, _)| pid)
-            .or_else(|| matches.keys().next().copied())
+        pick_primary_root_pid(&matches)
     }
 }
 
@@ -483,7 +632,6 @@ pub fn find_comms_root_pid(comms_apps: &[String]) -> Option<u32> {
 /// so Windows 11 Process Loopback excludes or isolates each app's entire process tree.
 #[cfg(windows)]
 pub fn find_root_pids_for_apps(app_exes: &[String]) -> Vec<u32> {
-    use std::collections::HashMap;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -527,12 +675,7 @@ pub fn find_root_pids_for_apps(app_exes: &[String]) -> Vec<u32> {
 
         let mut roots = Vec::new();
         for (_exe, procs) in by_exe {
-            if let Some(&pid) = procs
-                .iter()
-                .find(|(_, parent)| !procs.contains_key(parent))
-                .map(|(pid, _)| pid)
-                .or_else(|| procs.keys().next())
-            {
+            if let Some(pid) = pick_primary_root_pid(&procs) {
                 roots.push(pid);
             }
         }
@@ -584,5 +727,29 @@ mod tests {
         assert!(!is_system_or_utility_path(
             "d:\\games\\indiegame\\indiegame.exe"
         ));
+    }
+
+    #[test]
+    fn picks_primary_root_pid_deterministically_when_multiple_roots_exist() {
+        // Discord frequently runs two root Discord.exe processes: the main tree (with 5+
+        // child renderer/audio processes) and a standalone helper/clips host (0 children).
+        for _ in 0..50 {
+            let mut procs = HashMap::new();
+            procs.insert(24860, 25276);
+            procs.insert(19272, 19284);
+            procs.insert(18260, 19272);
+            procs.insert(18500, 19272);
+            procs.insert(18556, 19272);
+            procs.insert(20220, 19272);
+            assert_eq!(pick_primary_root_pid(&procs), Some(19272));
+        }
+
+        // When two roots have equal child counts, lowest PID wins deterministically.
+        for _ in 0..50 {
+            let mut procs = HashMap::new();
+            procs.insert(9000, 100);
+            procs.insert(4000, 200);
+            assert_eq!(pick_primary_root_pid(&procs), Some(4000));
+        }
     }
 }

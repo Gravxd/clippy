@@ -82,18 +82,19 @@ pub fn start_voice_trigger(
     let thread = std::thread::spawn(move || {
         // Offline Windows SAPI 5 continuous speech recognizer via inline C# delegate:
         // - Direct native SpeechRecognized callback (zero PowerShell event lag)
-        // - Exact + Wildcard grammars catch standalone and mid-sentence triggers without
-        //   loading the ~150 MB DictationGrammar
-        // - Exact-only suffix decoy grammar prevents "clip that" from false-triggering
-        //   multi-word wake phrases like "leo clip that" or "clippy clip that"
+        // - Exact + wildcard grammars catch standalone and mid-sentence triggers without
+        //   loading the ~66 MB DictationGrammar
+        // - Standalone AppendWildcard() garbage sink + exact suffix decoy absorb normal
+        //   conversation so SAPI never has to force-align chatter onto the wake phrase
+        // - Evaluates real non-wildcard word confidence (ignoring 1.0 wildcard inflation)
         // - Auto-retries if Windows audio devices are still waking from sleep/boot
         // - Watches parent daemon PID so force-closing Clippy never orphans a process
         let parent_pid = std::process::id();
         let cs_phrase = phrase_c.replace('\\', "").replace('"', "");
         let min_conf = if phrase_c.split_whitespace().count() >= 2 {
-            "0.48"
+            "0.55"
         } else {
-            "0.60"
+            "0.68"
         };
         let script = format!(
             r#"
@@ -145,57 +146,43 @@ public class ClippyVoiceListener {{
             rec.BabbleTimeout = TimeSpan.Zero;
             rec.EndSilenceTimeout = TimeSpan.FromMilliseconds(450);
             rec.EndSilenceTimeoutAmbiguous = TimeSpan.FromMilliseconds(600);
-            try {{ rec.UpdateRecognizerSetting("CFGConfidenceRejectionThreshold", 30); }} catch {{}}
+            try {{ rec.UpdateRecognizerSetting("CFGConfidenceRejectionThreshold", 40); }} catch {{}}
             try {{ rec.UpdateRecognizerSetting("AdaptationOn", 0); }} catch {{}}
 
             var choices = new Choices();
             choices.Add(phrase);
             choices.Add("hey " + phrase);
-            choices.Add("ok " + phrase);
             if (phrase == "clippy clip that") {{
                 choices.Add("clippy clipped that");
                 choices.Add("hey clippy clipped that");
-                choices.Add("clippy clip it");
-                choices.Add("hey clippy clip it");
-                choices.Add("clippy click that");
-                choices.Add("clippy clip this");
-                choices.Add("clippy save that");
             }}
 
             var gbExact = new GrammarBuilder();
             gbExact.Append(choices);
             rec.LoadGrammar(new Grammar(gbExact) {{ Name = "exact", Weight = 1.0f }});
 
-            var gbBefore = new GrammarBuilder();
-            gbBefore.AppendWildcard();
-            gbBefore.Append(choices);
-            rec.LoadGrammar(new Grammar(gbBefore) {{ Name = "wild_before", Weight = 0.85f }});
+            var gbWild = new GrammarBuilder();
+            gbWild.AppendWildcard();
+            gbWild.Append(choices);
+            gbWild.AppendWildcard();
+            rec.LoadGrammar(new Grammar(gbWild) {{ Name = "wild", Weight = 0.65f }});
 
-            var gbAfter = new GrammarBuilder();
-            gbAfter.Append(choices);
-            gbAfter.AppendWildcard();
-            rec.LoadGrammar(new Grammar(gbAfter) {{ Name = "wild_after", Weight = 0.85f }});
-
-            var gbBoth = new GrammarBuilder();
-            gbBoth.AppendWildcard();
-            gbBoth.Append(choices);
-            gbBoth.AppendWildcard();
-            rec.LoadGrammar(new Grammar(gbBoth) {{ Name = "wild_both", Weight = 0.75f }});
-
-            // Competing EXACT decoy grammar (NO leading wildcard! A leading wildcard
-            // before "clip that" would swallow "clippy"/"leo" and kill real triggers).
+            // Competing exact suffix decoy grammar prevents "clip that" or "bro clip that"
+            // from triggering multi-word wake phrases like "leo clip that" / "clippy clip that".
             var decoySet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (phraseWords.Length >= 2) {{
                 for (int i = 1; i < phraseWords.Length; i++) {{
                     string suffix = string.Join(" ", phraseWords, i, phraseWords.Length - i);
                     if (!suffix.Equals(phrase, StringComparison.OrdinalIgnoreCase)) {{
                         decoySet.Add(suffix);
+                        decoySet.Add("bro " + suffix);
+                        decoySet.Add("yo " + suffix);
+                        decoySet.Add("please " + suffix);
                     }}
                 }}
             }}
             string[] commonDecoys = new[] {{
-                "clip that", "clip it", "clipped that", "save that",
-                "nice", "bro", "wait", "what", "yeah", "no", "okay", "hello", "lets go"
+                "clip that", "clip it", "clipped that", "save that", "click that"
             }};
             foreach (var d in commonDecoys) {{
                 if (!d.Equals(phrase, StringComparison.OrdinalIgnoreCase)) {{
@@ -210,33 +197,44 @@ public class ClippyVoiceListener {{
                 rec.LoadGrammar(new Grammar(gbDecoy) {{ Name = "decoy", Weight = 0.9f }});
             }}
 
+            // Standalone wildcard garbage sink absorbs everyday Discord/game chatter with
+            // zero extra RAM so SAPI never force-aligns normal sentences onto the wake phrase.
+            var gbGarbage = new GrammarBuilder();
+            gbGarbage.AppendWildcard();
+            rec.LoadGrammar(new Grammar(gbGarbage) {{ Name = "garbage", Weight = 0.85f }});
+
             rec.SpeechRecognized += (s, e) => {{
                 if (e.Result == null || e.Result.Grammar == null) return;
                 string gName = e.Result.Grammar.Name ?? "";
-                if (gName == "decoy") {{
-                    Console.Out.WriteLine("DECOY:" + Math.Round(e.Result.Confidence, 2).ToString("0.00", CultureInfo.InvariantCulture) + ":" + e.Result.Text);
-                    Console.Out.Flush();
+                if (gName == "garbage" || gName == "decoy") {{
                     return;
                 }}
 
                 double conf = Math.Round(e.Result.Confidence, 2);
 
-                // Ensure the first wake word actually had real acoustic confidence (missing
-                // words forced-aligned to silence score < 0.15, whereas accented/OOV wake
-                // words like "clippy" or "leo" score >= 0.22).
+                // Compute confidence over ONLY the actual wake-phrase words, excluding
+                // SAPI's "..." wildcards (which always score 1.0 and otherwise inflate conf).
+                // Wildcards on both sides ("... phrase ...") carry the highest false-positive
+                // risk during normal conversation, so require progressively tighter scores.
+                int wildcardCount = 0;
                 double minWordConf = 1.0;
                 double firstWordConf = 1.0;
+                double wordSum = 0.0;
                 int matchedWords = 0;
-                if (e.Result.Words != null && phraseWords.Length >= 2) {{
+                if (e.Result.Words != null) {{
                     var realWords = new List<RecognizedWordUnit>();
                     foreach (var wu in e.Result.Words) {{
                         string wt = (wu.Text ?? "").Trim();
-                        if (wt.Length > 0 && wt != "...") realWords.Add(wu);
+                        if (wt == "...") {{
+                            wildcardCount++;
+                        }} else if (wt.Length > 0) {{
+                            realWords.Add(wu);
+                        }}
                     }}
                     int startIdx = 0;
                     if (realWords.Count > phraseWords.Length) {{
                         string w0 = (realWords[0].Text ?? "").Trim();
-                        if ((w0.Equals("hey", StringComparison.OrdinalIgnoreCase) || w0.Equals("ok", StringComparison.OrdinalIgnoreCase))
+                        if (w0.Equals("hey", StringComparison.OrdinalIgnoreCase)
                             && !phraseWords[0].Equals(w0, StringComparison.OrdinalIgnoreCase)) {{
                             startIdx = 1;
                         }}
@@ -245,18 +243,39 @@ public class ClippyVoiceListener {{
                         double wc = realWords[i].Confidence;
                         if (matchedWords == 0) firstWordConf = wc;
                         if (wc < minWordConf) minWordConf = wc;
+                        wordSum += wc;
                         matchedWords++;
                     }}
                 }}
 
-                bool wordsValid = phraseWords.Length < 2
-                    || (matchedWords >= phraseWords.Length && firstWordConf >= 0.22 && minWordConf >= 0.18);
+                double avgWordConf = matchedWords > 0 ? (wordSum / matchedWords) : e.Result.Confidence;
+                double reqConf = wildcardCount == 0 ? minConf : (wildcardCount == 1 ? Math.Max(minConf, 0.65) : Math.Max(minConf, 0.70));
+                double reqAvg = wildcardCount == 0 ? minConf : (wildcardCount == 1 ? 0.68 : 0.74);
+                double reqFirst = wildcardCount == 0 ? 0.40 : (wildcardCount == 1 ? 0.50 : 0.55);
+                double reqMin = wildcardCount == 0 ? 0.25 : (wildcardCount == 1 ? 0.35 : 0.45);
 
-                if (e.Result.Confidence >= minConf && wordsValid) {{
-                    Console.Out.WriteLine("TRIGGER:" + conf.ToString("0.00", CultureInfo.InvariantCulture) + ":" + e.Result.Text);
+                bool wordsValid = phraseWords.Length < 2
+                    ? (avgWordConf >= reqAvg)
+                    : (matchedWords >= phraseWords.Length
+                        && avgWordConf >= reqAvg
+                        && firstWordConf >= reqFirst
+                        && minWordConf >= reqMin);
+
+                if (e.Result.Confidence >= reqConf && wordsValid) {{
+                    Console.Out.WriteLine("TRIGGER:" + conf.ToString("0.00", CultureInfo.InvariantCulture)
+                        + ":avg=" + Math.Round(avgWordConf, 2).ToString("0.00", CultureInfo.InvariantCulture)
+                        + ":w0=" + Math.Round(firstWordConf, 2).ToString("0.00", CultureInfo.InvariantCulture)
+                        + ":wmin=" + Math.Round(minWordConf, 2).ToString("0.00", CultureInfo.InvariantCulture)
+                        + ":wild=" + wildcardCount
+                        + ":" + e.Result.Text);
                     Console.Out.Flush();
                 }} else {{
-                    Console.Out.WriteLine("LOW:" + conf.ToString("0.00", CultureInfo.InvariantCulture) + ":w0=" + Math.Round(firstWordConf, 2).ToString("0.00", CultureInfo.InvariantCulture) + ":wmin=" + Math.Round(minWordConf, 2).ToString("0.00", CultureInfo.InvariantCulture) + ":" + e.Result.Text);
+                    Console.Out.WriteLine("LOW:" + conf.ToString("0.00", CultureInfo.InvariantCulture)
+                        + ":avg=" + Math.Round(avgWordConf, 2).ToString("0.00", CultureInfo.InvariantCulture)
+                        + ":w0=" + Math.Round(firstWordConf, 2).ToString("0.00", CultureInfo.InvariantCulture)
+                        + ":wmin=" + Math.Round(minWordConf, 2).ToString("0.00", CultureInfo.InvariantCulture)
+                        + ":wild=" + wildcardCount
+                        + ":" + e.Result.Text);
                     Console.Out.Flush();
                 }}
             }};

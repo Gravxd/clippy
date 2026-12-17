@@ -16,7 +16,7 @@ use clippy_core::media::{
     copy_file_to_clipboard, export_clip_audio as core_export_clip_audio,
     export_clip_gif as core_export_clip_gif, export_edited_clip,
     extract_bookmark_clip as core_extract_bookmark_clip, extract_isolated_audio_tracks,
-    generate_filmstrip, generate_track_waveforms, generate_waveform_peaks,
+    generate_filmstrip, generate_thumbnail_at, generate_track_waveforms, generate_waveform_peaks,
     grab_clip_frame as core_grab_clip_frame, import_external_clip as core_import_external_clip,
     play_save_sound, prepare_custom_save_sound as core_prepare_custom_save_sound, stitch_clips,
     AudioExportOptions, ExportOptions, ExportResult, ExtractedTrackFile, GifExportOptions,
@@ -344,10 +344,80 @@ fn list_clips() -> Result<Vec<ClipRecord>, String> {
 }
 
 #[tauri::command]
-fn save_clip_edits(clip_id: String, edits: ClipEdits) -> Result<(), String> {
-    let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
-    db.save_clip_edits(&clip_id, &edits)
-        .map_err(|e| e.to_string())
+async fn save_clip_edits(clip_id: String, edits: ClipEdits) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+        let existing = db.get_clip(&clip_id).map_err(|e| e.to_string())?;
+        db.save_clip_edits(&clip_id, &edits)
+            .map_err(|e| e.to_string())?;
+
+        // Regenerate thumbnail at the new trim start so the library card reflects trimmed clips
+        if let Some(clip) = existing {
+            let safe_id = !clip.id.is_empty()
+                && clip
+                    .id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            let prev_start = if clip.edits.trim_start.is_finite() {
+                clip.edits.trim_start.max(0.0)
+            } else {
+                0.0
+            };
+            let next_start = if edits.trim_start.is_finite() {
+                edits.trim_start.max(0.0)
+            } else {
+                0.0
+            };
+            let thumb_missing = clip
+                .thumbnail_path
+                .as_deref()
+                .map(|p| !PathBuf::from(p).exists())
+                .unwrap_or(true);
+            if safe_id && ((next_start - prev_start).abs() > 0.05 || thumb_missing) {
+                let thumb_ts = if next_start > 0.05 {
+                    next_start.min((clip.duration_secs - 0.1).max(0.0))
+                } else {
+                    0.5_f64.min((clip.duration_secs - 0.1).max(0.0))
+                };
+                let thumbs_dir = AppConfig::cache_dir().join("thumbs");
+                let out_jpg = if next_start > 0.05 {
+                    let ms = (next_start * 1000.0).round() as u64;
+                    thumbs_dir.join(format!("{}_t{ms}.jpg", clip.id))
+                } else {
+                    thumbs_dir.join(format!("{}.jpg", clip.id))
+                };
+                if let Ok(new_thumb) =
+                    generate_thumbnail_at(&PathBuf::from(&clip.file_path), &out_jpg, thumb_ts)
+                {
+                    let new_str = new_thumb.to_string_lossy().to_string();
+                    if let Some(old_thumb) = clip.thumbnail_path.as_deref() {
+                        if old_thumb != new_str {
+                            if let (Ok(canon_dir), Ok(canon_old)) =
+                                (std::fs::canonicalize(&thumbs_dir), std::fs::canonicalize(old_thumb))
+                            {
+                                let is_img = canon_old
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .map(|e| {
+                                        e.eq_ignore_ascii_case("jpg")
+                                            || e.eq_ignore_ascii_case("jpeg")
+                                            || e.eq_ignore_ascii_case("png")
+                                    })
+                                    .unwrap_or(false);
+                                if is_img && canon_old.starts_with(&canon_dir) {
+                                    let _ = std::fs::remove_file(&canon_old);
+                                }
+                            }
+                        }
+                    }
+                    let _ = db.update_clip_thumbnail(&clip.id, &new_str);
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

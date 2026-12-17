@@ -271,6 +271,14 @@ impl ClippyDb {
         Ok(())
     }
 
+    pub fn update_clip_thumbnail(&self, id: &str, thumbnail_path: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE clips SET thumbnail_path = ?1 WHERE id = ?2",
+            params![thumbnail_path, id],
+        )?;
+        Ok(())
+    }
+
     pub fn set_favorite(&self, id: &str, favorite: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE clips SET favorite = ?1 WHERE id = ?2",
