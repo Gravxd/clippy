@@ -30,29 +30,32 @@ pub trait VideoEncoder: Send {
 #[cfg(windows)]
 pub mod mf_hardware {
     use super::*;
-    use windows::core::{Interface, GUID};
+    use std::sync::{Arc, Once};
+    use std::time::{Duration, Instant};
+    use windows::core::{Interface, GUID, VARIANT};
     use windows::Win32::Graphics::Direct3D11::ID3D11Device;
-    use windows::Win32::Graphics::Dxgi::IDXGISurface;
+    use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
     use windows::Win32::Media::MediaFoundation::{
-        IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType,
-        IMFSample, IMFShutdown, IMFTransform, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
-        MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFStartup, MFTEnumEx,
-        METransformHaveOutput, METransformNeedInput, MFT_CATEGORY_VIDEO_ENCODER,
-        MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-        MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH,
-        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-        MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-        MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-        MFT_REGISTER_TYPE_INFO, MFMediaType_Video, MFSampleExtension_CleanPoint,
-        MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-        MFVideoInterlace_Progressive, MF_E_NO_EVENTS_AVAILABLE,
-        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
-        MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-        MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-        MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-        MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+        eAVEncCommonRateControlMode_UnconstrainedVBR, ICodecAPI, IMFActivate, IMFDXGIDeviceManager,
+        IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown, IMFTransform,
+        MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
+        MFCreateMemoryBuffer, MFCreateSample, MFStartup, MFTEnumEx,
+        CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonRateControlMode,
+        CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, METransformHaveOutput,
+        METransformNeedInput, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT,
+        MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
+        MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+        MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFMediaType_Video,
+        MFSampleExtension_CleanPoint, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+        MFVideoInterlace_Progressive, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
+        MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
+        MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
+        MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+        MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
+        MF_VERSION,
     };
-    use std::sync::Once;
     use windows::Win32::System::Com::CoTaskMemFree;
 
     const MF_STARTUP_FULL: u32 = 0;
@@ -221,19 +224,67 @@ pub mod mf_hardware {
                 }
 
                 let activates = std::slice::from_raw_parts(activate_ptr, count as usize);
-                // Prefer NVIDIA NVENC if present
+                // Match hardware encoder vendor to the active D3D11 capture adapter (avoids hybrid-GPU mismatch)
+                let adapter_vendor: Option<&'static str> = device
+                    .cast::<IDXGIDevice>()
+                    .ok()
+                    .and_then(|dxgi| dxgi.GetAdapter().ok())
+                    .and_then(|ad| ad.GetDesc().ok())
+                    .and_then(|desc| {
+                        let nul = desc
+                            .Description
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(desc.Description.len());
+                        let name = String::from_utf16_lossy(&desc.Description[..nul]).to_lowercase();
+                        if name.contains("nvidia") {
+                            Some("nvidia")
+                        } else if name.contains("amd") || name.contains("radeon") {
+                            Some("amd")
+                        } else if name.contains("intel") {
+                            Some("intel")
+                        } else {
+                            None
+                        }
+                    });
+
                 let mut chosen_idx = 0usize;
                 let mut chosen_name = "Hardware GPU Encoder".to_string();
+                let mut matched_adapter = false;
                 for (i, act_opt) in activates.iter().enumerate() {
                     if let Some(act) = act_opt {
                         let name = read_friendly_name(act).unwrap_or_default();
+                        let lower = name.to_lowercase();
                         if i == 0 && !name.is_empty() {
                             chosen_name = name.clone();
                         }
-                        if name.to_lowercase().contains("nvidia") {
+                        if let Some(vendor) = adapter_vendor {
+                            let hit = (vendor == "nvidia" && lower.contains("nvidia"))
+                                || (vendor == "amd" && (lower.contains("amd") || lower.contains("radeon")))
+                                || (vendor == "intel" && lower.contains("intel"));
+                            if hit {
+                                chosen_idx = i;
+                                chosen_name = name;
+                                matched_adapter = true;
+                                break;
+                            }
+                        } else if lower.contains("nvidia") {
                             chosen_idx = i;
                             chosen_name = name;
                             break;
+                        }
+                    }
+                }
+                if !matched_adapter && adapter_vendor.is_some() {
+                    // Fallback to NVIDIA if present when adapter-specific MFT was not listed
+                    for (i, act_opt) in activates.iter().enumerate() {
+                        if let Some(act) = act_opt {
+                            let name = read_friendly_name(act).unwrap_or_default();
+                            if name.to_lowercase().contains("nvidia") {
+                                chosen_idx = i;
+                                chosen_name = name;
+                                break;
+                            }
                         }
                     }
                 }
@@ -297,6 +348,25 @@ pub mod mf_hardware {
                 let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, 1);
                 let _ = in_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, 2);
                 mft.SetInputType(0, &in_type, 0)?;
+
+                // Explicitly tune hardware MFT via ICodecAPI (best-effort across NVENC/AMF/QSV):
+                // - Low latency mode (minimizes encode pipeline delay)
+                // - Unconstrained VBR (respects target bitrate without sudden CBR blocking)
+                // - Fixed 1-second GOP (tight keyframe spacing for accurate clip start boundaries)
+                // - Zero B-frames (eliminates reorder latency & guarantees PTS == DTS)
+                if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
+                    let v_low_lat = VARIANT::from(true);
+                    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonLowLatency, &v_low_lat);
+
+                    let v_rc = VARIANT::from(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32);
+                    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc);
+
+                    let v_gop = VARIANT::from(cfg.fps.max(1));
+                    let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
+
+                    let v_bframes = VARIANT::from(0u32);
+                    let _ = codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v_bframes);
+                }
 
                 let out_info = mft.GetOutputStreamInfo(0)?;
                 let mft_provides_samples =
@@ -386,21 +456,19 @@ pub mod mf_hardware {
 
                 if let Some(ev_gen) = self.event_gen.clone() {
                     // Async hardware MFT (NVIDIA NVENC / AMD AMF / Intel QSV):
-                    // Drain pending events; feed input when NeedInput is signaled, collect output on HaveOutput.
+                    // Poll with a bounded watchdog deadline instead of blocking GetEvent(0)
+                    // so a GPU TDR / driver stall can NEVER deadlock the capture thread or daemon.
                     let mut submitted = false;
-                    for _ in 0..16 {
+                    let deadline = Instant::now() + Duration::from_millis(1500);
+                    let mut spins = 0usize;
+                    loop {
                         if !submitted && self.pending_inputs > 0 {
                             if self.mft.ProcessInput(0, &sample, 0).is_ok() {
                                 self.pending_inputs -= 1;
                                 submitted = true;
                             }
                         }
-                        let flags = if submitted {
-                            MF_EVENT_FLAG_NO_WAIT
-                        } else {
-                            windows::Win32::Media::MediaFoundation::MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)
-                        };
-                        match ev_gen.GetEvent(flags) {
+                        match ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
                             Ok(event) => {
                                 let et = event.GetType().unwrap_or(0);
                                 if et == METransformNeedInput.0 as u32 {
@@ -418,9 +486,26 @@ pub mod mf_hardware {
                                         packets.push(pkt);
                                     }
                                 }
+                                spins += 1;
+                                if spins >= 32 && submitted {
+                                    break;
+                                }
                             }
-                            Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
-                            Err(_) => break,
+                            Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                                if submitted {
+                                    break;
+                                }
+                                if Instant::now() >= deadline {
+                                    bail!("hardware encoder timed out waiting for NeedInput (GPU stall or reset)");
+                                }
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(e) => {
+                                if !submitted {
+                                    bail!("hardware encoder event error: {e}");
+                                }
+                                break;
+                            }
                         }
                     }
                     return Ok(packets);
@@ -475,9 +560,9 @@ pub mod mf_hardware {
                                 let mut cur_len = 0u32;
                                 if buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() {
                                     let pkt = if cur_len > 0 && !ptr.is_null() {
-                                        let data =
-                                            std::slice::from_raw_parts(ptr, cur_len as usize)
-                                                .to_vec();
+                                        let data: Arc<[u8]> = Arc::from(
+                                            std::slice::from_raw_parts(ptr, cur_len as usize),
+                                        );
                                         let is_keyframe = clean_point
                                             || contains_keyframe_nal(&data, self.codec);
                                         Some(EncodedVideoPacket {

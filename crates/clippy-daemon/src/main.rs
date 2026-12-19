@@ -6,6 +6,7 @@ mod capture;
 mod discord_rpc;
 mod encoder;
 mod game_detect;
+mod game_events;
 mod gamepad;
 mod hdr;
 mod hotkeys;
@@ -17,27 +18,34 @@ use anyhow::Result;
 use audio::{start_multi_track_audio, MultiTrackAudioHandle};
 use buffer::{
     collect_crashed_session_dirs, mux_disk_session_to_clip, recover_crashed_sessions,
-    save_snapshot_to_clip, DiskSessionMeta, FinalizedDiskSession, ReplayBuffer,
+    save_snapshot_to_clip, ClipExtras, DiskSessionMeta, FinalizedDiskSession, ReplayBuffer,
 };
 use capture::{
     monitor_handle_for_display, monitor_handle_for_window, start_wgc_capture, CaptureSessionHandle,
-    WgcTarget,
+    CaptureTelemetry, WgcTarget,
 };
 use discord_rpc::DiscordRpcHandle;
 use chrono::Local;
-use clippy_core::config::{AppConfig, CaptureMode, Codec};
+use clippy_core::config::{AppConfig, CaptureMode, Codec, GameEventAction};
 use clippy_core::db::{ClippyDb, ScreenshotRecord};
-use clippy_core::ipc::{CaptureTargetOverride, DaemonCommand, DaemonStatus, DAEMON_IPC_ADDR};
+use clippy_core::ipc::{
+    CaptureTargetOverride, DaemonCommand, DaemonStatus, DAEMON_IPC_ADDR, IPC_TOKEN_HEADER,
+};
 use clippy_core::media::save_bgra_png;
 use crossbeam_channel::unbounded;
 use game_detect::{
     detect_best_game_target, find_comms_root_pid, find_root_pids_for_apps,
     list_running_game_names, list_running_process_names,
 };
+use game_events::{
+    action_label, bookmark_note, clip_delay, clip_extras, is_cfx_nui_origin, is_fivem_game_process,
+    parse_event, record_status, status_shows_fivem, AcceptedGameEvent, EventLimiter,
+    PendingEventClip, MAX_BODY_BYTES,
+};
 use gamepad::spawn_gamepad_thread;
 use hotkeys::{spawn_hotkey_thread, HotkeyAction};
 use notify::{
-    play_clip_saved_chime, show_clip_saved_toast, show_overlay_toast, spawn_recording_indicator,
+    play_clip_saved_chime, show_overlay_toast, show_progress_toast, spawn_recording_indicator,
     RecordingIndicatorHandle,
 };
 use uuid::Uuid;
@@ -45,7 +53,7 @@ use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tiny_http::{Header, Method, Response, Server};
+use tiny_http::{Header, Method, Request, Response, Server};
 use tracing::{error, info, warn};
 use tray::{create_tray, launch_ui_executable, TrayAction};
 use voice_trigger::{sanitize_voice_phrase, start_voice_trigger, VoiceTriggerHandle};
@@ -53,6 +61,7 @@ use voice_trigger::{sanitize_voice_phrase, start_voice_trigger, VoiceTriggerHand
 struct SharedState {
     config: AppConfig,
     status: DaemonStatus,
+    capture_telemetry: Option<Arc<CaptureTelemetry>>,
     output_width: u32,
     output_height: u32,
     active_codec: Codec,
@@ -110,69 +119,280 @@ fn spawn_disk_session_save(
         }
     }
 
-    if is_final {
-        if cfg.capture.save_sound {
-            play_clip_saved_chime(
-                cfg.capture.save_sound_volume,
-                cfg.capture.save_sound_custom_path.as_deref(),
-            );
-        }
-        if cfg.capture.show_clip_notification {
-            let dur_label = if dur >= 60 {
-                format!("{}m {}s", dur / 60, dur % 60)
-            } else {
-                format!("{dur}s")
-            };
-            let title = if part.is_some() {
-                "Session Saved"
-            } else {
-                "Recording Saved"
-            };
-            let detail = match part {
-                Some(p) if p > 1 => format!("{game} · Part {p} ({dur_label})"),
-                _ => format!("{game} · {dur_label}"),
-            };
-            show_overlay_toast(title.to_string(), detail, cfg.capture.toast_position);
-        }
-    }
+    let dur_label = if dur >= 3600 {
+        format!("{}h {}m", dur / 3600, (dur % 3600) / 60)
+    } else if dur >= 60 {
+        format!("{}m {}s", dur / 60, dur % 60)
+    } else {
+        format!("{dur}s")
+    };
+    let saved_title = if part.is_some() {
+        "Session Saved"
+    } else {
+        "Recording Saved"
+    };
+    let saving_title = if part.is_some() {
+        "Saving Session..."
+    } else {
+        "Saving Recording..."
+    };
+    let detail = match part {
+        Some(p) if p > 1 => format!("{game} · Part {p} ({dur_label})"),
+        _ => format!("{game} · {dur_label}"),
+    };
+
+    let toast = if is_final && cfg.capture.show_clip_notification {
+        Some(show_progress_toast(
+            saving_title.to_string(),
+            detail.clone(),
+            cfg.capture.toast_position,
+        ))
+    } else {
+        None
+    };
 
     std::thread::spawn(move || match mux_disk_session_to_clip(finalized, &cfg, false) {
         Ok(rec) => {
-            let mut s = shared.lock();
-            s.status.last_clip_id = Some(rec.id);
-            s.status.last_clip_at = Some(rec.created_at);
-            s.status.last_error = None;
+            {
+                let mut s = shared.lock();
+                s.status.last_clip_id = Some(rec.id);
+                s.status.last_clip_at = Some(rec.created_at);
+                s.status.last_error = None;
+            }
+            if is_final && cfg.capture.save_sound {
+                play_clip_saved_chime(
+                    cfg.capture.save_sound_volume,
+                    cfg.capture.save_sound_custom_path.as_deref(),
+                );
+            }
+            if let Some(t) = toast {
+                t.finish_saved(saved_title.to_string(), detail);
+            }
             info!("saved disk recording for {game}");
         }
         Err(e) => {
             error!("failed saving disk recording: {e}");
             shared.lock().status.last_error = Some(e.to_string());
+            if let Some(t) = toast {
+                t.finish_error(
+                    "Recording Save Failed".to_string(),
+                    "Check storage space or Clippy logs.".to_string(),
+                );
+            }
         }
     })
 }
 
-fn is_allowed_local_ipc_request(headers: &[Header]) -> bool {
-    for h in headers {
-        if h.field.equiv("Origin") {
-            return false;
+const GAME_EVENTS_PATH: &str = "/events/game";
+
+#[derive(Debug, PartialEq, Eq)]
+enum IpcGate {
+    Local,
+    GameEvents(String),
+    Forbidden,
+}
+
+fn is_local_host(host: &str) -> bool {
+    let host = host.trim();
+    host.eq_ignore_ascii_case(DAEMON_IPC_ADDR)
+        || host.eq_ignore_ascii_case("localhost:47821")
+        || host.eq_ignore_ascii_case("[::1]:47821")
+}
+
+/// DNS-rebinding guard: every Host header present must name the loopback listener.
+fn host_is_local(headers: &[Header]) -> bool {
+    headers
+        .iter()
+        .filter(|h| h.field.equiv("Host"))
+        .all(|h| is_local_host(h.value.as_str()))
+}
+
+fn origin_header(headers: &[Header]) -> Option<&str> {
+    headers
+        .iter()
+        .find(|h| h.field.equiv("Origin"))
+        .map(|h| h.value.as_str().trim())
+}
+
+/// Browser content may only reach `/events/game`, and only from a FiveM NUI page.
+/// Every other route rejects any request that carries an Origin header.
+fn ipc_gate(path: &str, headers: &[Header]) -> IpcGate {
+    if !host_is_local(headers) {
+        return IpcGate::Forbidden;
+    }
+    let has_host = headers.iter().any(|h| h.field.equiv("Host"));
+    match (path == GAME_EVENTS_PATH, origin_header(headers)) {
+        (true, Some(origin)) if has_host && is_cfx_nui_origin(origin) => {
+            IpcGate::GameEvents(origin.to_string())
         }
-        if h.field.equiv("Host") {
-            let host = h.value.as_str().trim();
-            let valid = host.eq_ignore_ascii_case(DAEMON_IPC_ADDR)
-                || host.eq_ignore_ascii_case("localhost:47821")
-                || host.eq_ignore_ascii_case("[::1]:47821");
-            if !valid {
-                return false;
+        (false, None) => IpcGate::Local,
+        _ => IpcGate::Forbidden,
+    }
+}
+
+fn has_valid_ipc_token(headers: &[Header], expected: &str) -> bool {
+    for h in headers {
+        if h.field.equiv(IPC_TOKEN_HEADER) {
+            return h.value.as_str().trim() == expected;
+        }
+    }
+    false
+}
+
+fn command_requires_auth(cmd: &DaemonCommand) -> bool {
+    matches!(
+        cmd,
+        DaemonCommand::Shutdown
+            | DaemonCommand::ReloadConfig
+            | DaemonCommand::SetCaptureOverride { .. }
+    )
+}
+
+struct GameEventGate {
+    limiter: EventLimiter,
+    fivem_checked: Option<(Instant, bool)>,
+}
+
+impl GameEventGate {
+    fn new() -> Self {
+        Self {
+            limiter: EventLimiter::new(Instant::now()),
+            fivem_checked: None,
+        }
+    }
+
+    /// Process-list fallback for when capture is not following FiveM, cached for 5 s.
+    fn fivem_running(&mut self, now: Instant) -> bool {
+        if let Some((at, running)) = self.fivem_checked {
+            if now.saturating_duration_since(at) < Duration::from_secs(5) {
+                return running;
+            }
+        }
+        let running = list_running_process_names()
+            .iter()
+            .any(|p| is_fivem_game_process(p));
+        self.fivem_checked = Some((now, running));
+        running
+    }
+}
+
+fn respond_game_event(req: Request, origin: &str, status: u16, body: &str) {
+    let mut res = Response::from_string(body).with_status_code(status);
+    let headers: [(&[u8], &[u8]); 4] = [
+        (b"Access-Control-Allow-Origin", origin.as_bytes()),
+        (b"Vary", b"Origin"),
+        (b"Content-Type", b"application/json"),
+        (b"Access-Control-Allow-Private-Network", b"true"),
+    ];
+    for (k, v) in headers {
+        if let Ok(h) = Header::from_bytes(k, v) {
+            res.add_header(h);
+        }
+    }
+    if status == 204 {
+        let preflight: [(&[u8], &[u8]); 3] = [
+            (b"Access-Control-Allow-Methods", b"POST"),
+            (b"Access-Control-Allow-Headers", b"Content-Type"),
+            (b"Access-Control-Max-Age", b"600"),
+        ];
+        for (k, v) in preflight {
+            if let Ok(h) = Header::from_bytes(k, v) {
+                res.add_header(h);
             }
         }
     }
-    true
+    let _ = req.respond(res);
+}
+
+fn handle_game_event(
+    mut req: Request,
+    origin: &str,
+    gate: &mut GameEventGate,
+    state: &Mutex<SharedState>,
+    ev_tx: &crossbeam_channel::Sender<AcceptedGameEvent>,
+) {
+    match req.method() {
+        Method::Options => return respond_game_event(req, origin, 204, ""),
+        Method::Post => {}
+        _ => return respond_game_event(req, origin, 405, r#"{"error":"method"}"#),
+    }
+
+    let (settings, fivem_in_status, recording) = {
+        let s = state.lock();
+        (
+            s.config.game_events.clone(),
+            status_shows_fivem(&s.status),
+            s.status.capturing && !s.status.paused,
+        )
+    };
+    if !settings.enabled {
+        return respond_game_event(req, origin, 403, r#"{"enabled":false}"#);
+    }
+
+    let mut body = Vec::with_capacity(512);
+    let mut limited = std::io::Read::take(req.as_reader(), MAX_BODY_BYTES as u64 + 1);
+    if std::io::Read::read_to_end(&mut limited, &mut body).is_err() {
+        return respond_game_event(req, origin, 400, r#"{"error":"invalid"}"#);
+    }
+    if body.len() > MAX_BODY_BYTES {
+        return respond_game_event(req, origin, 413, r#"{"error":"too_large"}"#);
+    }
+    let Some(ev) = parse_event(&body) else {
+        return respond_game_event(req, origin, 400, r#"{"error":"invalid"}"#);
+    };
+
+    let now = Instant::now();
+    if !fivem_in_status && !gate.fivem_running(now) {
+        return respond_game_event(req, origin, 409, r#"{"error":"game_not_running"}"#);
+    }
+    if !settings.server_allowed(&ev.server_name, &ev.server_endpoint) {
+        return respond_game_event(req, origin, 403, r#"{"enabled":false}"#);
+    }
+    if !gate.limiter.admit(&ev.event, now) {
+        return respond_game_event(req, origin, 429, r#"{"error":"rate_limited"}"#);
+    }
+
+    let mut action = if recording {
+        settings.action_for(&ev.event)
+    } else {
+        GameEventAction::Off
+    };
+    let mut new_clip = false;
+    if action == GameEventAction::Clip {
+        match gate.limiter.clip(
+            now,
+            clip_delay(&settings),
+            settings.max_event_clips_per_hour,
+        ) {
+            Some(is_new) => new_clip = is_new,
+            None => action = GameEventAction::Bookmark,
+        }
+    }
+
+    record_status(&mut state.lock().status, &ev, action);
+    if action != GameEventAction::Off {
+        let _ = ev_tx.send(AcceptedGameEvent {
+            note: bookmark_note(&ev, &settings),
+            event: ev,
+            action,
+            new_clip,
+            received_at: now,
+        });
+    }
+    respond_game_event(
+        req,
+        origin,
+        202,
+        &format!(r#"{{"accepted":true,"action":"{}"}}"#, action_label(action)),
+    );
 }
 
 fn spawn_ipc_server(
     state: Arc<Mutex<SharedState>>,
     buffer: ReplayBuffer,
     cmd_tx: crossbeam_channel::Sender<DaemonCommand>,
+    ev_tx: crossbeam_channel::Sender<AcceptedGameEvent>,
+    ipc_token: String,
     shutdown: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
@@ -186,18 +406,27 @@ fn spawn_ipc_server(
         info!("daemon IPC listening on http://{DAEMON_IPC_ADDR}");
 
         let json_header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+        let mut game_gate = GameEventGate::new();
 
         while !shutdown.load(Ordering::Relaxed) {
             let Ok(Some(mut req)) = server.recv_timeout(Duration::from_millis(200)) else {
                 continue;
             };
 
-            if !is_allowed_local_ipc_request(req.headers()) {
-                let _ = req.respond(Response::from_string("forbidden").with_status_code(403));
-                continue;
+            let url = req.url().to_string();
+            let path = url.split('?').next().unwrap_or_default();
+            match ipc_gate(path, req.headers()) {
+                IpcGate::Local => {}
+                IpcGate::GameEvents(origin) => {
+                    handle_game_event(req, &origin, &mut game_gate, &state, &ev_tx);
+                    continue;
+                }
+                IpcGate::Forbidden => {
+                    let _ = req.respond(Response::from_string("forbidden").with_status_code(403));
+                    continue;
+                }
             }
 
-            let url = req.url().to_string();
             let method = req.method().clone();
 
             match (method, url.as_str()) {
@@ -209,22 +438,40 @@ fn spawn_ipc_server(
                 (Method::Get, "/status") => {
                     let (secs, mb) = buffer.stats();
                     let long_rec = buffer.is_long_recording();
-                    let mut st = state.lock().status.clone();
+                    let (mut st, tel) = {
+                        let s = state.lock();
+                        (s.status.clone(), s.capture_telemetry.clone())
+                    };
                     st.buffer_seconds_filled = secs;
                     st.buffer_ram_mb = mb;
                     st.long_recording = long_rec.is_some();
                     st.long_recording_secs = long_rec.unwrap_or(0.0);
+                    if let Some(t) = tel {
+                        st.dropped_frames = t.dropped_frames.load(Ordering::Relaxed);
+                        let avg_us = t.encoder_avg_us.load(Ordering::Relaxed);
+                        st.encoder_avg_ms = (avg_us as f32 / 100.0).round() / 10.0;
+                        st.capture_warning = t.warning.lock().clone();
+                    }
                     let body = serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string());
                     let _ = req.respond(
                         Response::from_string(body).with_header(json_header.clone()),
                     );
                 }
                 (Method::Post, "/command") => {
+                    let authed = has_valid_ipc_token(req.headers(), &ipc_token);
                     let mut raw = String::new();
                     let mut limited = std::io::Read::take(req.as_reader(), 8 * 1024);
                     let _ = std::io::Read::read_to_string(&mut limited, &mut raw);
                     match serde_json::from_str::<DaemonCommand>(&raw) {
                         Ok(cmd) => {
+                            if command_requires_auth(&cmd) && !authed {
+                                let _ = req.respond(
+                                    Response::from_string(r#"{"error":"unauthorized"}"#)
+                                        .with_status_code(401)
+                                        .with_header(json_header.clone()),
+                                );
+                                continue;
+                            }
                             let _ = cmd_tx.send(cmd);
                             let _ = req.respond(
                                 Response::from_string(r#"{"accepted":true}"#)
@@ -242,6 +489,121 @@ fn spawn_ipc_server(
                 }
                 _ => {
                     let _ = req.respond(Response::from_string("not found").with_status_code(404));
+                }
+            }
+        }
+    });
+}
+
+/// Saves the replay buffer as a clip on a worker thread, with the usual chime and toast.
+fn save_replay_clip(shared: &Arc<Mutex<SharedState>>, buffer: &ReplayBuffer, extras: ClipExtras) {
+    let (cfg, game, proc_name, w, h, active_codec) = {
+        let s = shared.lock();
+        (
+            s.config.clone(),
+            s.status
+                .active_game
+                .clone()
+                .unwrap_or_else(|| "Desktop".to_string()),
+            s.status
+                .active_process
+                .clone()
+                .unwrap_or_else(|| "desktop".to_string()),
+            s.output_width,
+            s.output_height,
+            s.active_codec,
+        )
+    };
+    let eff_cap = cfg.effective_capture_for_target(&proc_name, &game);
+    if !buffer.has_ready_clip() {
+        warn!("SaveClip requested, but replay buffer has no keyframe yet");
+        if cfg.capture.show_clip_notification {
+            show_overlay_toast(
+                "Replay Buffer Starting".to_string(),
+                "Try again in a moment once frames fill.".to_string(),
+                cfg.capture.toast_position,
+            );
+        }
+        return;
+    }
+
+    // Launch the live-morphing toast immediately (~10ms from keypress) before PCM snapshot + FFmpeg muxing
+    let toast = if cfg.capture.show_clip_notification {
+        let target_dur = eff_cap.replay_duration_secs;
+        let initial_dur = if target_dur >= 60 && target_dur % 60 == 0 {
+            format!("{}m", target_dur / 60)
+        } else {
+            format!("{target_dur}s")
+        };
+        Some(show_progress_toast(
+            "Saving Clip...".to_string(),
+            format!("{game} · {initial_dur}"),
+            cfg.capture.toast_position,
+        ))
+    } else {
+        None
+    };
+
+    let buf_c = buffer.clone();
+    let shared_c = shared.clone();
+    std::thread::spawn(move || {
+        let Some(snapshot) = buf_c.snapshot(eff_cap.replay_duration_secs) else {
+            if let Some(t) = toast {
+                t.finish_error(
+                    "Replay Buffer Starting".to_string(),
+                    "Try again in a moment once frames fill.".to_string(),
+                );
+            }
+            return;
+        };
+
+        let dur_secs = snapshot.duration_secs.round().max(1.0) as u32;
+        let dur_label = if dur_secs >= 60 && dur_secs % 60 == 0 {
+            format!("{}m", dur_secs / 60)
+        } else if dur_secs >= 60 {
+            format!("{}m {}s", dur_secs / 60, dur_secs % 60)
+        } else {
+            format!("{dur_secs}s")
+        };
+        let subtitle = format!("{game} · {dur_label}");
+
+        match save_snapshot_to_clip(
+            snapshot,
+            &cfg,
+            &game,
+            &proc_name,
+            w,
+            h,
+            eff_cap.fps,
+            active_codec,
+            "clip",
+            &extras,
+        ) {
+            Ok(rec) => {
+                {
+                    let mut s = shared_c.lock();
+                    s.status.last_clip_id = Some(rec.id);
+                    s.status.last_clip_at = Some(rec.created_at);
+                    s.status.last_error = None;
+                }
+                if cfg.capture.save_sound {
+                    play_clip_saved_chime(
+                        cfg.capture.save_sound_volume,
+                        cfg.capture.save_sound_custom_path.as_deref(),
+                    );
+                }
+                if let Some(t) = toast {
+                    t.finish_saved("Clip Saved".to_string(), subtitle);
+                }
+            }
+            Err(e) => {
+                error!("failed saving clip: {e}");
+                shared_c.lock().status.last_error = Some(e.to_string());
+                if let Some(t) = toast {
+                    t.finish_error(
+                        "Clip Save Failed".to_string(),
+                        "Check storage space or Clippy logs.".to_string(),
+                    );
                 }
             }
         }
@@ -309,16 +671,26 @@ fn main() -> Result<()> {
             mic_muted: config.audio.mic_muted,
             ..Default::default()
         },
-        output_width: config.capture.resolution.dimensions().map(|d| d.0).unwrap_or(1280),
-        output_height: config.capture.resolution.dimensions().map(|d| d.1).unwrap_or(720),
+        capture_telemetry: None,
+        output_width: config.capture.resolution.dimensions().map(|d| d.0).unwrap_or(1920),
+        output_height: config.capture.resolution.dimensions().map(|d| d.1).unwrap_or(1080),
         active_codec: config.capture.codec,
     }));
 
+    let ipc_token = AppConfig::read_or_create_ipc_token();
     let (cmd_tx, cmd_rx) = unbounded::<DaemonCommand>();
     let (hk_tx, hk_rx) = unbounded::<HotkeyAction>();
     let (tray_tx, tray_rx) = unbounded::<TrayAction>();
+    let (ev_tx, ev_rx) = unbounded::<AcceptedGameEvent>();
 
-    spawn_ipc_server(shared.clone(), buffer.clone(), cmd_tx.clone(), shutdown.clone());
+    spawn_ipc_server(
+        shared.clone(),
+        buffer.clone(),
+        cmd_tx.clone(),
+        ev_tx,
+        ipc_token,
+        shutdown.clone(),
+    );
 
     let mut hk_stop = Arc::new(AtomicBool::new(false));
     let mut hk_handle = spawn_hotkey_thread(config.hotkeys.clone(), hk_tx.clone(), hk_stop.clone());
@@ -355,8 +727,15 @@ fn main() -> Result<()> {
     let mut current_excluded_pids: Vec<u32> = Vec::new();
 
     let mut last_scan = Instant::now() - Duration::from_secs(10);
+    let mut last_save_clip = Instant::now() - Duration::from_secs(10);
+    let mut pending_event_clip: Option<PendingEventClip> = None;
 
-    info!("Clippy daemon started (720p60 / 30s default replay buffer ready)");
+    info!(
+        "Clippy daemon started ({} @ {}fps / {}s replay buffer ready)",
+        config.capture.resolution.label(),
+        config.capture.fps,
+        config.capture.replay_duration_secs
+    );
 
     while !shutdown.load(Ordering::Relaxed) {
         // Pump Win32 tray events on main thread
@@ -401,67 +780,12 @@ fn main() -> Result<()> {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 DaemonCommand::SaveClip => {
-                    let (cfg, game, proc_name, w, h, active_codec) = {
-                        let s = shared.lock();
-                        (
-                            s.config.clone(),
-                            s.status
-                                .active_game
-                                .clone()
-                                .unwrap_or_else(|| "Desktop".to_string()),
-                            s.status
-                                .active_process
-                                .clone()
-                                .unwrap_or_else(|| "desktop".to_string()),
-                            s.output_width,
-                            s.output_height,
-                            s.active_codec,
-                        )
-                    };
-                    let eff_cap = cfg.effective_capture_for_target(&proc_name, &game);
-                    if let Some(snapshot) = buffer.snapshot(eff_cap.replay_duration_secs) {
-                        if cfg.capture.save_sound {
-                            play_clip_saved_chime(
-                cfg.capture.save_sound_volume,
-                cfg.capture.save_sound_custom_path.as_deref(),
-            );
-                        }
-                        if cfg.capture.show_clip_notification {
-                            show_clip_saved_toast(
-                                game.clone(),
-                                eff_cap.replay_duration_secs,
-                                cfg.capture.toast_position,
-                            );
-                        }
-                        let shared_c = shared.clone();
-                        std::thread::spawn(move || {
-                            match save_snapshot_to_clip(
-                                snapshot,
-                                &cfg,
-                                &game,
-                                &proc_name,
-                                w,
-                                h,
-                                eff_cap.fps,
-                                active_codec,
-                                "clip",
-                                None,
-                            ) {
-                                Ok(rec) => {
-                                    let mut s = shared_c.lock();
-                                    s.status.last_clip_id = Some(rec.id);
-                                    s.status.last_clip_at = Some(rec.created_at);
-                                    s.status.last_error = None;
-                                }
-                                Err(e) => {
-                                    error!("failed saving clip: {e}");
-                                    shared_c.lock().status.last_error = Some(e.to_string());
-                                }
-                            }
-                        });
-                    } else {
-                        warn!("SaveClip requested, but replay buffer has no keyframe yet");
+                    // Debounce rapid hotkey presses (1.5s) so hammering F8 doesn't queue redundant muxes
+                    if last_save_clip.elapsed() < Duration::from_millis(1500) {
+                        continue;
                     }
+                    last_save_clip = Instant::now();
+                    save_replay_clip(&shared, &buffer, ClipExtras::default());
                 }
                 DaemonCommand::TakeScreenshot => {
                     if let Some(cap) = active_capture.as_ref() {
@@ -630,7 +954,7 @@ fn main() -> Result<()> {
                             != serde_json::to_string(&new_cfg.hotkeys).ok();
                         let oc = &old_cfg.capture;
                         let nc = &new_cfg.capture;
-                        let capture_changed = oc.resolution != nc.resolution
+                        let video_format_changed = oc.resolution != nc.resolution
                             || oc.fps != nc.fps
                             || oc.bitrate_kbps != nc.bitrate_kbps
                             || oc.codec != nc.codec
@@ -638,7 +962,8 @@ fn main() -> Result<()> {
                             || oc.capture_mode != nc.capture_mode
                             || oc.display_id != nc.display_id
                             || oc.hdr_tone_mapping != nc.hdr_tone_mapping
-                            || oc.only_capture_games != nc.only_capture_games
+                            || oc.only_capture_games != nc.only_capture_games;
+                        let capture_changed = video_format_changed
                             || oc.full_session_recording != nc.full_session_recording;
                         let audio_changed = serde_json::to_string(&old_cfg.audio).ok()
                             != serde_json::to_string(&new_cfg.audio).ok();
@@ -703,10 +1028,9 @@ fn main() -> Result<()> {
                             );
                         }
 
-                        // Only restart GPU capture/audio when capture, audio, or game rules actually changed
-                        // (UI-only changes like Accessibility, Startup, or Storage never interrupt recording)
-                        if capture_changed || audio_changed || games_changed {
-                            // Flush any active full-session or manual disk recording cleanly before restarting pipeline
+                        // Restart ONLY the subsystem that actually changed so tweaking audio or game lists
+                        // does not needlessly wipe the in-memory video replay buffer.
+                        if video_format_changed {
                             let part_opt = auto_session.take().map(|s| s.part);
                             if let Some(finalized) = buffer.stop_disk_recording() {
                                 if let Some(ind) = active_rec_indicator.take() {
@@ -728,13 +1052,23 @@ fn main() -> Result<()> {
                             if let Some(c) = active_capture.take() {
                                 c.stop();
                             }
+                            shared.lock().capture_telemetry = None;
                             if let Some(a) = active_audio.take() {
                                 a.stop();
                             }
                             buffer.clear();
                             current_wgc_target = None;
                             last_scan = Instant::now() - Duration::from_secs(10);
-                            info!("reloaded Clippy config (restarting capture pipeline)");
+                            info!("reloaded Clippy config (restarting video+audio pipeline)");
+                        } else if audio_changed {
+                            if let Some(a) = active_audio.take() {
+                                a.stop();
+                            }
+                            last_scan = Instant::now() - Duration::from_secs(10);
+                            info!("reloaded Clippy config (restarting audio only, video buffer preserved)");
+                        } else if capture_changed || games_changed {
+                            last_scan = Instant::now() - Duration::from_secs(10);
+                            info!("reloaded Clippy config (rescanning game state, buffer preserved)");
                         } else {
                             info!("reloaded Clippy config (no capture restart needed)");
                         }
@@ -751,6 +1085,67 @@ fn main() -> Result<()> {
                     shutdown.store(true, Ordering::Relaxed);
                 }
             }
+        }
+
+        while let Ok(accepted) = ev_rx.try_recv() {
+            let settings = shared.lock().config.clone();
+            let ts_us = accepted.received_at.saturating_duration_since(epoch).as_micros() as i64
+                - accepted.event.ago_ms as i64 * 1000;
+            buffer.add_bookmark_with(ts_us, accepted.event.kind, &accepted.note);
+            match accepted.action {
+                GameEventAction::Clip => {
+                    let now = Instant::now();
+                    let delay = clip_delay(&settings.game_events);
+                    match (pending_event_clip.as_mut(), accepted.new_clip) {
+                        (Some(p), false) => p.join(accepted.event, now, delay),
+                        // The clip it would have joined is already saved; the bookmark stands.
+                        (None, false) => {}
+                        (_, true) => {
+                            if let Some(prev) = pending_event_clip.take() {
+                                save_replay_clip(
+                                    &shared,
+                                    &buffer,
+                                    clip_extras(&prev.events, &settings.game_events),
+                                );
+                            }
+                            pending_event_clip =
+                                Some(PendingEventClip::new(accepted.event, now, delay));
+                        }
+                    }
+                }
+                GameEventAction::Bookmark if settings.game_events.toast_on_bookmark => {
+                    show_overlay_toast(
+                        "Event Bookmarked".to_string(),
+                        accepted.event.label,
+                        settings.capture.toast_position,
+                    );
+                }
+                _ => {}
+            }
+        }
+        if pending_event_clip
+            .as_ref()
+            .is_some_and(|p| Instant::now() >= p.deadline)
+        {
+            if let Some(p) = pending_event_clip.take() {
+                let settings = shared.lock().config.game_events.clone();
+                save_replay_clip(&shared, &buffer, clip_extras(&p.events, &settings));
+            }
+        }
+
+        // Auto-recover if the capture thread detected GPU device-lost, mid-session HDR toggle, or Native resize
+        if active_capture
+            .as_ref()
+            .map(|c| c.needs_restart())
+            .unwrap_or(false)
+        {
+            if let Some(c) = active_capture.take() {
+                c.stop();
+            }
+            shared.lock().capture_telemetry = None;
+            current_wgc_target = None;
+            last_scan = Instant::now() - Duration::from_secs(10);
+            info!("restarting WGC capture after device/HDR/resolution change");
         }
 
         // Periodically inspect active game + comms app (Discord) and ensure capture is running
@@ -904,7 +1299,11 @@ fn main() -> Result<()> {
                     if buffer.is_long_recording().is_some() {
                         let prev_auto = auto_session.take();
                         let part_num = prev_auto.as_ref().map(|s| s.part);
-                        if !target_changed {
+                        if !target_changed
+                            && prev_auto
+                                .as_ref()
+                                .is_some_and(|s| s.game_name == game_name && s.process_name == proc_name)
+                        {
                             resume_auto_part = part_num.map(|p| p + 1);
                         }
                         if let Some(ind) = active_rec_indicator.take() {
@@ -928,6 +1327,7 @@ fn main() -> Result<()> {
                     if let Some(c) = active_capture.take() {
                         c.stop();
                     }
+                    shared.lock().capture_telemetry = None;
                     if let Some(a) = active_audio.take() {
                         a.stop();
                     }
@@ -955,10 +1355,12 @@ fn main() -> Result<()> {
                             let out_w = handle.output_width;
                             let out_h = handle.output_height;
                             let out_codec = handle.actual_codec;
+                            let tel_arc = handle.telemetry.clone();
                             let mut s = shared.lock();
                             s.output_width = out_w;
                             s.output_height = out_h;
                             s.active_codec = out_codec;
+                            s.capture_telemetry = Some(tel_arc);
                             s.status.capturing = true;
                             s.status.encoder_name = handle.encoder_name.clone();
                             s.status.hdr_active = handle.hdr_active;
@@ -1105,7 +1507,9 @@ fn main() -> Result<()> {
                             });
                             info!("started crash-safe full-session auto-recording for {game_name}");
                         }
-                    } else if !is_game_running && auto_session.is_some() {
+                    } else if (!is_game_running || !cfg.capture.full_session_recording)
+                        && auto_session.is_some()
+                    {
                         if let Some(sess) = auto_session.take() {
                             if let Some(ind) = active_rec_indicator.take() {
                                 ind.stop();
@@ -1124,30 +1528,71 @@ fn main() -> Result<()> {
                                 }
                             }
                         }
-                    } else if let Some(ref mut sess) = auto_session {
-                        // Check if current Full Session interval is ready to split & save
-                        let split_secs = (cfg.capture.full_session_split_mins.max(1) as f64) * 60.0;
-                        if let Some(elapsed_secs) = buffer.is_long_recording() {
-                            if elapsed_secs >= split_secs {
-                                let next_meta = build_disk_meta(
-                                    &sess.game_name,
-                                    &sess.process_name,
-                                    sess.width,
-                                    sess.height,
-                                    sess.fps,
-                                    sess.codec,
-                                    None,
-                                );
-                                if let Some(finalized) = buffer.rotate_disk_recording(next_meta) {
-                                    let part_num = sess.part;
+                    } else if auto_session
+                        .as_ref()
+                        .is_some_and(|s| is_game_running && (s.game_name != game_name || s.process_name != proc_name))
+                    {
+                        // Switched straight from Game A to Game B: save Game A and open a clean Part 1 for Game B
+                        if let Some(old_sess) = auto_session.take() {
+                            let next_meta = build_disk_meta(
+                                &game_name,
+                                &proc_name,
+                                out_w,
+                                out_h,
+                                eff_cap.fps,
+                                out_codec,
+                                None,
+                            );
+                            if let Some(finalized) = buffer.rotate_disk_recording(next_meta) {
+                                if finalized.duration_secs >= 2.0 {
                                     let _ = spawn_disk_session_save(
                                         finalized,
                                         cfg.clone(),
-                                        Some(part_num),
-                                        false,
+                                        Some(old_sess.part),
+                                        true,
                                         shared.clone(),
                                     );
-                                    sess.part += 1;
+                                } else {
+                                    let _ = std::fs::remove_dir_all(&finalized.dir);
+                                }
+                            }
+                            auto_session = Some(AutoSessionState {
+                                game_name: game_name.clone(),
+                                process_name: proc_name.clone(),
+                                width: out_w,
+                                height: out_h,
+                                fps: eff_cap.fps,
+                                codec: out_codec,
+                                part: 1,
+                            });
+                            info!("switched full-session auto-recording to {game_name}");
+                        }
+                    } else if let Some(ref mut sess) = auto_session {
+                        // Auto-split when an interval is configured (0 = never split, record 1 continuous file)
+                        if cfg.capture.full_session_split_mins > 0 {
+                            let split_secs = (cfg.capture.full_session_split_mins as f64) * 60.0;
+                            if let Some(elapsed_secs) = buffer.is_long_recording() {
+                                if elapsed_secs >= split_secs {
+                                    let next_meta = build_disk_meta(
+                                        &sess.game_name,
+                                        &sess.process_name,
+                                        sess.width,
+                                        sess.height,
+                                        sess.fps,
+                                        sess.codec,
+                                        None,
+                                    );
+                                    if let Some(finalized) = buffer.rotate_disk_recording(next_meta) {
+                                        let part_num = sess.part;
+                                        let _ = spawn_disk_session_save(
+                                            finalized,
+                                            cfg.clone(),
+                                            Some(part_num),
+                                            false,
+                                            shared.clone(),
+                                        );
+                                        sess.part += 1;
+                                    }
                                 }
                             }
                         }
@@ -1178,6 +1623,7 @@ fn main() -> Result<()> {
                     if let Some(c) = active_capture.take() {
                         c.stop();
                     }
+                    shared.lock().capture_telemetry = None;
                     if let Some(a) = active_audio.take() {
                         a.stop();
                     }
@@ -1207,7 +1653,7 @@ fn main() -> Result<()> {
             }
         }
 
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(10));
     }
 
     // Flush any active full-session or manual disk recording completely before exiting
@@ -1246,15 +1692,44 @@ fn main() -> Result<()> {
 mod ipc_tests {
     use super::*;
 
+    fn header(k: &str, v: &str) -> Header {
+        Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap()
+    }
+
     #[test]
     fn blocks_browser_csrf_and_dns_rebinding_headers() {
-        let local_host = Header::from_bytes(&b"Host"[..], &b"127.0.0.1:47821"[..]).unwrap();
-        assert!(is_allowed_local_ipc_request(&[local_host.clone()]));
+        let local_host = header("Host", "127.0.0.1:47821");
+        assert_eq!(ipc_gate("/command", &[local_host.clone()]), IpcGate::Local);
 
-        let origin = Header::from_bytes(&b"Origin"[..], &b"https://evil.example"[..]).unwrap();
-        assert!(!is_allowed_local_ipc_request(&[local_host, origin]));
+        let origin = header("Origin", "https://evil.example");
+        assert_eq!(ipc_gate("/command", &[local_host, origin]), IpcGate::Forbidden);
 
-        let rebind_host = Header::from_bytes(&b"Host"[..], &b"evil.example:47821"[..]).unwrap();
-        assert!(!is_allowed_local_ipc_request(&[rebind_host]));
+        let rebind_host = header("Host", "evil.example:47821");
+        assert_eq!(ipc_gate("/status", &[rebind_host]), IpcGate::Forbidden);
+    }
+
+    #[test]
+    fn cfx_nui_origin_only_unlocks_game_events_route() {
+        let host = header("Host", "127.0.0.1:47821");
+        let cfx = header("Origin", "https://cfx-nui-clippy_fivem");
+
+        assert_eq!(ipc_gate("/command", &[host.clone(), cfx.clone()]), IpcGate::Forbidden);
+        assert_eq!(ipc_gate("/status", &[host.clone(), cfx.clone()]), IpcGate::Forbidden);
+        assert_eq!(
+            ipc_gate(GAME_EVENTS_PATH, &[host.clone(), cfx.clone()]),
+            IpcGate::GameEvents("https://cfx-nui-clippy_fivem".into())
+        );
+
+        assert_eq!(ipc_gate(GAME_EVENTS_PATH, &[host.clone()]), IpcGate::Forbidden);
+        assert_eq!(ipc_gate(GAME_EVENTS_PATH, &[cfx.clone()]), IpcGate::Forbidden);
+        for bad in ["https://evil.example", "http://cfx-nui-x", "https://cfx-nui-x.evil.com", "null"] {
+            assert_eq!(
+                ipc_gate(GAME_EVENTS_PATH, &[host.clone(), header("Origin", bad)]),
+                IpcGate::Forbidden,
+                "{bad}"
+            );
+        }
+        let rebind = header("Host", "evil.example:47821");
+        assert_eq!(ipc_gate(GAME_EVENTS_PATH, &[rebind, cfx]), IpcGate::Forbidden);
     }
 }

@@ -81,12 +81,16 @@ interface SubtitleOverlayProps {
   words: SubtitleWord[];
   style: SubtitleStyle;
   currentTime: number;
+  aspectRatio?: import("../types").AspectRatio;
+  cropX?: number;
 }
 
 export function SubtitleLiveOverlay({
   words,
   style,
   currentTime,
+  aspectRatio = "original",
+  cropX = 0.5,
 }: SubtitleOverlayProps) {
   if (!style.enabled || words.length === 0) return null;
   const active = getActiveCaptionPhrase(words, currentTime, style.words_per_line);
@@ -94,13 +98,41 @@ export function SubtitleLiveOverlay({
 
   const isCleanBar = style.preset === "clean_bar";
   const isNeon = style.preset === "neon_glow";
-  // Scale preview size gracefully relative to a 720p base
-  const previewPx = Math.max(16, Math.round(style.font_size * 0.58));
+  const isNarrowPortrait =
+    aspectRatio === "vertical9x16" ||
+    aspectRatio === "vertical9x16_blur" ||
+    aspectRatio === "vertical9x16_split";
+  const isPortrait4x5 = aspectRatio === "portrait4x5";
+  const isSquare = aspectRatio === "square1x1";
+
+  // Scale preview size proportionally to portrait/narrow frames so it matches ASS export
+  const ratioScale = isNarrowPortrait ? 0.72 : isPortrait4x5 ? 0.84 : isSquare ? 0.88 : 1;
+  const previewPx = Math.max(13, Math.round(style.font_size * 0.58 * ratioScale));
+
+  // Align horizontal center with the active crop window when panning a 9:16 / 4:5 / 1:1 crop
+  const cropWidthPct = isNarrowPortrait
+    ? 31.6
+    : isPortrait4x5
+      ? 45
+      : isSquare
+        ? 56.25
+        : 90;
+  const centerPct =
+    aspectRatio === "vertical9x16" ||
+    aspectRatio === "vertical9x16_split" ||
+    aspectRatio === "portrait4x5" ||
+    aspectRatio === "square1x1"
+      ? cropWidthPct / 2 + (100 - cropWidthPct) * Math.max(0, Math.min(1, cropX))
+      : 50;
 
   return (
     <div
-      style={{ top: `${style.position_y}%` }}
-      className="pointer-events-none absolute inset-x-4 -translate-y-1/2 flex justify-center z-20"
+      style={{
+        top: `${style.position_y}%`,
+        left: `${centerPct}%`,
+        width: `${Math.min(92, cropWidthPct * 0.94)}%`,
+      }}
+      className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 flex justify-center z-20"
     >
       <div
         style={{
@@ -108,7 +140,7 @@ export function SubtitleLiveOverlay({
           fontSize: `${previewPx}px`,
           lineHeight: 1.15,
         }}
-        className={`inline-flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 text-center font-black tracking-tight max-w-[90%] ${
+        className={`inline-flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-center font-black tracking-tight max-w-full ${
           isCleanBar
             ? "px-4 py-1.5 rounded-xl bg-black/75 backdrop-blur-sm shadow-xl"
             : ""

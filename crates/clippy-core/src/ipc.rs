@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const DAEMON_IPC_ADDR: &str = "127.0.0.1:47821";
+pub const IPC_TOKEN_HEADER: &str = "X-Clippy-Token";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -40,11 +41,34 @@ pub struct DaemonStatus {
     pub encoder_name: String,
     #[serde(default)]
     pub hdr_active: bool,
+    #[serde(default)]
+    pub dropped_frames: u64,
+    #[serde(default)]
+    pub encoder_avg_ms: f32,
+    #[serde(default)]
+    pub capture_warning: Option<String>,
     pub last_clip_id: Option<String>,
     pub last_clip_at: Option<String>,
     #[serde(default)]
     pub last_screenshot_id: Option<String>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub last_game_event: Option<GameEventSummary>,
+    #[serde(default)]
+    pub recent_game_events: Vec<String>,
+    #[serde(default)]
+    pub recent_game_servers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GameEventSummary {
+    pub event: String,
+    pub label: String,
+    #[serde(default)]
+    pub server: Option<String>,
+    /// `none`, `bookmark` or `clip`, after rate limiting.
+    pub action: String,
+    pub at: String,
 }
 
 impl Default for DaemonStatus {
@@ -64,10 +88,16 @@ impl Default for DaemonStatus {
             buffer_ram_mb: 0.0,
             encoder_name: "Offline".to_string(),
             hdr_active: false,
+            dropped_frames: 0,
+            encoder_avg_ms: 0.0,
+            capture_warning: None,
             last_clip_id: None,
             last_clip_at: None,
             last_screenshot_id: None,
             last_error: None,
+            last_game_event: None,
+            recent_game_events: Vec::new(),
+            recent_game_servers: Vec::new(),
         }
     }
 }

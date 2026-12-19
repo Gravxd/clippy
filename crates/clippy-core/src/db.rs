@@ -1,6 +1,6 @@
 use crate::subtitles::SubtitleExportPayload;
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -50,6 +50,19 @@ pub struct PrivacyBox {
     pub style: PrivacyBoxStyle,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BookmarkEntry {
+    pub time_secs: f64,
+    #[serde(default = "default_bookmark_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+fn default_bookmark_kind() -> String {
+    "highlight".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ClipEdits {
     pub trim_start: f64,
@@ -62,6 +75,36 @@ pub struct ClipEdits {
     pub subtitles: Option<SubtitleExportPayload>,
     #[serde(default)]
     pub privacy_boxes: Vec<PrivacyBox>,
+    #[serde(default)]
+    pub aspect_ratio: Option<String>,
+    #[serde(default)]
+    pub crop_x: Option<f32>,
+    #[serde(default)]
+    pub split_cam_x: Option<f32>,
+    #[serde(default)]
+    pub split_cam_y: Option<f32>,
+    #[serde(default)]
+    pub speed: Option<f32>,
+    #[serde(default)]
+    pub fade_in_secs: Option<f32>,
+    #[serde(default)]
+    pub fade_out_secs: Option<f32>,
+    #[serde(default)]
+    pub split_points: Vec<f64>,
+    #[serde(default)]
+    pub bookmark_entries: Vec<BookmarkEntry>,
+}
+
+/// Trims tags and drops empties and case-insensitive duplicates, keeping first-seen order.
+pub fn normalize_tags(tags: &[String]) -> Vec<String> {
+    let mut clean: Vec<String> = Vec::new();
+    for t in tags {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() && !clean.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
+            clean.push(trimmed.to_string());
+        }
+    }
+    clean
 }
 
 fn default_clip_type() -> String {
@@ -177,7 +220,15 @@ impl ClippyDb {
                 height INTEGER NOT NULL,
                 favorite INTEGER NOT NULL DEFAULT 0
             );
-            CREATE INDEX IF NOT EXISTS idx_screenshots_created_at ON screenshots(created_at DESC);",
+            CREATE INDEX IF NOT EXISTS idx_screenshots_created_at ON screenshots(created_at DESC);
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                document_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE INDEX IF NOT EXISTS idx_projects_updated_at ON projects(updated_at DESC);",
         )?;
         let _ = self.conn.execute(
             "ALTER TABLE clips ADD COLUMN clip_type TEXT NOT NULL DEFAULT 'clip'",
@@ -391,14 +442,7 @@ impl ClippyDb {
     }
 
     pub fn update_clip_tags(&self, id: &str, tags: &[String]) -> Result<()> {
-        let mut clean: Vec<String> = Vec::new();
-        for t in tags {
-            let trimmed = t.trim();
-            if !trimmed.is_empty() && !clean.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
-                clean.push(trimmed.to_string());
-            }
-        }
-        let json = serde_json::to_string(&clean)?;
+        let json = serde_json::to_string(&normalize_tags(tags))?;
         self.conn.execute(
             "UPDATE clips SET tags_json = ?1 WHERE id = ?2",
             params![json, id],
@@ -532,6 +576,80 @@ impl ClippyDb {
             bookmarks: serde_json::from_str(&bookmarks_json).unwrap_or_default(),
         })
     }
+
+    pub fn list_projects(&self) -> Result<Vec<crate::project::ProjectRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, created_at, updated_at, document_json
+             FROM projects
+             ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let doc_json: String = row.get(4)?;
+            let document = serde_json::from_str(&doc_json).unwrap_or_default();
+            Ok(crate::project::ProjectRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                created_at: row.get(2)?,
+                updated_at: row.get(3)?,
+                document,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_project(&self, id: &str) -> Result<Option<crate::project::ProjectRecord>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, name, created_at, updated_at, document_json
+                 FROM projects WHERE id = ?1",
+                params![id],
+                |row| {
+                    let doc_json: String = row.get(4)?;
+                    let document = serde_json::from_str(&doc_json).unwrap_or_default();
+                    Ok(crate::project::ProjectRecord {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        created_at: row.get(2)?,
+                        updated_at: row.get(3)?,
+                        document,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn save_project(&self, project: &crate::project::ProjectRecord) -> Result<()> {
+        let doc_json = serde_json::to_string(&project.document)?;
+        self.conn.execute(
+            "INSERT INTO projects (id, name, created_at, updated_at, document_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                 name = excluded.name,
+                 updated_at = excluded.updated_at,
+                 document_json = excluded.document_json",
+            params![
+                project.id,
+                project.name,
+                project.created_at,
+                project.updated_at,
+                doc_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_project(&self, id: &str) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM projects WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
 }
 
 #[cfg(test)]
@@ -599,6 +717,7 @@ mod tests {
                 h: 0.18,
                 style: PrivacyBoxStyle::Frosted,
             }],
+            ..ClipEdits::default()
         };
         db.save_clip_edits("clip-1", &edits).expect("save edits");
 

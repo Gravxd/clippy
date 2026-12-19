@@ -18,6 +18,9 @@ import type {
   GrabFrameOptions,
   HardwareCapabilities,
   InstalledGame,
+  LocalMediaProbe,
+  ProjectExportOptions,
+  ProjectRecord,
   ResourceEstimate,
   RunningApp,
   ScreenshotRecord,
@@ -106,8 +109,19 @@ export const api = {
       streamIndex,
       model,
     }),
-  exportClip: (clipId: string, edits: ClipEdits, options: ExportOptions) =>
-    invoke<ExportResult>("export_clip", { clipId, edits, options }),
+  exportClip: (
+    clipId: string,
+    edits: ClipEdits,
+    options: ExportOptions,
+    jobId?: string | null
+  ) =>
+    invoke<ExportResult>("export_clip", {
+      clipId,
+      edits,
+      options,
+      jobId: jobId ?? null,
+    }),
+  cancelExport: (jobId: string) => invoke<boolean>("cancel_export", { jobId }),
   exportClipGif: (clipId: string, edits: ClipEdits, options: GifExportOptions) =>
     invoke<ExportResult>("export_clip_gif", { clipId, edits, options }),
   exportClipAudio: (
@@ -220,6 +234,73 @@ export const api = {
     return typeof selected === "string" ? [selected] : [];
   },
 
+  listProjects: () => invoke<ProjectRecord[]>("list_projects"),
+
+  saveProject: (project: ProjectRecord) =>
+    invoke<void>("save_project", { project }),
+
+  deleteProject: (projectId: string) =>
+    invoke<boolean>("delete_project", { projectId }),
+
+  probeLocalMedia: (filePath: string) =>
+    invoke<LocalMediaProbe>("probe_local_media", { filePath }),
+
+  prepareMediaFilmstrip: (filePath: string, durationSecs: number) =>
+    invoke<string>("prepare_media_filmstrip", {
+      filePath,
+      durationSecs,
+    }),
+
+  prepareMediaWaveform: (filePath: string, bars = 120) =>
+    invoke<number[]>("prepare_media_waveform", { filePath, bars }),
+
+  renderProject: (
+    project: ProjectRecord,
+    options: ProjectExportOptions,
+    jobId?: string
+  ) => invoke<ExportResult>("render_project", { project, options, jobId }),
+
+  exportProjectEdl: (project: ProjectRecord, outputPath: string) =>
+    invoke<string>("export_project_edl", { project, outputPath }),
+
+  pickProjectAssets: async (): Promise<string[]> => {
+    const selected = await open({
+      multiple: true,
+      title: "Import Videos, Audio, or Overlays",
+      filters: [
+        {
+          name: "Media Assets",
+          extensions: [
+            "mp4",
+            "mkv",
+            "webm",
+            "mov",
+            "mp3",
+            "wav",
+            "ogg",
+            "m4a",
+            "flac",
+            "png",
+            "jpg",
+            "jpeg",
+            "webp",
+          ],
+        },
+      ],
+    });
+    if (Array.isArray(selected)) return selected;
+    return typeof selected === "string" ? [selected] : [];
+  },
+
+  pickEdlExportPath: async (defaultFileName: string): Promise<string | null> => {
+    const selected = await save({
+      title: "Export Premiere / DaVinci Resolve EDL",
+      defaultPath: defaultFileName,
+      filters: [{ name: "CMX 3600 EDL", extensions: ["edl"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
   revealInExplorer: (path: string) => revealItemInDir(path),
 
   openExternalUrl: (url: string) => openUrl(url),
@@ -240,4 +321,30 @@ export function formatDuration(secs: number): string {
   const mins = Math.floor(s / 60);
   const rem = s % 60;
   return `${mins}:${rem.toString().padStart(2, "0")}`;
+}
+
+export function clipHasSavedEdits(clip: ClipRecord): boolean {
+  const e = clip.edits;
+  if (!e) return false;
+  if ((e.trim_start ?? 0) > 0.05) return true;
+  if (
+    e.trim_end !== null &&
+    e.trim_end !== undefined &&
+    clip.duration_secs - e.trim_end > 0.05
+  ) {
+    return true;
+  }
+  if ((e.cut_ranges?.length ?? 0) > 0) return true;
+  if ((e.privacy_boxes?.length ?? 0) > 0) return true;
+  if (Object.values(e.track_mutes ?? {}).some(Boolean)) return true;
+  if (Object.values(e.track_volumes ?? {}).some((v) => Math.abs(v - 1) > 0.01)) {
+    return true;
+  }
+  if (e.aspect_ratio && e.aspect_ratio !== "original") return true;
+  if (e.speed && Math.abs(e.speed - 1) > 0.01) return true;
+  if ((e.fade_in_secs ?? 0) > 0.05 || (e.fade_out_secs ?? 0) > 0.05) return true;
+  if (e.subtitles?.style?.enabled && (e.subtitles.words?.length ?? 0) > 0) {
+    return true;
+  }
+  return false;
 }

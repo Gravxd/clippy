@@ -8,7 +8,7 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-pub const BUNDLED_PLUGIN_VERSION: &str = "0.1.7.0";
+pub const BUNDLED_PLUGIN_VERSION: &str = "0.1.8.0";
 const PLUGIN_FOLDER_NAME: &str = "com.grav.clippy.sdPlugin";
 
 const EMBEDDED_FILES: &[(&str, &[u8])] = &[

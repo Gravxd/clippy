@@ -140,15 +140,12 @@ pub fn spawn_hotkey_thread(
         };
         use windows::Win32::UI::Input::{
             GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
-            RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
+            RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEKEYBOARD,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
             PeekMessageW, RegisterClassW, SetWindowLongPtrW, GWLP_USERDATA, HWND_MESSAGE, MSG,
-            PM_REMOVE, RI_KEY_BREAK, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP,
-            RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, RI_MOUSE_LEFT_BUTTON_DOWN,
-            RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP,
-            RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, WM_INPUT, WNDCLASSW,
+            PM_REMOVE, RI_KEY_BREAK, WM_INPUT, WNDCLASSW,
         };
 
         struct HookState {
@@ -222,7 +219,11 @@ pub fn spawn_hotkey_thread(
             push_unique(b);
         }
 
-        let has_mouse_binding = bindings.iter().any(|b| matches!(b.vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06));
+        let mouse_vks: Vec<u16> = bindings
+            .iter()
+            .map(|b| b.vk)
+            .filter(|vk| matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06))
+            .collect();
 
         let mut state = Box::new(HookState {
             bindings,
@@ -244,13 +245,31 @@ pub fn spawn_hotkey_thread(
                     & 0x8000)
                     != 0;
 
-                for b in &st.bindings {
-                    if b.vk == vk
+                // Prefer exact modifier matches first (e.g. Ctrl+F8 over plain F8),
+                // otherwise allow unmodified hotkeys (like F8) to trigger even while
+                // Shift/Ctrl/Alt are held for sprinting or crouching in-game.
+                let has_exact_modified = st.bindings.iter().any(|b| {
+                    b.vk == vk
+                        && (b.ctrl || b.alt || b.shift || b.win)
                         && b.ctrl == ctrl
                         && b.alt == alt
                         && b.shift == shift
                         && b.win == win
-                    {
+                });
+
+                for b in &st.bindings {
+                    if b.vk != vk {
+                        continue;
+                    }
+                    let is_unmodified = !b.ctrl && !b.alt && !b.shift && !b.win;
+                    let matched = if has_exact_modified {
+                        b.ctrl == ctrl && b.alt == alt && b.shift == shift && b.win == win
+                    } else if is_unmodified {
+                        true
+                    } else {
+                        b.ctrl == ctrl && b.alt == alt && b.shift == shift && b.win == win
+                    };
+                    if matched {
                         match b.mode {
                             HotkeyTriggerMode::Tap => {
                                 let _ = st.tx.send(b.action);
@@ -299,25 +318,6 @@ pub fn spawn_hotkey_thread(
                                 let vk = kb.VKey;
                                 let is_up = (kb.Flags as u32 & RI_KEY_BREAK) != 0;
                                 handle_vk_event(st, vk, is_up);
-                            } else if raw.header.dwType == RIM_TYPEMOUSE.0 {
-                                let btn_flags = raw.data.mouse.Anonymous.Anonymous.usButtonFlags as u32;
-                                if btn_flags != 0 {
-                                    const MAP: [(u32, u32, u16); 5] = [
-                                        (RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, 0x01),
-                                        (RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, 0x02),
-                                        (RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP, 0x04),
-                                        (RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, 0x05),
-                                        (RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, 0x06),
-                                    ];
-                                    for (down, up, vk) in MAP {
-                                        if (btn_flags & down) != 0 {
-                                            handle_vk_event(st, vk, false);
-                                        }
-                                        if (btn_flags & up) != 0 {
-                                            handle_vk_event(st, vk, true);
-                                        }
-                                    }
-                                }
                             }
                         }
                     }
@@ -365,20 +365,14 @@ pub fn spawn_hotkey_thread(
                 &mut *state as *mut HookState as isize,
             );
 
-            let mut rids = vec![RAWINPUTDEVICE {
+            // Register keyboard Raw Input only — mouse buttons are polled cheaply below so
+            // 4kHz–8kHz esports mice never flood WM_INPUT with thousands of movement packets/sec.
+            let rids = [RAWINPUTDEVICE {
                 usUsagePage: 0x01, // Generic Desktop Controls
                 usUsage: 0x06,     // Keyboard
                 dwFlags: RIDEV_INPUTSINK,
                 hwndTarget: hwnd,
             }];
-            if has_mouse_binding {
-                rids.push(RAWINPUTDEVICE {
-                    usUsagePage: 0x01, // Generic Desktop Controls
-                    usUsage: 0x02,     // Mouse
-                    dwFlags: RIDEV_INPUTSINK,
-                    hwndTarget: hwnd,
-                });
-            }
             if let Err(e) = RegisterRawInputDevices(&rids, std::mem::size_of::<RAWINPUTDEVICE>() as u32)
             {
                 warn!("RegisterRawInputDevices failed: {e}");
@@ -391,6 +385,10 @@ pub fn spawn_hotkey_thread(
             while !stop_flag.load(Ordering::Relaxed) {
                 while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE).as_bool() {
                     DispatchMessageW(&msg);
+                }
+                for &vk in &mouse_vks {
+                    let down = (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0;
+                    handle_vk_event(&mut state, vk, !down);
                 }
                 // Fire any held keybinds that crossed the hold threshold
                 let fired: Vec<u16> = state

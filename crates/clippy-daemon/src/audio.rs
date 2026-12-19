@@ -445,8 +445,12 @@ mod win_audio {
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(8));
             loop {
-                let Ok(packet_len) = capture.GetNextPacketSize() else {
-                    break;
+                let packet_len = match capture.GetNextPacketSize() {
+                    Ok(len) => len,
+                    Err(e) => {
+                        let _ = client.Stop();
+                        return Err(anyhow!("WASAPI GetNextPacketSize failed ({track_id}): {e}"));
+                    }
                 };
                 if packet_len == 0 {
                     break;
@@ -454,11 +458,11 @@ mod win_audio {
                 let mut data_ptr: *mut u8 = std::ptr::null_mut();
                 let mut num_frames = 0u32;
                 let mut flags = 0u32;
-                if capture
-                    .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
-                    .is_err()
+                if let Err(e) =
+                    capture.GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
                 {
-                    break;
+                    let _ = client.Stop();
+                    return Err(anyhow!("WASAPI GetBuffer failed ({track_id}): {e}"));
                 }
 
                 let now_us = epoch.elapsed().as_micros() as i64;
@@ -580,62 +584,70 @@ mod win_audio {
     ) {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let device = match open_device_by_id_or_default(is_mic, device_id.as_deref()) {
-                Ok(d) => d,
-                Err(e) => {
-                    warn!("could not open WASAPI device ({track_id}): {e}");
-                    return;
-                }
-            };
-            let client: IAudioClient = match device.Activate(CLSCTX_ALL, None) {
-                Ok(c) => c,
-                Err(e) => {
-                    warn!("could not activate IAudioClient ({track_id}): {e}");
-                    return;
-                }
-            };
-            let Ok(mix_fmt) = client.GetMixFormat() else {
-                warn!("GetMixFormat failed ({track_id})");
-                return;
-            };
-            let (rate, channels, is_float, bits) = inspect_wave_format(mix_fmt);
-            let flags = if is_mic {
-                0
-            } else {
-                AUDCLNT_STREAMFLAGS_LOOPBACK
-            };
-            let init_res = client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                flags,
-                1_000_000,
-                0,
-                mix_fmt,
-                None,
-            );
-            CoTaskMemFree(Some(mix_fmt as *const _));
+            let mut logged_failure = false;
 
-            if let Err(e) = init_res {
-                warn!("WASAPI Initialize failed ({track_id}): {e}");
-                return;
+            // Automatically recover if the headset/DAC disconnects, monitor sleeps, or Windows swaps default endpoint
+            while !stop.load(Ordering::Relaxed) {
+                let mut init_and_run = || -> Result<()> {
+                    let device = open_device_by_id_or_default(is_mic, device_id.as_deref())?;
+                    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+                    let mix_fmt = client.GetMixFormat()?;
+                    let (rate, channels, is_float, bits) = inspect_wave_format(mix_fmt);
+                    let flags = if is_mic {
+                        0
+                    } else {
+                        AUDCLNT_STREAMFLAGS_LOOPBACK
+                    };
+                    let init_res = client.Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        flags,
+                        1_000_000,
+                        0,
+                        mix_fmt,
+                        None,
+                    );
+                    CoTaskMemFree(Some(mix_fmt as *const _));
+                    init_res?;
+
+                    info!(
+                        "started WASAPI {} capture ({track_id}, {rate}Hz {channels}ch {bits}bit float={is_float})",
+                        if is_mic { "input" } else { "output loopback" }
+                    );
+                    logged_failure = false;
+                    run_capture_loop(
+                        client,
+                        rate,
+                        channels,
+                        is_float,
+                        bits,
+                        &track_id,
+                        buffer.clone(),
+                        epoch,
+                        stop.clone(),
+                        mute_flag.clone(),
+                        mic_proc,
+                    )
+                };
+
+                match init_and_run() {
+                    Ok(()) => break,
+                    Err(e) => {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if !logged_failure {
+                            warn!("WASAPI capture interrupted ({track_id}), will auto-reconnect: {e}");
+                            logged_failure = true;
+                        }
+                        for _ in 0..12 {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                }
             }
-
-            info!(
-                "started WASAPI {} capture ({track_id}, {rate}Hz {channels}ch {bits}bit float={is_float})",
-                if is_mic { "input" } else { "output loopback" }
-            );
-            let _ = run_capture_loop(
-                client,
-                rate,
-                channels,
-                is_float,
-                bits,
-                &track_id,
-                buffer,
-                epoch,
-                stop,
-                mute_flag,
-                mic_proc,
-            );
         }
     }
 }

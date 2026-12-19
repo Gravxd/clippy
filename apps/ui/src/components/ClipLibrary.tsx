@@ -25,7 +25,7 @@ import {
   X,
 } from "lucide-react";
 import type { ClipRecord } from "../types";
-import { api, formatBytes, formatDuration } from "../api";
+import { api, clipHasSavedEdits, formatBytes, formatDuration } from "../api";
 import { ContextMenu, type ContextMenuEntry } from "./ContextMenu";
 import { Select } from "./Select";
 import { ConfirmModal } from "./ConfirmModal";
@@ -101,8 +101,14 @@ interface ClipLibraryProps {
   onDeleteClip: (clip: ClipRecord) => void;
   onBulkDeleteClips: (clipIds: string[]) => Promise<void>;
   onBulkFavoriteClips: (clipIds: string[], favorite: boolean) => Promise<void>;
-  onCopyClip: (clip: ClipRecord) => void;
+  onCopyClip: (clip: ClipRecord) => Promise<void> | void;
+  onCopyOriginalClip: (clip: ClipRecord) => Promise<void> | void;
+  onCopyForDiscord: (
+    clip: ClipRecord,
+    targetSize: "discord20_mb" | "discord50_mb"
+  ) => Promise<void> | void;
   onStitchClips: (clipIds: string[]) => Promise<void>;
+  onOpenInClippyCut?: (clips: ClipRecord[]) => void;
   onImportClips: (paths: string[], gameName?: string | null) => Promise<void>;
 }
 
@@ -125,7 +131,10 @@ export function ClipLibrary({
   onBulkDeleteClips,
   onBulkFavoriteClips,
   onCopyClip,
+  onCopyOriginalClip,
+  onCopyForDiscord,
   onStitchClips,
+  onOpenInClippyCut,
   onImportClips,
 }: ClipLibraryProps) {
   const [query, setQuery] = useState("");
@@ -146,6 +155,7 @@ export function ClipLibrary({
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bulkBusy, setBulkBusy] = useState<string | null>(null);
+  const [copyingClipId, setCopyingClipId] = useState<string | null>(null);
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
 
   const [menu, setMenu] = useState<{
@@ -504,64 +514,129 @@ export function ClipLibrary({
     setTagDraftInput("");
   };
 
-  const buildMenuItems = (clip: ClipRecord): ContextMenuEntry[] => [
-    {
-      kind: "command",
-      label: "Open Clip",
-      icon: Play,
-      tone: "edit",
-      bold: true,
-      run: () => onOpenClip(clip, filtered),
-    },
-    { kind: "separator" },
-    {
-      kind: "command",
-      label: "Rename",
-      icon: Pencil,
-      tone: "edit",
-      shortcut: "F2",
-      run: () => startRename(clip),
-    },
-    {
-      kind: "command",
-      label: "Edit Tags",
-      icon: Tag,
-      tone: "edit",
-      run: () => openTagEditor(clip),
-    },
-    {
-      kind: "command",
-      label: clip.favorite ? "Remove from Favorites" : "Add to Favorites",
-      icon: Star,
-      tone: "star",
-      run: () => onToggleFavorite(clip),
-    },
-    { kind: "separator" },
-    {
-      kind: "command",
-      label: "Copy File",
-      icon: Copy,
-      tone: "export",
-      shortcut: "Ctrl+C",
-      run: () => onCopyClip(clip),
-    },
-    {
-      kind: "command",
-      label: "Show in File Explorer",
-      icon: FolderOpen,
-      tone: "default",
-      run: () => api.revealInExplorer(clip.file_path),
-    },
-    { kind: "separator" },
-    {
-      kind: "command",
-      label: "Delete Clip",
-      icon: Trash2,
-      danger: true,
-      shortcut: "Del",
-      run: () => onDeleteClip(clip),
-    },
-  ];
+  const handleCopyClip = async (clip: ClipRecord) => {
+    if (copyingClipId) return;
+    setCopyingClipId(clip.id);
+    try {
+      await onCopyClip(clip);
+    } finally {
+      setCopyingClipId(null);
+    }
+  };
+
+  const buildMenuItems = (clip: ClipRecord): ContextMenuEntry[] => {
+    const hasEdits = clipHasSavedEdits(clip);
+    return [
+      {
+        kind: "command",
+        label: "Open Clip",
+        icon: Play,
+        tone: "edit",
+        bold: true,
+        run: () => onOpenClip(clip, filtered),
+      },
+      { kind: "separator" },
+      {
+        kind: "command",
+        label: "Rename",
+        icon: Pencil,
+        tone: "edit",
+        shortcut: "F2",
+        run: () => startRename(clip),
+      },
+      {
+        kind: "command",
+        label: "Open in Video Editor",
+        icon: Layers,
+        tone: "edit",
+        run: () => onOpenInClippyCut?.([clip]),
+      },
+      {
+        kind: "command",
+        label: "Edit Tags",
+        icon: Tag,
+        tone: "edit",
+        run: () => openTagEditor(clip),
+      },
+      {
+        kind: "command",
+        label: clip.favorite ? "Remove from Favorites" : "Add to Favorites",
+        icon: Star,
+        tone: "star",
+        run: () => onToggleFavorite(clip),
+      },
+      { kind: "separator" },
+      {
+        kind: "command",
+        label: hasEdits ? "Copy Trimmed / Edited Clip" : "Copy File",
+        icon: Copy,
+        tone: "export",
+        shortcut: "Ctrl+C",
+        run: () => {
+          void handleCopyClip(clip);
+        },
+      },
+      {
+        kind: "command",
+        label: "Copy for Discord Free (under 20 MB)",
+        icon: Copy,
+        tone: "export",
+        run: async () => {
+          if (copyingClipId) return;
+          setCopyingClipId(clip.id);
+          try {
+            await onCopyForDiscord(clip, "discord20_mb");
+          } finally {
+            setCopyingClipId(null);
+          }
+        },
+      },
+      {
+        kind: "command",
+        label: "Copy for Discord Nitro Basic (under 50 MB)",
+        icon: Copy,
+        tone: "export",
+        run: async () => {
+          if (copyingClipId) return;
+          setCopyingClipId(clip.id);
+          try {
+            await onCopyForDiscord(clip, "discord50_mb");
+          } finally {
+            setCopyingClipId(null);
+          }
+        },
+      },
+      ...(hasEdits
+        ? [
+            {
+              kind: "command" as const,
+              label: "Copy Original Raw File",
+              icon: Film,
+              tone: "default" as const,
+              run: () => {
+                void onCopyOriginalClip(clip);
+              },
+            },
+          ]
+        : []),
+      {
+        kind: "command",
+        label: hasEdits ? "Show Original in File Explorer" : "Show in File Explorer",
+        icon: FolderOpen,
+        tone: "default",
+        run: () => api.revealInExplorer(clip.file_path),
+      },
+      { kind: "separator" },
+      {
+        kind: "command",
+        label: "Delete Clip",
+        icon: Trash2,
+        danger: true,
+        shortcut: "Del",
+        run: () => onDeleteClip(clip),
+      },
+    ];
+  };
 
   return (
     <div className="h-full flex flex-col overflow-hidden bg-surface-1 relative">
@@ -608,41 +683,43 @@ export function ClipLibrary({
             />
           </div>
 
-          <div className="inline-flex items-center p-0.5 rounded-md bg-surface-0 shrink-0">
-            {(
-              [
-                { id: "all", label: "All" },
-                { id: "clip", label: "Clips" },
-                { id: "recording", label: "Recordings" },
-              ] as const
-            ).map((opt) => {
-              const active = selectedType === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setSelectedType(opt.id)}
-                  className={`px-2.5 py-1.5 rounded text-xs font-semibold transition-colors flex items-center gap-1.5 ${
-                    active
-                      ? opt.id === "recording"
-                        ? "bg-rose-500/20 text-rose-300"
-                        : "bg-surface-2 text-white"
-                      : "text-zinc-400 hover:text-zinc-100"
-                  }`}
-                >
-                  {opt.id === "recording" && (
-                    <span className="w-1.5 h-1.5 rounded-full bg-rose-400 shrink-0" />
-                  )}
-                  {opt.label}
-                  {opt.id === "recording" && recordingCount > 0 && (
-                    <span className="text-[10px] opacity-80 tabular-nums">
-                      {recordingCount}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
+          {!onlyRecordings && (
+            <div className="inline-flex items-center p-0.5 rounded-md bg-surface-0 shrink-0">
+              {(
+                [
+                  { id: "all", label: "All" },
+                  { id: "clip", label: "Clips" },
+                  { id: "recording", label: "Recordings" },
+                ] as const
+              ).map((opt) => {
+                const active = selectedType === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setSelectedType(opt.id)}
+                    className={`px-2.5 py-1.5 rounded text-xs font-semibold transition-colors flex items-center gap-1.5 ${
+                      active
+                        ? opt.id === "recording"
+                          ? "bg-rose-500/20 text-rose-300"
+                          : "bg-surface-2 text-white"
+                        : "text-zinc-400 hover:text-zinc-100"
+                    }`}
+                  >
+                    {opt.id === "recording" && (
+                      <span className="w-1.5 h-1.5 rounded-full bg-rose-400 shrink-0" />
+                    )}
+                    {opt.label}
+                    {opt.id === "recording" && recordingCount > 0 && (
+                      <span className="text-[10px] opacity-80 tabular-nums">
+                        {recordingCount}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           <div className="w-36">
             <Select<SortOption>
@@ -853,6 +930,27 @@ export function ClipLibrary({
               Favorite
             </button>
 
+            {onOpenInClippyCut && (
+              <button
+                type="button"
+                disabled={selectedIds.length === 0 || bulkBusy !== null}
+                onClick={() => {
+                  const chosen = selectedIds
+                    .map((id) => clips.find((c) => c.id === id))
+                    .filter((c): c is ClipRecord => Boolean(c));
+                  if (chosen.length > 0) {
+                    setSelectMode(false);
+                    setSelectedIds([]);
+                    onOpenInClippyCut(chosen);
+                  }
+                }}
+                className="px-3 py-1.5 rounded-xl bg-surface-1 hover:bg-surface-2 border border-accent/40 disabled:opacity-40 text-xs font-semibold text-violet-200 flex items-center gap-1.5 transition-colors"
+              >
+                <Layers className="w-3.5 h-3.5 text-accent" />
+                Video Editor
+              </button>
+            )}
+
             <button
               type="button"
               disabled={selectedIds.length < 2 || bulkBusy !== null}
@@ -955,7 +1053,26 @@ export function ClipLibrary({
                     e.preventDefault();
                     setMenu({ x: e.clientX, y: e.clientY, clip });
                   }}
-                  className={`group rounded-lg bg-surface-2 hover:bg-surface-3/90 overflow-hidden cursor-pointer transition-colors ${
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`Open clip ${clip.title}`}
+                  onKeyDown={(e) => {
+                    if (isRenaming) return;
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      if (selectMode) {
+                        setSelectedIds((prev) =>
+                          prev.includes(clip.id)
+                            ? prev.filter((id) => id !== clip.id)
+                            : [...prev, clip.id]
+                        );
+                      } else {
+                        onOpenClip(clip, filtered);
+                      }
+                    }
+                  }}
+                  className={`group rounded-lg bg-surface-2 hover:bg-surface-3/90 border border-white/[0.06] overflow-hidden cursor-pointer transition-colors ${
                     isSelected ? "ring-2 ring-accent" : ""
                   }`}
                 >
@@ -1029,6 +1146,7 @@ export function ClipLibrary({
 
                     <button
                       type="button"
+                      aria-label={clip.favorite ? "Remove from Favorites" : "Add to Favorites"}
                       onClick={(e) => {
                         e.stopPropagation();
                         onToggleFavorite(clip);
@@ -1036,7 +1154,7 @@ export function ClipLibrary({
                       className={`absolute top-2.5 right-2.5 p-1.5 rounded-lg backdrop-blur transition-colors ${
                         clip.favorite
                           ? "bg-amber-400/20 text-amber-400"
-                          : "bg-black/50 text-zinc-300 opacity-0 group-hover:opacity-100 hover:text-amber-400"
+                          : "bg-black/50 text-zinc-300 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 hover:text-amber-400"
                       }`}
                     >
                       <Star
@@ -1117,14 +1235,29 @@ export function ClipLibrary({
                       >
                         <button
                           type="button"
-                          title="Copy clip file"
-                          onClick={() => onCopyClip(clip)}
-                          className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-surface-2 transition-colors"
+                          disabled={copyingClipId !== null}
+                          aria-label={
+                            clipHasSavedEdits(clip)
+                              ? `Copy edited clip ${clip.title}`
+                              : `Copy clip ${clip.title}`
+                          }
+                          title={
+                            clipHasSavedEdits(clip)
+                              ? "Copy trimmed / edited clip (right-click for Discord 10 MB or raw file)"
+                              : "Copy clip file (right-click for Discord 10 MB / 25 MB)"
+                          }
+                          onClick={() => void handleCopyClip(clip)}
+                          className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-surface-2 disabled:opacity-50 transition-colors"
                         >
-                          <Copy className="w-3.5 h-3.5" />
+                          {copyingClipId === clip.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-accent" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
                         </button>
                         <button
                           type="button"
+                          aria-label={`Delete clip ${clip.title}`}
                           title="Delete clip"
                           onClick={() => onDeleteClip(clip)}
                           className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10 transition-colors"

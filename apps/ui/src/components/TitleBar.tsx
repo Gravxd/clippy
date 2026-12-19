@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  AlertTriangle,
   AppWindow,
   Check,
   ChevronDown,
@@ -33,6 +34,7 @@ interface TitleBarProps {
   onTogglePause?: () => void;
   onStartDaemon?: () => void;
   onSelectCaptureOverride?: (target: CaptureTargetOverride) => void;
+  onOpenSettings?: () => void;
 }
 
 function shortLen(secs: number): string {
@@ -52,6 +54,7 @@ export function TitleBar({
   onTogglePause,
   onStartDaemon,
   onSelectCaptureOverride,
+  onOpenSettings,
 }: TitleBarProps) {
   const [maximized, setMaximized] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
@@ -137,6 +140,15 @@ export function TitleBar({
         ? override.label ?? "Whole Screen"
         : daemon?.active_game ?? "Whole Screen";
 
+  const captureIssue = daemon?.last_error ?? daemon?.capture_warning ?? null;
+  const telemetryHint = daemon?.capturing
+    ? `${daemon.encoder_name}${daemon.encoder_avg_ms ? ` · ${daemon.encoder_avg_ms.toFixed(1)} ms encode` : ""}${
+        (daemon.dropped_frames ?? 0) > 0
+          ? ` · ${daemon.dropped_frames} dropped`
+          : " · 0 dropped"
+      }`
+    : null;
+
   return (
     <div
       data-tauri-drag-region
@@ -183,8 +195,10 @@ export function TitleBar({
                         }}
                         onDoubleClick={(e) => e.stopPropagation()}
                         title={
-                          daemon.last_error ??
-                          "Click to choose what Clippy records (Auto, Whole Screen, or any open window)"
+                          captureIssue ??
+                          (telemetryHint
+                            ? `${telemetryHint} — Click to switch capture target`
+                            : "Click to choose what Clippy records (Auto, Whole Screen, or any open window)")
                         }
                         className={`flex items-center gap-2 px-2 py-1 rounded-md border transition-colors ${
                           switcherOpen
@@ -200,18 +214,20 @@ export function TitleBar({
                               ? daemon.last_error
                                 ? "bg-rose-500"
                                 : "bg-zinc-500"
-                              : daemon.paused
+                              : daemon.capture_warning
                                 ? "bg-amber-400"
-                                : "bg-[#23a55a]"
+                                : daemon.paused
+                                  ? "bg-amber-400"
+                                  : "bg-[#23a55a]"
                           }`}
                         />
-                        <span className="text-zinc-500">
+                        <span className="text-zinc-400">
                           {!daemon.capturing
                             ? daemon.last_error
-                              ? "Recorder Error:"
-                              : "Idle:"
+                              ? "Capture Issue"
+                              : "Ready ·"
                             : daemon.paused
-                              ? "Paused:"
+                              ? "Paused ·"
                               : "Clipping"}
                         </span>
                         {daemon.active_game &&
@@ -417,6 +433,31 @@ export function TitleBar({
                         </div>
                       )}
                     </div>
+                  )}
+
+                  {captureIssue && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (daemon.capture_warning && onSelectCaptureOverride) {
+                          onSelectCaptureOverride({
+                            mode: "full_screen",
+                            display_id: null,
+                            label: "Whole Screen",
+                          });
+                        } else {
+                          onOpenSettings?.();
+                        }
+                      }}
+                      title={captureIssue}
+                      className="flex items-center gap-1 px-2 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-[11px] font-semibold text-amber-300 transition-colors shrink-0"
+                    >
+                      <AlertTriangle className="w-3 h-3 shrink-0" />
+                      <span>
+                        {daemon.capture_warning ? "Switch to Full Screen" : "Fix"}
+                      </span>
+                    </button>
                   )}
 
                   {onTogglePause && (

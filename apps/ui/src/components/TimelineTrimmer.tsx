@@ -11,6 +11,7 @@ interface TimelineTrimmerProps {
   filmstripUrl: string | null;
   waveform?: number[];
   bookmarks: number[];
+  bookmarkNotes?: string[];
   onSeek: (time: number) => void;
   onChangeTrim: (start: number, end: number) => void;
   onTrimDragStart?: () => void;
@@ -43,6 +44,7 @@ export function TimelineTrimmer({
   filmstripUrl,
   waveform = [],
   bookmarks,
+  bookmarkNotes,
   onSeek,
   onChangeTrim,
   onTrimDragStart,
@@ -304,7 +306,7 @@ export function TimelineTrimmer({
                       e.stopPropagation();
                       onSeek(bm);
                     }}
-                    title={`Jump to bookmark at ${fmtPrecise(bm)}`}
+                    title={`${bookmarkNotes?.[i] ? `${bookmarkNotes[i]} · ` : ""}Jump to bookmark at ${fmtPrecise(bm)}`}
                     className="absolute top-[50px] -translate-x-1/2 z-20 w-2.5 h-2.5 rounded-full bg-amber-400 hover:scale-125 ring-2 ring-black/75 transition-transform"
                   />
                 );

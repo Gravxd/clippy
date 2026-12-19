@@ -49,10 +49,9 @@ const BASE_PRESETS: WizardPreset[] = [
   {
     key: "compact",
     id: "compact",
-    name: "Standard",
-    badge: "Default",
+    name: "Compact",
     spec: "720p · 60fps",
-    desc: "Smooth gameplay, small file sizes, and quick sharing.",
+    desc: "Smallest files and fastest sharing on lower-end PCs.",
     resolution: "p720",
     fps: 60,
     bitrate_kbps: 10_000,
@@ -61,11 +60,12 @@ const BASE_PRESETS: WizardPreset[] = [
     key: "balanced",
     id: "balanced",
     name: "Full HD",
+    badge: "Recommended",
     spec: "1080p · 60fps",
-    desc: "Crisp 1080p video while staying light on your PC.",
+    desc: "Crisp 1080p clips using hardware GPU encoding (<2% FPS impact).",
     resolution: "p1080",
     fps: 60,
-    bitrate_kbps: 18_000,
+    bitrate_kbps: 16_000,
   },
   {
     key: "high-1440",
@@ -121,7 +121,29 @@ export function OnboardingWizard({
   const [storage, setStorage] = useState<StorageOverview | null>(null);
   const [displays, setDisplays] = useState<DisplayInfo[]>([]);
   const [devices, setDevices] = useState<AudioDevice[]>([]);
+  const [audioLevels, setAudioLevels] = useState<Record<string, number>>({});
   const [saving, setSaving] = useState(false);
+
+  // Live WASAPI mic & output meters during Step 3 so users can verify their mic before finishing
+  useEffect(() => {
+    if (step !== 3 || devices.length === 0) return;
+    let cancelled = false;
+    const ids = devices.map((d) => d.id);
+    const tick = () => {
+      api
+        .getAudioLevels(ids)
+        .then((lv) => {
+          if (!cancelled) setAudioLevels(lv);
+        })
+        .catch(() => {});
+    };
+    tick();
+    const timer = setInterval(tick, 120);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [step, devices]);
 
   useEffect(() => {
     api.estimateResources(config).then(setEstimate).catch(() => {});
@@ -269,9 +291,6 @@ export function OnboardingWizard({
 
   return (
     <div className="flex-1 w-full bg-surface-0 flex flex-col justify-between overflow-hidden relative">
-      {/* Subtle radial glow */}
-      <div className="pointer-events-none absolute -top-40 left-1/2 -translate-x-1/2 w-[780px] h-[360px] rounded-full bg-accent/15 blur-[120px]" />
-
       {/* Top header + step pills */}
       <header className="relative z-10 px-8 pt-6 pb-4 flex items-center justify-between border-b border-zinc-900">
         <div className="flex items-center gap-3">
@@ -354,7 +373,7 @@ export function OnboardingWizard({
                     instant feedback.
                   </p>
                 </div>
-                <div className="rounded-2xl bg-surface-1 border border-zinc-800/80 p-4">
+                <div className="rounded-xl bg-surface-1 border border-white/[0.07] p-4">
                   <Headphones className="w-5 h-5 text-sky-400 mb-2.5" />
                   <div className="font-semibold text-sm text-zinc-100">
                     Separate Audio Tracks
@@ -364,6 +383,23 @@ export function OnboardingWizard({
                     the built-in editor.
                   </p>
                 </div>
+              </div>
+
+              <div className="pt-2 flex flex-col items-center gap-2">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={finishWizard}
+                  className="clippy-btn-primary px-6 py-2.5 rounded-lg text-xs font-semibold flex items-center gap-2 disabled:opacity-50"
+                >
+                  <Zap className="w-3.5 h-3.5" />
+                  {saving
+                    ? "Starting Clippy..."
+                    : "Quick Start (1080p · 60fps · F8)"}
+                </button>
+                <span className="text-[11px] text-zinc-400">
+                  Uses Windows default audio and recommended settings — or click Continue below to customize.
+                </span>
               </div>
             </div>
           )}
@@ -623,11 +659,12 @@ export function OnboardingWizard({
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                 <AudioDevicePicker
                   title="Output Devices"
-                  subtitle="Pick 1 or more (e.g. Game + Chat)"
+                  subtitle="Windows Default works automatically — each picked device gets its own mixer track"
                   kind="output"
                   devices={outputs}
                   selectedIds={config.audio.output_device_ids ?? []}
                   deviceGains={config.audio.device_gains ?? {}}
+                  levels={audioLevels}
                   onChangeSelected={(output_device_ids) =>
                     setConfig((prev) => ({
                       ...prev,
@@ -635,7 +672,6 @@ export function OnboardingWizard({
                         ...prev.audio,
                         output_device_ids,
                         output_device_id: output_device_ids[0] ?? null,
-                        capture_comms_track: false,
                       },
                     }))
                   }
@@ -655,11 +691,12 @@ export function OnboardingWizard({
 
                 <AudioDevicePicker
                   title="Input Devices (Mic)"
-                  subtitle="Pick 1 or more microphones"
+                  subtitle="Speak to see the live green level bar — recorded as a separate track"
                   kind="input"
                   devices={inputs}
                   selectedIds={config.audio.input_device_ids ?? []}
                   deviceGains={config.audio.device_gains ?? {}}
+                  levels={audioLevels}
                   onChangeSelected={(input_device_ids) =>
                     setConfig((prev) => ({
                       ...prev,

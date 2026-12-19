@@ -14,6 +14,8 @@ interface SelectProps<T extends string | number> {
   options: SelectOption<T>[];
   onChange: (value: T) => void;
   className?: string;
+  compact?: boolean;
+  ariaLabel?: string;
 }
 
 interface MenuCoords {
@@ -29,6 +31,8 @@ export function Select<T extends string | number>({
   options,
   onChange,
   className = "",
+  compact = false,
+  ariaLabel,
 }: SelectProps<T>) {
   const [open, setOpen] = useState(false);
   const [coords, setCoords] = useState<MenuCoords | null>(null);
@@ -101,8 +105,11 @@ export function Select<T extends string | number>({
       <button
         ref={triggerRef}
         type="button"
+        aria-label={ariaLabel}
         onClick={() => setOpen((o) => !o)}
-        className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-md bg-surface-0 border text-xs font-medium text-zinc-100 transition-colors ${
+        className={`w-full flex items-center justify-between gap-2 rounded-md border text-xs font-medium text-zinc-100 transition-colors ${
+          compact ? "h-7 px-2.5 bg-surface-2" : "px-3 py-2 bg-surface-0"
+        } ${
           open
             ? "border-accent"
             : "border-white/[0.08] hover:border-white/[0.16]"

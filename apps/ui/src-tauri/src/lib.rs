@@ -11,14 +11,17 @@ use clippy_core::hardware::{probe_hardware_capabilities, HardwareCapabilities};
 use clippy_core::installed_games::{
     discover_installed_games as core_discover_installed_games, InstalledGame,
 };
-use clippy_core::ipc::{CaptureTargetOverride, DaemonCommand, DaemonStatus, DAEMON_IPC_ADDR};
+use clippy_core::ipc::{
+    CaptureTargetOverride, DaemonCommand, DaemonStatus, DAEMON_IPC_ADDR, IPC_TOKEN_HEADER,
+};
 use clippy_core::media::{
     copy_file_to_clipboard, export_clip_audio as core_export_clip_audio,
-    export_clip_gif as core_export_clip_gif, export_edited_clip,
+    export_clip_gif as core_export_clip_gif, export_edited_clip_with_progress,
     extract_bookmark_clip as core_extract_bookmark_clip, extract_isolated_audio_tracks,
     generate_filmstrip, generate_thumbnail_at, generate_track_waveforms, generate_waveform_peaks,
     grab_clip_frame as core_grab_clip_frame, import_external_clip as core_import_external_clip,
-    play_save_sound, prepare_custom_save_sound as core_prepare_custom_save_sound, stitch_clips,
+    play_save_sound, prepare_custom_save_sound as core_prepare_custom_save_sound,
+    prewarm_clipboard_export, stitch_clips,
     AudioExportOptions, ExportOptions, ExportResult, ExtractedTrackFile, GifExportOptions,
     GrabFrameOptions,
 };
@@ -30,11 +33,45 @@ use clippy_core::subtitles::{
     get_whisper_status as core_whisper_status, transcribe_clip_subtitles, SubtitleWord,
     WhisperStatus,
 };
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
-use tauri::{AppHandle, State};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, State};
 use updater::{UpdateState, UpdaterManager, CURRENT_VERSION};
+
+static NEXT_EXPORT_JOB_ID: AtomicU64 = AtomicU64::new(1);
+static MEDIA_PREP_SEMAPHORE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::OnceLock::new();
+
+fn media_prep_semaphore() -> Arc<tokio::sync::Semaphore> {
+    MEDIA_PREP_SEMAPHORE
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+        .clone()
+}
+
+fn cache_key_for_path(path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(path.as_bytes());
+    let digest = h.finalize();
+    format!(
+        "m_{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]
+    )
+}
+
+#[derive(Default)]
+struct ActiveExports {
+    jobs: Mutex<HashMap<String, Arc<AtomicBool>>>,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct ExportProgressPayload {
+    job_id: String,
+    percent: f32,
+}
 
 #[derive(serde::Serialize)]
 struct StorageOverview {
@@ -413,6 +450,43 @@ async fn save_clip_edits(clip_id: String, edits: ClipEdits) -> Result<(), String
                     let _ = db.update_clip_thumbnail(&clip.id, &new_str);
                 }
             }
+
+            // Pre-warm cached trimmed/edited export in the background so clicking Copy is instant
+            let has_edits = next_start > 0.05
+                || edits
+                    .trim_end
+                    .map(|te| clip.duration_secs - te > 0.05)
+                    .unwrap_or(false)
+                || !edits.cut_ranges.is_empty()
+                || !edits.privacy_boxes.is_empty()
+                || edits.track_mutes.values().any(|&m| m)
+                || edits.track_volumes.values().any(|&v| (v - 1.0).abs() > 0.01)
+                || edits
+                    .aspect_ratio
+                    .as_deref()
+                    .map(|a| !a.is_empty() && a != "original")
+                    .unwrap_or(false)
+                || edits
+                    .speed
+                    .map(|s| (s - 1.0).abs() > 0.01)
+                    .unwrap_or(false)
+                || edits.fade_in_secs.unwrap_or(0.0) > 0.05
+                || edits.fade_out_secs.unwrap_or(0.0) > 0.05
+                || edits
+                    .subtitles
+                    .as_ref()
+                    .map(|s| s.style.enabled && !s.words.is_empty())
+                    .unwrap_or(false);
+            if has_edits {
+                let watermark = AppConfig::load_or_default()
+                    .map(|c| c.export_watermark)
+                    .unwrap_or(true);
+                let clip_for_bg = clip;
+                let edits_for_bg = edits;
+                std::thread::spawn(move || {
+                    prewarm_clipboard_export(&clip_for_bg, &edits_for_bg, watermark);
+                });
+            }
         }
         Ok(())
     })
@@ -589,21 +663,216 @@ async fn generate_clip_subtitles(
 
 #[tauri::command]
 async fn export_clip(
+    app: AppHandle,
+    active_exports: State<'_, Arc<ActiveExports>>,
     clip_id: String,
     edits: ClipEdits,
     options: ExportOptions,
+    job_id: Option<String>,
 ) -> Result<ExportResult, String> {
-    tokio::task::spawn_blocking(move || {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let job_key = job_id.unwrap_or_else(|| {
+        format!(
+            "job-{}",
+            NEXT_EXPORT_JOB_ID.fetch_add(1, Ordering::Relaxed)
+        )
+    });
+    {
+        let mut guard = active_exports.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(job_key.clone(), cancel_flag.clone());
+    }
+    let exports_cleanup = active_exports.inner().clone();
+    let job_key_clean = job_key.clone();
+    let app_clone = app.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
         let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
         let clip = db
             .get_clip(&clip_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "clip not found".to_string())?;
         let _ = db.save_clip_edits(&clip_id, &edits);
-        export_edited_clip(&clip, &edits, &options).map_err(|e| e.to_string())
+        let mut last_emitted = -1.0f32;
+        export_edited_clip_with_progress(&clip, &edits, &options, Some(&cancel_flag), |pct| {
+            let clamped = (pct * 100.0).clamp(0.0, 100.0);
+            if (clamped - last_emitted).abs() >= 1.5 || clamped >= 100.0 {
+                last_emitted = clamped;
+                let _ = app_clone.emit(
+                    "export-progress",
+                    ExportProgressPayload {
+                        job_id: job_key.clone(),
+                        percent: clamped,
+                    },
+                );
+            }
+        })
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if let Ok(mut guard) = exports_cleanup.jobs.lock() {
+        guard.remove(&job_key_clean);
+    }
+    res
+}
+
+#[tauri::command]
+fn cancel_export(active_exports: State<'_, Arc<ActiveExports>>, job_id: String) -> bool {
+    if let Ok(guard) = active_exports.jobs.lock() {
+        if let Some(flag) = guard.get(&job_id) {
+            flag.store(true, Ordering::Relaxed);
+            return true;
+        }
+    }
+    false
+}
+
+#[tauri::command]
+fn list_projects() -> Result<Vec<clippy_core::ProjectRecord>, String> {
+    let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+    db.list_projects().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_project(project: clippy_core::ProjectRecord) -> Result<(), String> {
+    let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+    db.save_project(&project).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_project(project_id: String) -> Result<bool, String> {
+    let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+    db.delete_project(&project_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn probe_local_media(file_path: String) -> Result<clippy_core::LocalMediaProbe, String> {
+    tokio::task::spawn_blocking(move || {
+        clippy_core::project::probe_local_media(std::path::Path::new(&file_path))
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn prepare_media_filmstrip(
+    file_path: String,
+    duration_secs: f64,
+) -> Result<String, String> {
+    let _permit = media_prep_semaphore()
+        .acquire_owned()
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let key = cache_key_for_path(&file_path);
+        let p = generate_filmstrip(&key, &PathBuf::from(&file_path), duration_secs.max(0.5))
+            .map_err(|e| e.to_string())?;
+        Ok(p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn prepare_media_waveform(
+    file_path: String,
+    bars: Option<usize>,
+) -> Result<Vec<f32>, String> {
+    let _permit = media_prep_semaphore()
+        .acquire_owned()
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let key = cache_key_for_path(&file_path);
+        generate_waveform_peaks(&key, &PathBuf::from(&file_path), bars.unwrap_or(140))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn render_project(
+    app: AppHandle,
+    active_exports: State<'_, Arc<ActiveExports>>,
+    project: clippy_core::ProjectRecord,
+    options: clippy_core::ProjectExportOptions,
+    job_id: Option<String>,
+) -> Result<ExportResult, String> {
+    use tauri::Emitter;
+    let job_key = job_id.unwrap_or_else(|| {
+        format!(
+            "proj-{}",
+            NEXT_EXPORT_JOB_ID.fetch_add(1, Ordering::Relaxed)
+        )
+    });
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = active_exports.jobs.lock() {
+        guard.insert(job_key.clone(), cancel_flag.clone());
+    }
+    let exports_cleanup = active_exports.inner().clone();
+    let job_key_clean = job_key.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let cfg = AppConfig::load_or_default().map_err(|e| e.to_string())?;
+        let db = ClippyDb::open(&AppConfig::db_path()).map_err(|e| e.to_string())?;
+        // Only fetch the ClipRecords actually referenced by this project
+        let mut clips_map: std::collections::HashMap<String, ClipRecord> =
+            std::collections::HashMap::new();
+        for c in &project.document.clips {
+            if let Some(ref cid) = c.source_clip_id {
+                if !clips_map.contains_key(cid) {
+                    if let Ok(Some(rec)) = db.get_clip(cid) {
+                        clips_map.insert(cid.clone(), rec);
+                    }
+                }
+            }
+        }
+        let out_dir = cfg.storage.clips_dir.join("Exports");
+        let app_clone = app.clone();
+        let mut last_emitted = -1.0f32;
+        clippy_core::project::render_project_with_progress(
+            &project,
+            &clips_map,
+            &options,
+            &out_dir,
+            Some(&cancel_flag),
+            |frac| {
+                // run_ffmpeg_monitored reports 0.0..=1.0; convert to 0..=100%
+                let pct = (frac * 100.0).clamp(0.0, 100.0);
+                if (pct - last_emitted).abs() >= 0.8 || pct >= 99.9 {
+                    last_emitted = pct;
+                    let _ = app_clone.emit(
+                        "export-progress",
+                        ExportProgressPayload {
+                            job_id: job_key.clone(),
+                            percent: pct,
+                        },
+                    );
+                }
+            },
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if let Ok(mut guard) = exports_cleanup.jobs.lock() {
+        guard.remove(&job_key_clean);
+    }
+    res
+}
+
+#[tauri::command]
+fn export_project_edl(
+    project: clippy_core::ProjectRecord,
+    output_path: String,
+) -> Result<String, String> {
+    let p = PathBuf::from(&output_path);
+    clippy_core::project::export_project_edl(&project, &p).map_err(|e| e.to_string())?;
+    Ok(output_path)
 }
 
 #[tauri::command]
@@ -746,9 +1015,11 @@ async fn send_daemon_command(command: DaemonCommand) -> Result<(), String> {
         .timeout(std::time::Duration::from_secs(2))
         .build()
         .map_err(|e| e.to_string())?;
-    let resp = client
-        .post(&url)
-        .json(&command)
+    let mut req = client.post(&url).json(&command);
+    if let Some(token) = AppConfig::read_ipc_token() {
+        req = req.header(IPC_TOKEN_HEADER, token);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| format!("daemon not reachable: {e}"))?;
@@ -854,9 +1125,11 @@ pub fn run() {
 
     let updater_mgr = Arc::new(UpdaterManager::default());
     let updater_for_setup = updater_mgr.clone();
+    let active_exports = Arc::new(ActiveExports::default());
 
     tauri::Builder::default()
         .manage(updater_mgr)
+        .manage(active_exports)
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.unminimize();
@@ -950,9 +1223,18 @@ pub fn run() {
             get_whisper_status,
             generate_clip_subtitles,
             export_clip,
+            cancel_export,
             export_clip_gif,
             export_clip_audio,
             grab_clip_frame,
+            list_projects,
+            save_project,
+            delete_project,
+            probe_local_media,
+            prepare_media_filmstrip,
+            prepare_media_waveform,
+            render_project,
+            export_project_edl,
             prepare_custom_save_sound,
             preview_save_sound,
             list_screenshots,

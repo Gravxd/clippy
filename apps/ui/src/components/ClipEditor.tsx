@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type MutableRefObject } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -12,6 +13,7 @@ import {
   Eye,
   EyeOff,
   Film,
+  FolderOpen,
   Gamepad2,
   Headphones,
   LayoutList,
@@ -37,6 +39,8 @@ import {
 import type {
   AspectRatio,
   AudioTrackKind,
+  BookmarkEntry,
+  BookmarkKind,
   ClipEdits,
   ClipRecord,
   CutRange,
@@ -67,6 +71,8 @@ interface ClipEditorProps {
   clip: ClipRecord;
   gameIconUrl?: string | null;
   defaultExportDir: string;
+  exportWatermark?: boolean;
+  onToggleExportWatermark?: (enabled: boolean) => void;
   onBack: () => void;
   hasPrev?: boolean;
   hasNext?: boolean;
@@ -76,6 +82,7 @@ interface ClipEditorProps {
   onUpdated: () => void;
   onNotify: (msg: string) => void;
   onRequestDelete: (clip: ClipRecord) => void;
+  onOpenInClippyCut?: (clip: ClipRecord) => void;
   onEditorModeChange?: (active: boolean) => void;
   onDirtyChange?: (dirty: boolean) => void;
   saveActionRef?: MutableRefObject<(() => Promise<boolean>) | null>;
@@ -85,7 +92,17 @@ function serializeEditsState(
   e: ClipEdits,
   clipTitle: string,
   subWords: SubtitleWord[],
-  subStyle: SubtitleStyle
+  subStyle: SubtitleStyle,
+  extra?: {
+    aspectRatio: AspectRatio;
+    cropX: number;
+    splitCamX: number;
+    splitCamY: number;
+    speed: number;
+    audioFade: boolean;
+    splitPoints: number[];
+    bookmarkEntries: BookmarkEntry[];
+  }
 ): string {
   const vols = Object.entries(e.track_volumes)
     .filter(([, v]) => Math.abs(v - 1) > 0.001)
@@ -118,6 +135,20 @@ function serializeEditsState(
           st: subStyle,
         }
       : null;
+  const ar = extra?.aspectRatio ?? e.aspect_ratio ?? "original";
+  const cx = Number((extra?.cropX ?? e.crop_x ?? 0.5).toFixed(3));
+  const scx = Number((extra?.splitCamX ?? e.split_cam_x ?? 0.85).toFixed(3));
+  const scy = Number((extra?.splitCamY ?? e.split_cam_y ?? 0.82).toFixed(3));
+  const sp = Number((extra?.speed ?? e.speed ?? 1).toFixed(2));
+  const fade = extra ? extra.audioFade : (e.fade_in_secs ?? 0) > 0.05;
+  const spPts = (extra?.splitPoints ?? e.split_points ?? []).map((p) =>
+    Number(p.toFixed(2))
+  );
+  const bms = (extra?.bookmarkEntries ?? e.bookmark_entries ?? []).map((b) => [
+    Number(b.time_secs.toFixed(2)),
+    b.kind,
+    b.note,
+  ]);
   return JSON.stringify({
     t: clipTitle.trim(),
     s: Number((e.trim_start ?? 0).toFixed(2)),
@@ -127,6 +158,14 @@ function serializeEditsState(
     c: cuts,
     pb: pboxes,
     sub: subs,
+    ar,
+    cx,
+    scx,
+    scy,
+    sp,
+    fade,
+    spPts,
+    bms,
   });
 }
 
@@ -134,6 +173,19 @@ interface TrackAudioNode {
   audio: HTMLAudioElement;
   gain: GainNode;
   analyser: AnalyserNode;
+}
+
+const BOOKMARK_KINDS: { id: BookmarkKind; label: string; dot: string }[] = [
+  { id: "highlight", label: "Highlight", dot: "bg-amber-400" },
+  { id: "kill", label: "Kill", dot: "bg-emerald-400" },
+  { id: "death", label: "Death", dot: "bg-rose-400" },
+  { id: "mistake", label: "Mistake", dot: "bg-sky-400" },
+  { id: "event", label: "Event", dot: "bg-violet-400" },
+];
+
+// Kinds written by newer integrations fall back to a plain highlight.
+function bookmarkKindMeta(kind: string | undefined) {
+  return BOOKMARK_KINDS.find((k) => k.id === kind) ?? BOOKMARK_KINDS[0];
 }
 
 function cleanTrackLabel(raw: string): string {
@@ -181,6 +233,8 @@ export function ClipEditor({
   clip,
   gameIconUrl = null,
   defaultExportDir,
+  exportWatermark = true,
+  onToggleExportWatermark,
   onBack,
   hasPrev = false,
   hasNext = false,
@@ -190,6 +244,7 @@ export function ClipEditor({
   onUpdated,
   onNotify,
   onRequestDelete,
+  onOpenInClippyCut,
   onEditorModeChange,
   onDirtyChange,
   saveActionRef,
@@ -213,10 +268,23 @@ export function ClipEditor({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [hideSilentMixer, setHideSilentMixer] = useState(false);
   const [bookmarks, setBookmarks] = useState<number[]>(() => [...(clip.bookmarks ?? [])]);
+  const [bookmarkEntries, setBookmarkEntries] = useState<BookmarkEntry[]>(() => {
+    const saved = clip.edits.bookmark_entries ?? [];
+    return (clip.bookmarks ?? []).map((t) => {
+      const match = saved.find((b) => Math.abs(b.time_secs - t) < 0.25);
+      return match ?? { time_secs: t, kind: "highlight", note: "" };
+    });
+  });
+  const [newBmKind, setNewBmKind] = useState<BookmarkKind>("highlight");
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
   const [extractingBmIdx, setExtractingBmIdx] = useState<number | null>(null);
   const bookmarksMenuRef = useRef<HTMLDivElement | null>(null);
-  const [splitPoints, setSplitPoints] = useState<number[]>([]);
+  const bookmarkNotes = bookmarks.map(
+    (bm) => bookmarkEntries.find((b) => Math.abs(b.time_secs - bm) < 0.25)?.note ?? ""
+  );
+  const [splitPoints, setSplitPoints] = useState<number[]>(() => [
+    ...(clip.edits.split_points ?? []),
+  ]);
 
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(clip.edits.trim_start || 0);
@@ -251,7 +319,24 @@ export function ClipEditor({
       },
       clip.title,
       clip.edits.subtitles?.words ?? [],
-      clip.edits.subtitles?.style ?? DEFAULT_SUBTITLE_STYLE
+      clip.edits.subtitles?.style ?? DEFAULT_SUBTITLE_STYLE,
+      {
+        aspectRatio: (clip.edits.aspect_ratio as AspectRatio | undefined) ?? "original",
+        cropX: clip.edits.crop_x ?? 0.5,
+        splitCamX: clip.edits.split_cam_x ?? 0.85,
+        splitCamY: clip.edits.split_cam_y ?? 0.82,
+        speed: clip.edits.speed ?? 1,
+        audioFade: (clip.edits.fade_in_secs ?? 0) > 0.05,
+        splitPoints: [...(clip.edits.split_points ?? [])],
+        bookmarkEntries:
+          clip.edits.bookmark_entries && clip.edits.bookmark_entries.length > 0
+            ? clip.edits.bookmark_entries.map((b) => ({ ...b }))
+            : (clip.bookmarks ?? []).map((t) => ({
+                time_secs: t,
+                kind: "highlight",
+                note: "",
+              })),
+      }
     )
   );
   const [pendingLeaveAction, setPendingLeaveAction] = useState<
@@ -260,9 +345,20 @@ export function ClipEditor({
 
   const [exportPreset, setExportPreset] =
     useState<ExportTargetSize>("original");
-  const [aspectRatio, setAspectRatio] = useState<AspectRatio>("original");
-  const [speed, setSpeed] = useState<number>(1);
-  const [audioFade, setAudioFade] = useState<boolean>(false);
+  const [aspectRatio, setAspectRatio] = useState<AspectRatio>(
+    () => (clip.edits.aspect_ratio as AspectRatio | undefined) ?? "original"
+  );
+  const [cropX, setCropX] = useState<number>(() => clip.edits.crop_x ?? 0.5);
+  const [splitCamX, setSplitCamX] = useState<number>(
+    () => clip.edits.split_cam_x ?? 0.85
+  );
+  const [splitCamY, setSplitCamY] = useState<number>(
+    () => clip.edits.split_cam_y ?? 0.82
+  );
+  const [speed, setSpeed] = useState<number>(() => clip.edits.speed ?? 1);
+  const [audioFade, setAudioFade] = useState<boolean>(
+    () => (clip.edits.fade_in_secs ?? 0) > 0.05
+  );
   const [rightTab, setRightTab] = useState<"audio" | "subtitles">("audio");
   const [editorInspectorTab, setEditorInspectorTab] = useState<"subtitles" | "privacy">("subtitles");
   const [undoStack, setUndoStack] = useState<ClipEdits[]>([]);
@@ -271,6 +367,9 @@ export function ClipEditor({
   const [exportingMode, setExportingMode] = useState<"export" | "copy" | null>(
     null
   );
+  const [exportProgress, setExportProgress] = useState<number>(0);
+  const activeExportJobRef = useRef<string | null>(null);
+  const cropDragMovedRef = useRef(false);
   const [gifModalOpen, setGifModalOpen] = useState(false);
   const [audioModalOpen, setAudioModalOpen] = useState(false);
   const [grabbingFrame, setGrabbingFrame] = useState(false);
@@ -281,6 +380,22 @@ export function ClipEditor({
   }, [clip.title]);
 
   useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    listen<{ job_id: string; percent: number }>("export-progress", (ev) => {
+      if (activeExportJobRef.current && ev.payload.job_id === activeExportJobRef.current) {
+        setExportProgress(Math.round(ev.payload.percent));
+      }
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
     const initialEdits: ClipEdits = {
       trim_start: clip.edits.trim_start ?? 0,
       trim_end: clip.edits.trim_end ?? clip.duration_secs,
@@ -289,18 +404,55 @@ export function ClipEditor({
       cut_ranges: [...(clip.edits.cut_ranges ?? [])],
       subtitles: clip.edits.subtitles ?? null,
       privacy_boxes: (clip.edits.privacy_boxes ?? []).map((b) => ({ ...b })),
+      aspect_ratio: clip.edits.aspect_ratio ?? "original",
+      crop_x: clip.edits.crop_x ?? 0.5,
+      split_cam_x: clip.edits.split_cam_x ?? 0.85,
+      split_cam_y: clip.edits.split_cam_y ?? 0.82,
+      speed: clip.edits.speed ?? 1,
+      fade_in_secs: clip.edits.fade_in_secs ?? 0,
+      fade_out_secs: clip.edits.fade_out_secs ?? 0,
+      split_points: [...(clip.edits.split_points ?? [])],
+      bookmark_entries: [...(clip.edits.bookmark_entries ?? [])],
     };
     const initWords = clip.edits.subtitles?.words ?? [];
     const initStyle = clip.edits.subtitles?.style ?? DEFAULT_SUBTITLE_STYLE;
+    const initAr = (clip.edits.aspect_ratio as AspectRatio | undefined) ?? "original";
+    const initCropX = clip.edits.crop_x ?? 0.5;
+    const initSplitCamX = clip.edits.split_cam_x ?? 0.85;
+    const initSplitCamY = clip.edits.split_cam_y ?? 0.82;
+    const initSpeed = clip.edits.speed ?? 1;
+    const initFade = (clip.edits.fade_in_secs ?? 0) > 0.05;
+    const initSplits = [...(clip.edits.split_points ?? [])];
+    const savedBms = clip.edits.bookmark_entries ?? [];
+    const initBmEntries: BookmarkEntry[] = (clip.bookmarks ?? []).map((t) => {
+      const m = savedBms.find((b) => Math.abs(b.time_secs - t) < 0.25);
+      return m ?? { time_secs: t, kind: "highlight", note: "" };
+    });
     setEdits(initialEdits);
     setSubtitleWords(initWords);
     setSubtitleStyle(initStyle);
+    setAspectRatio(initAr);
+    setCropX(initCropX);
+    setSplitCamX(initSplitCamX);
+    setSplitCamY(initSplitCamY);
+    setSpeed(initSpeed);
+    setAudioFade(initFade);
+    setSplitPoints(initSplits);
+    setBookmarkEntries(initBmEntries);
     setSavedSnapshot(
-      serializeEditsState(initialEdits, clip.title, initWords, initStyle)
+      serializeEditsState(initialEdits, clip.title, initWords, initStyle, {
+        aspectRatio: initAr,
+        cropX: initCropX,
+        splitCamX: initSplitCamX,
+        splitCamY: initSplitCamY,
+        speed: initSpeed,
+        audioFade: initFade,
+        splitPoints: initSplits,
+        bookmarkEntries: initBmEntries,
+      })
     );
     setUndoStack([]);
     setRedoStack([]);
-    setSplitPoints([]);
   }, [clip.id]);
 
   useEffect(() => {
@@ -572,22 +724,57 @@ export function ClipEditor({
     });
   };
 
-  const handleAddBookmark = async () => {
+  const handleAddBookmark = async (kind: BookmarkKind = newBmKind) => {
     const t = Number(currentTime.toFixed(2));
     if (bookmarks.some((b) => Math.abs(b - t) < 0.25)) return;
     const next = [...bookmarks, t].sort((a, b) => a - b);
+    const nextEntries: BookmarkEntry[] = [
+      ...bookmarkEntries,
+      { time_secs: t, kind, note: "" },
+    ].sort((a, b) => a.time_secs - b.time_secs);
     setBookmarks(next);
+    setBookmarkEntries(nextEntries);
     await api.updateClipBookmarks(clip.id, next).catch(() => {});
     onUpdated();
-    onNotify("Bookmark added");
+    onNotify(`Added ${kind} bookmark`);
   };
 
   const handleRemoveBookmark = async (index: number) => {
+    const removedTime = bookmarks[index];
     const next = bookmarks.filter((_, i) => i !== index);
+    const nextEntries = bookmarkEntries.filter(
+      (b) => Math.abs(b.time_secs - removedTime) > 0.25
+    );
     setBookmarks(next);
+    setBookmarkEntries(nextEntries);
     await api.updateClipBookmarks(clip.id, next).catch(() => {});
     onUpdated();
     onNotify("Bookmark removed");
+  };
+
+  const jumpToBookmark = (direction: "prev" | "next") => {
+    if (bookmarks.length === 0) return;
+    const sorted = [...bookmarks].sort((a, b) => a - b);
+    if (direction === "next") {
+      const target = sorted.find((t) => t > currentTime + 0.15) ?? sorted[0];
+      seekTo(target);
+    } else {
+      const earlier = sorted.filter((t) => t < currentTime - 0.15);
+      const target =
+        earlier.length > 0 ? earlier[earlier.length - 1] : sorted[sorted.length - 1];
+      seekTo(target);
+    }
+  };
+
+  const stepExactFrame = (deltaFrames: number) => {
+    const v = videoRef.current;
+    if (v && !v.paused) {
+      v.pause();
+      syncAllAudioTo(v.currentTime, false);
+      setPlaying(false);
+    }
+    const fps = Math.max(15, clip.fps || 60);
+    seekTo(currentTime + deltaFrames / fps);
   };
 
   const handleExtractBookmark = async (bmSecs: number, index: number) => {
@@ -629,11 +816,32 @@ export function ClipEditor({
     setPlaying(true);
   };
 
-  // Keyboard shortcuts when editing (Space play/pause, Left/Right nudge, I/O trim bounds, Ctrl+Z/Y undo/redo)
+  // Keyboard shortcuts when editing:
+  // Space play/pause, Left/Right nudge, ,/. exact 1-frame step, [/] prev/next bookmark,
+  // I/O trim bounds, S split, B bookmark, Ctrl+Z/Y undo/redo.
+  // Safely guarded when typing, focusing controls, or inside any modal dialog.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if (pendingLeaveAction !== null) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setPendingLeaveAction(null);
+        }
+        return;
+      }
+      if (gifModalOpen || audioModalOpen || confirmResetOpen) return;
+
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
         if (e.shiftKey) {
@@ -648,34 +856,76 @@ export function ClipEditor({
         handleRedo();
         return;
       }
+
+      // Guard single-key shortcuts when a button/link has focus so Space/Enter activate the button naturally
+      const onInteractiveControl = tag === "BUTTON" || tag === "A";
+      if (onInteractiveControl && e.code === "Space") return;
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+
       if (e.code === "Space") {
         e.preventDefault();
         togglePlay();
+      } else if (e.key === ",") {
+        e.preventDefault();
+        stepExactFrame(-1);
+      } else if (e.key === ".") {
+        e.preventDefault();
+        stepExactFrame(1);
+      } else if (e.key === "[") {
+        e.preventDefault();
+        jumpToBookmark("prev");
+      } else if (e.key === "]") {
+        e.preventDefault();
+        jumpToBookmark("next");
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
-        seekTo(currentTime - (e.shiftKey ? 0.1 : 1));
+        if (e.shiftKey) {
+          seekTo(currentTime - 1);
+        } else {
+          stepExactFrame(-1);
+        }
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
-        seekTo(currentTime + (e.shiftKey ? 0.1 : 1));
-      } else if (e.key.toLowerCase() === "i") {
+        if (e.shiftKey) {
+          seekTo(currentTime + 1);
+        } else {
+          stepExactFrame(1);
+        }
+      } else if (e.key.toLowerCase() === "i" && !onInteractiveControl) {
         pushUndoSnapshot();
         const nextStart = Math.max(0, Math.min(currentTime, trimEnd - 0.5));
         setEdits((p) => ({ ...p, trim_start: nextStart }));
-      } else if (e.key.toLowerCase() === "o") {
+      } else if (e.key.toLowerCase() === "o" && !onInteractiveControl) {
         pushUndoSnapshot();
         const nextEnd = Math.min(duration, Math.max(currentTime, trimStart + 0.5));
         setEdits((p) => ({ ...p, trim_end: nextEnd }));
-      } else if (e.key.toLowerCase() === "s" && !e.ctrlKey && !e.metaKey) {
+      } else if (e.key.toLowerCase() === "s" && !onInteractiveControl) {
         e.preventDefault();
         handleSplitAtPlayhead();
-      } else if (e.key.toLowerCase() === "b" && !e.ctrlKey && !e.metaKey) {
+      } else if (e.key.toLowerCase() === "b" && !onInteractiveControl) {
         e.preventDefault();
         handleAddBookmark();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [currentTime, trimStart, trimEnd, duration, playing, edits, undoStack, redoStack, bookmarks, editorMode]);
+  }, [
+    currentTime,
+    trimStart,
+    trimEnd,
+    duration,
+    playing,
+    edits,
+    undoStack,
+    redoStack,
+    bookmarks,
+    bookmarkEntries,
+    editorMode,
+    gifModalOpen,
+    audioModalOpen,
+    confirmResetOpen,
+    pendingLeaveAction,
+  ]);
 
   const commitTitle = async () => {
     const clean = title.trim();
@@ -809,9 +1059,25 @@ export function ClipEditor({
     });
   };
 
+  const currentExtraState = {
+    aspectRatio,
+    cropX,
+    splitCamX,
+    splitCamY,
+    speed,
+    audioFade,
+    splitPoints,
+    bookmarkEntries,
+  };
+
   const isDirty =
-    serializeEditsState(edits, title, subtitleWords, subtitleStyle) !==
-    savedSnapshot;
+    serializeEditsState(
+      edits,
+      title,
+      subtitleWords,
+      subtitleStyle,
+      currentExtraState
+    ) !== savedSnapshot;
 
   useEffect(() => {
     onDirtyChange?.(isDirty);
@@ -823,6 +1089,15 @@ export function ClipEditor({
       await commitTitle();
       const payload: ClipEdits = {
         ...edits,
+        aspect_ratio: aspectRatio,
+        crop_x: cropX,
+        split_cam_x: splitCamX,
+        split_cam_y: splitCamY,
+        speed,
+        fade_in_secs: audioFade ? 0.45 : 0,
+        fade_out_secs: audioFade ? 0.65 : 0,
+        split_points: splitPoints,
+        bookmark_entries: bookmarkEntries,
         subtitles:
           subtitleWords.length > 0
             ? { words: subtitleWords, style: subtitleStyle }
@@ -835,7 +1110,8 @@ export function ClipEditor({
           payload,
           title.trim() || clip.title,
           subtitleWords,
-          subtitleStyle
+          subtitleStyle,
+          currentExtraState
         )
       );
       onUpdated();
@@ -900,6 +1176,12 @@ export function ClipEditor({
     return () => window.removeEventListener("keydown", onNavKey);
   }, []);
 
+  const handleCancelExport = async () => {
+    const jobId = activeExportJobRef.current;
+    if (!jobId) return;
+    await api.cancelExport(jobId).catch(() => false);
+  };
+
   const handleExport = async (copyToClipboard: boolean) => {
     let outputPath: string | null = null;
     if (!copyToClipboard) {
@@ -916,21 +1198,49 @@ export function ClipEditor({
       outputPath = picked;
     }
 
+    const jobId = `exp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    activeExportJobRef.current = jobId;
+    setExportProgress(0);
     setExportingMode(copyToClipboard ? "copy" : "export");
+    const payloadEdits: ClipEdits = {
+      ...edits,
+      aspect_ratio: aspectRatio,
+      crop_x: cropX,
+      split_cam_x: splitCamX,
+      split_cam_y: splitCamY,
+      speed,
+      fade_in_secs: audioFade ? 0.45 : 0,
+      fade_out_secs: audioFade ? 0.65 : 0,
+      split_points: splitPoints,
+      bookmark_entries: bookmarkEntries,
+      subtitles:
+        subtitleWords.length > 0
+          ? { words: subtitleWords, style: subtitleStyle }
+          : null,
+    };
     try {
-      const res = await api.exportClip(clip.id, edits, {
-        target_size: exportPreset,
-        aspect_ratio: aspectRatio,
-        speed,
-        fade_in_secs: audioFade ? 0.45 : 0,
-        fade_out_secs: audioFade ? 0.65 : 0,
-        subtitles:
-          subtitleWords.length > 0 && subtitleStyle.enabled
-            ? { words: subtitleWords, style: subtitleStyle }
-            : null,
-        copy_to_clipboard: copyToClipboard,
-        output_path: outputPath,
-      });
+      const res = await api.exportClip(
+        clip.id,
+        payloadEdits,
+        {
+          target_size: exportPreset,
+          aspect_ratio: aspectRatio,
+          crop_x: cropX,
+          split_cam_x: splitCamX,
+          split_cam_y: splitCamY,
+          speed,
+          fade_in_secs: audioFade ? 0.45 : 0,
+          fade_out_secs: audioFade ? 0.65 : 0,
+          subtitles:
+            subtitleWords.length > 0 && subtitleStyle.enabled
+              ? { words: subtitleWords, style: subtitleStyle }
+              : null,
+          watermark: exportWatermark,
+          copy_to_clipboard: copyToClipboard,
+          output_path: outputPath,
+        },
+        jobId
+      );
       if (res.copied_to_clipboard) {
         onNotify(`Copied clip (${formatBytes(res.file_size_bytes)}) to clipboard`);
       } else {
@@ -938,9 +1248,16 @@ export function ClipEditor({
         await api.revealInExplorer(res.output_path);
       }
     } catch (e) {
-      onNotify(`Export failed: ${String(e)}`);
+      const msg = String(e);
+      if (/cancelled/i.test(msg)) {
+        onNotify("Export cancelled");
+      } else {
+        onNotify(`Export failed: ${msg}`);
+      }
     } finally {
+      activeExportJobRef.current = null;
       setExportingMode(null);
+      setExportProgress(0);
     }
   };
 
@@ -950,12 +1267,16 @@ export function ClipEditor({
       await api.grabClipFrame(clip.id, edits, {
         timestamp_secs: currentTime,
         aspect_ratio: aspectRatio,
+        crop_x: cropX,
+        split_cam_x: splitCamX,
+        split_cam_y: splitCamY,
         subtitles:
           subtitleWords.length > 0 && subtitleStyle.enabled
             ? { words: subtitleWords, style: subtitleStyle }
             : null,
         top_text: "",
         bottom_text: "",
+        watermark: exportWatermark,
         copy_to_clipboard: true,
       });
       onUpdated();
@@ -1163,18 +1484,61 @@ export function ClipEditor({
             </button>
 
             {bookmarksOpen && (
-              <div className="absolute right-0 top-full mt-1.5 w-80 rounded-lg bg-[#191b20] border border-white/[0.1] shadow-2xl z-50 overflow-hidden">
-                <div className="px-3.5 py-2.5 border-b border-white/[0.06] flex items-center justify-between gap-2">
-                  <div className="text-xs font-semibold text-white">
-                    Bookmarks ({bookmarks.length})
+              <div className="absolute right-0 top-full mt-1.5 w-[22rem] rounded-lg bg-[#191b20] border border-white/[0.1] shadow-2xl z-50 overflow-hidden">
+                <div className="px-3.5 py-2.5 border-b border-white/[0.06] space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-semibold text-white">
+                      Bookmarks ({bookmarks.length})
+                    </div>
+                    <div className="flex items-center gap-1">
+                      {bookmarks.length > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => jumpToBookmark("prev")}
+                            title="Previous bookmark ([)"
+                            aria-label="Previous bookmark"
+                            className="p-1 rounded bg-surface-2 hover:bg-surface-3 text-zinc-300 hover:text-white transition-colors"
+                          >
+                            <ChevronLeft className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => jumpToBookmark("next")}
+                            title="Next bookmark (])"
+                            aria-label="Next bookmark"
+                            className="p-1 rounded bg-surface-2 hover:bg-surface-3 text-zinc-300 hover:text-white transition-colors"
+                          >
+                            <ChevronRight className="w-3.5 h-3.5" />
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleAddBookmark(newBmKind)}
+                        className="px-2.5 py-1 rounded-md bg-accent hover:bg-accent-hover text-[11px] font-semibold text-white transition-colors"
+                      >
+                        + {formatDuration(currentTime)}
+                      </button>
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={handleAddBookmark}
-                    className="px-2.5 py-1 rounded-md bg-accent hover:bg-accent-hover text-[11px] font-semibold text-white transition-colors"
-                  >
-                    + Add at {formatDuration(currentTime)}
-                  </button>
+                  <div className="flex items-center gap-1">
+                    {BOOKMARK_KINDS.map((k) => (
+                      <button
+                        key={k.id}
+                        type="button"
+                        onClick={() => setNewBmKind(k.id)}
+                        className={`flex-1 py-1 rounded text-[10px] font-semibold flex items-center justify-center gap-1 transition-colors ${
+                          newBmKind === k.id
+                            ? "bg-white/[0.1] text-white"
+                            : "bg-surface-0/70 text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        <span className={`w-1.5 h-1.5 rounded-full ${k.dot}`} />
+                        {k.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
                 {bookmarks.length === 0 ? (
@@ -1182,8 +1546,8 @@ export function ClipEditor({
                     <div className="text-xs font-medium text-zinc-300">
                       No bookmarks on this clip yet
                     </div>
-                    <div className="text-[11px] text-zinc-500 leading-relaxed">
-                      Press <kbd className="px-1 py-0.5 rounded bg-surface-0 text-zinc-300 font-mono text-[10px]">B</kbd> while watching or use your in-game bookmark hotkey to mark moments.
+                    <div className="text-[11px] text-zinc-400 leading-relaxed">
+                      Press <kbd className="px-1 py-0.5 rounded bg-surface-0 text-zinc-200 font-mono text-[10px]">B</kbd> to mark moments, or <kbd className="px-1 py-0.5 rounded bg-surface-0 text-zinc-200 font-mono text-[10px]">[</kbd> / <kbd className="px-1 py-0.5 rounded bg-surface-0 text-zinc-200 font-mono text-[10px]">]</kbd> to jump between them.
                     </div>
                   </div>
                 ) : (
@@ -1191,55 +1555,86 @@ export function ClipEditor({
                     <div className="max-h-64 overflow-y-auto divide-y divide-white/[0.05]">
                       {bookmarks.map((bm, idx) => {
                         const busy = extractingBmIdx === idx;
+                        const entry = bookmarkEntries.find(
+                          (b) => Math.abs(b.time_secs - bm) < 0.25
+                        );
+                        const kindMeta = bookmarkKindMeta(entry?.kind);
+                        const kind = kindMeta.id;
+                        const dotCls = kindMeta.dot;
                         return (
                           <div
                             key={`${bm}-${idx}`}
-                            className="px-3 py-2 flex items-center justify-between gap-2 hover:bg-white/[0.03] transition-colors"
+                            className="px-3 py-2 space-y-1.5 hover:bg-white/[0.03] transition-colors"
                           >
-                            <button
-                              type="button"
-                              onClick={() => seekTo(bm)}
-                              className="flex items-center gap-2 min-w-0 text-left group"
-                            >
-                              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />
-                              <span className="font-mono text-xs font-semibold text-zinc-100 group-hover:text-accent tabular-nums">
-                                {formatDuration(bm)}
-                              </span>
-                              <span className="text-[11px] text-zinc-500 truncate">
-                                Moment #{idx + 1}
-                              </span>
-                            </button>
+                            <div className="flex items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => seekTo(bm)}
+                                className="flex items-center gap-2 min-w-0 text-left group"
+                              >
+                                <span className={`w-2 h-2 rounded-full ${dotCls} shrink-0`} />
+                                <span className="font-mono text-xs font-semibold text-zinc-100 group-hover:text-accent tabular-nums">
+                                  {formatDuration(bm)}
+                                </span>
+                                <span className="text-[10px] uppercase tracking-wide font-semibold text-zinc-400">
+                                  {kind}
+                                </span>
+                              </button>
 
-                            <div className="flex items-center gap-1 shrink-0">
-                              <button
-                                type="button"
-                                disabled={extractingBmIdx !== null}
-                                onClick={() => handleExtractBookmark(bm, idx)}
-                                title="Create a standalone ±15s highlight clip in your library without modifying this recording"
-                                className="px-2 py-1 rounded bg-surface-2 hover:bg-accent hover:text-white disabled:opacity-45 text-[11px] font-semibold text-zinc-200 flex items-center gap-1 transition-colors"
-                              >
-                                {busy ? (
-                                  <Loader2 className="w-3 h-3 animate-spin" />
-                                ) : (
-                                  <Scissors className="w-3 h-3" />
-                                )}
-                                Save ±15s
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleRemoveBookmark(idx)}
-                                title="Remove bookmark"
-                                className="p-1 rounded text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 transition-colors"
-                              >
-                                <X className="w-3.5 h-3.5" />
-                              </button>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={extractingBmIdx !== null}
+                                  onClick={() => handleExtractBookmark(bm, idx)}
+                                  title="Create a standalone ±15s highlight clip without modifying this recording"
+                                  className="px-2 py-1 rounded bg-surface-2 hover:bg-accent hover:text-white disabled:opacity-45 text-[11px] font-semibold text-zinc-200 flex items-center gap-1 transition-colors"
+                                >
+                                  {busy ? (
+                                    <Loader2 className="w-3 h-3 animate-spin" />
+                                  ) : (
+                                    <Scissors className="w-3 h-3" />
+                                  )}
+                                  Save ±15s
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label="Remove bookmark"
+                                  onClick={() => handleRemoveBookmark(idx)}
+                                  title="Remove bookmark"
+                                  className="p-1 rounded text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10 transition-colors"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
                             </div>
+                            <input
+                              type="text"
+                              value={entry?.note ?? ""}
+                              placeholder="Add a short VOD note..."
+                              onChange={(e) => {
+                                const note = e.target.value;
+                                setBookmarkEntries((prev) => {
+                                  const exists = prev.some(
+                                    (b) => Math.abs(b.time_secs - bm) < 0.25
+                                  );
+                                  if (exists) {
+                                    return prev.map((b) =>
+                                      Math.abs(b.time_secs - bm) < 0.25
+                                        ? { ...b, note }
+                                        : b
+                                    );
+                                  }
+                                  return [...prev, { time_secs: bm, kind, note }];
+                                });
+                              }}
+                              className="w-full bg-surface-0/80 border border-white/[0.06] rounded px-2 py-1 text-[11px] text-zinc-200 placeholder:text-zinc-500 focus:outline-none focus:border-accent"
+                            />
                           </div>
                         );
                       })}
                     </div>
-                    <div className="px-3.5 py-2 border-t border-white/[0.06] bg-surface-0/60 text-[10px] text-zinc-500">
-                      Saving creates a separate highlight clip without changing this recording.
+                    <div className="px-3.5 py-2 border-t border-white/[0.06] bg-surface-0/60 text-[10px] text-zinc-400">
+                      Press <kbd className="font-mono text-zinc-200">[</kbd> / <kbd className="font-mono text-zinc-200">]</kbd> to jump · <kbd className="font-mono text-zinc-200">,</kbd> / <kbd className="font-mono text-zinc-200">.</kbd> to step 1 frame
                     </div>
                   </>
                 )}
@@ -1247,13 +1642,25 @@ export function ClipEditor({
             )}
           </div>
 
+          {onOpenInClippyCut && (
+            <button
+              type="button"
+              onClick={() => onOpenInClippyCut(clip)}
+              title="Open this clip in the full multi-track Video Editor"
+              className="px-3 py-2 rounded-xl border bg-surface-2 hover:bg-surface-3 border-zinc-800 text-xs font-semibold text-zinc-200 hover:text-white flex items-center gap-1.5 transition-colors"
+            >
+              <Scissors className="w-3.5 h-3.5 text-accent" />
+              Open in Video Editor
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setEditorMode((m) => !m)}
             title={
               editorMode
-                ? "Switch back to compact Quick View"
-                : "Open Premiere-style multi-track timeline editor"
+                ? "Switch back to compact Quick Edit view"
+                : "Expand audio tracks and waveform timeline below"
             }
             className={`px-3 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition-all ${
               editorMode
@@ -1262,7 +1669,7 @@ export function ClipEditor({
             }`}
           >
             <LayoutList className="w-3.5 h-3.5 text-accent" />
-            {editorMode ? "Quick View" : "Editor Mode"}
+            {editorMode ? "Quick Edit" : "Track View"}
           </button>
 
           <div className="w-px h-5 bg-zinc-800 mx-0.5" />
@@ -1306,6 +1713,14 @@ export function ClipEditor({
           </button>
           <button
             type="button"
+            onClick={() => api.revealInExplorer(clip.file_path)}
+            title="Show original raw file in File Explorer"
+            className="p-2 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-800 text-zinc-400 hover:text-white transition-colors"
+          >
+            <FolderOpen className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
             onClick={() => onRequestDelete(clip)}
             title="Delete clip"
             className="p-2 rounded-xl bg-surface-2 hover:bg-rose-500/15 border border-zinc-800 hover:border-rose-500/40 text-zinc-400 hover:text-rose-400 transition-colors"
@@ -1326,13 +1741,19 @@ export function ClipEditor({
           <div className={`flex flex-col min-h-0 ${editorMode ? "p-3.5 pb-2.5 gap-2.5" : "p-6 gap-4"} overflow-hidden`}>
             <div
               ref={videoContainerRef}
-              onClick={togglePlay}
+              onClick={() => {
+                if (cropDragMovedRef.current) {
+                  cropDragMovedRef.current = false;
+                  return;
+                }
+                togglePlay();
+              }}
               onDoubleClick={(e) => {
                 e.stopPropagation();
                 toggleFullscreen();
               }}
               className={`relative flex-1 min-h-[180px] bg-black overflow-hidden flex items-center justify-center cursor-pointer group ${
-                isFullscreen ? "rounded-none border-0" : "rounded-2xl border border-zinc-800"
+                isFullscreen ? "rounded-none border-0" : "rounded-xl border border-white/[0.08]"
               }`}
             >
               <video
@@ -1364,13 +1785,15 @@ export function ClipEditor({
                             prev,
                             title,
                             subtitleWords,
-                            subtitleStyle
+                            subtitleStyle,
+                            currentExtraState
                           )
                             ? serializeEditsState(
                                 updated,
                                 title,
                                 subtitleWords,
-                                subtitleStyle
+                                subtitleStyle,
+                                currentExtraState
                               )
                             : snap
                         );
@@ -1387,16 +1810,80 @@ export function ClipEditor({
                 }}
                 className="w-full h-full object-contain"
               />
-              {/* Live visual crop frame guide for 9:16 Vertical (Shorts/TikTok) or 1:1 Square */}
-              {aspectRatio !== "original" && (
-                <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                  <div
-                    className={`h-full border-2 border-accent/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.58)] ${
-                      aspectRatio === "vertical9x16"
-                        ? "aspect-[9/16]"
-                        : "aspect-square"
-                    }`}
-                  />
+              {/* Draggable visual crop frame guide for 9:16, Split 9:16, 4:5, or 1:1 */}
+              {aspectRatio !== "original" && aspectRatio !== "vertical9x16_blur" && (() => {
+                const targetRatio =
+                  aspectRatio === "vertical9x16"
+                    ? 9 / 16
+                    : aspectRatio === "vertical9x16_split"
+                      ? 1080 / Math.round(1920 * 0.62)
+                      : aspectRatio === "portrait4x5"
+                        ? 4 / 5
+                        : 1;
+                const srcRatio =
+                  clip.width > 0 && clip.height > 0
+                    ? clip.width / clip.height
+                    : 16 / 9;
+                const widthPct = Math.min(100, (targetRatio / srcRatio) * 100);
+                const leftPct = (100 - widthPct) * cropX;
+                return (
+                  <div className="pointer-events-none absolute inset-0">
+                    <div
+                      onMouseDown={(e) => {
+                        e.stopPropagation();
+                        const container = videoContainerRef.current;
+                        if (!container) return;
+                        const rect = container.getBoundingClientRect();
+                        const startX = e.clientX;
+                        const startCrop = cropX;
+                        const availPx = Math.max(1, rect.width * (1 - widthPct / 100));
+                        cropDragMovedRef.current = false;
+                        const onMove = (ev: MouseEvent) => {
+                          const dx = ev.clientX - startX;
+                          if (Math.abs(dx) > 3) cropDragMovedRef.current = true;
+                          setCropX(Math.max(0, Math.min(1, startCrop + dx / availPx)));
+                        };
+                        const onUp = () => {
+                          window.removeEventListener("mousemove", onMove);
+                          window.removeEventListener("mouseup", onUp);
+                        };
+                        window.addEventListener("mousemove", onMove);
+                        window.addEventListener("mouseup", onUp);
+                      }}
+                      title="Drag left or right to reframe your crop"
+                      style={{
+                        left: `${leftPct}%`,
+                        width: `${widthPct}%`,
+                      }}
+                      className="pointer-events-auto cursor-ew-resize absolute top-0 bottom-0 border-2 border-accent/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.58)] flex items-start justify-center"
+                    >
+                      <span className="mt-2 px-2 py-0.5 rounded bg-black/75 text-[10px] font-semibold text-zinc-100 select-none">
+                        {aspectRatio === "vertical9x16_split"
+                          ? "Top Gameplay · Drag to Pan"
+                          : "Drag to Pan Crop"}
+                      </span>
+                    </div>
+                    {aspectRatio === "vertical9x16_split" && (
+                      <div
+                        style={{
+                          left: `${Math.max(0, Math.min(62, splitCamX * 100 - 19))}%`,
+                          top: `${Math.max(0, Math.min(66, splitCamY * 100 - 17))}%`,
+                          width: "38%",
+                          height: "34%",
+                        }}
+                        className="pointer-events-none absolute border-2 border-dashed border-sky-400/90 rounded-sm bg-sky-400/10 flex items-start justify-start p-1"
+                      >
+                        <span className="px-1.5 py-0.5 rounded bg-black/80 text-[10px] font-semibold text-sky-300">
+                          Bottom HUD / Cam
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+              {aspectRatio === "vertical9x16_blur" && (
+                <div className="pointer-events-none absolute top-3 left-3 px-2.5 py-1 rounded-md bg-black/75 border border-white/15 text-[11px] font-semibold text-zinc-100">
+                  9:16 Blurred Fit (1080×1920) · Full 16:9 gameplay kept
                 </div>
               )}
               {/* Interactive Irreversible Privacy Redaction boxes */}
@@ -1409,11 +1896,13 @@ export function ClipEditor({
                 onStartDrag={() => pushUndoSnapshot()}
                 onChangeBoxes={handleChangePrivacyBoxes}
               />
-              {/* Live animated CapCut-style subtitle preview */}
+              {/* Live animated CapCut-style subtitle preview aligned to active crop frame */}
               <SubtitleLiveOverlay
                 words={subtitleWords}
                 style={subtitleStyle}
                 currentTime={currentTime}
+                aspectRatio={aspectRatio}
+                cropX={cropX}
               />
               {!playing && (
                 <div className="absolute inset-0 bg-black/25 flex items-center justify-center">
@@ -1465,6 +1954,27 @@ export function ClipEditor({
                       Preview Trim
                     </button>
 
+                    <div className="flex items-center gap-0.5">
+                      <button
+                        type="button"
+                        onClick={() => stepExactFrame(-1)}
+                        title={`Step back 1 frame (← or , · ${clip.fps || 60}fps)`}
+                        aria-label="Step back 1 frame"
+                        className="p-1.5 rounded-lg bg-surface-2 hover:bg-surface-3 border border-white/[0.06] text-zinc-300 hover:text-white transition-colors"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => stepExactFrame(1)}
+                        title={`Step forward 1 frame (→ or . · ${clip.fps || 60}fps)`}
+                        aria-label="Step forward 1 frame"
+                        className="p-1.5 rounded-lg bg-surface-2 hover:bg-surface-3 border border-white/[0.06] text-zinc-300 hover:text-white transition-colors"
+                      >
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
                     <div className="text-xs font-medium text-zinc-200 tabular-nums pl-1">
                       {formatDuration(currentTime)}{" "}
                       <span className="text-zinc-500">
@@ -1505,6 +2015,7 @@ export function ClipEditor({
                   filmstripUrl={filmstripUrl}
                   waveform={waveform}
                   bookmarks={bookmarks}
+                  bookmarkNotes={bookmarkNotes}
                   onSeek={seekTo}
                   onTrimDragStart={() => pushUndoSnapshot()}
                   onChangeTrim={(start, end) =>
@@ -1929,16 +2440,96 @@ export function ClipEditor({
                     },
                     {
                       value: "vertical9x16",
-                      label: "9:16 Vertical",
-                      hint: "Centered crop for TikTok & Shorts",
+                      label: "9:16 TikTok & Shorts (1080×1920)",
+                      hint: "Full HD pannable crop",
+                    },
+                    {
+                      value: "vertical9x16_split",
+                      label: "9:16 Split Gameplay + HUD/Cam",
+                      hint: "Gameplay on top, zoomed cam/HUD below",
+                    },
+                    {
+                      value: "vertical9x16_blur",
+                      label: "9:16 Blurred Fit (1080×1920)",
+                      hint: "Full gameplay over blurred backdrop",
+                    },
+                    {
+                      value: "portrait4x5",
+                      label: "4:5 Instagram & X (1080×1350)",
+                      hint: "Tall feed portrait crop",
                     },
                     {
                       value: "square1x1",
-                      label: "1:1 Square",
+                      label: "1:1 Square (1080×1080)",
                       hint: "Centered square crop",
                     },
                   ]}
                 />
+
+                {aspectRatio !== "original" && aspectRatio !== "vertical9x16_blur" && (
+                  <div className="rounded-lg bg-surface-0/75 border border-white/[0.06] px-2.5 py-2 space-y-2">
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-zinc-300 font-medium">Horizontal Pan</span>
+                        <button
+                          type="button"
+                          onClick={() => setCropX(0.5)}
+                          className="text-[10px] text-zinc-400 hover:text-accent tabular-nums"
+                        >
+                          {Math.round(cropX * 100)}% (Reset)
+                        </button>
+                      </div>
+                      <input
+                        type="range"
+                        aria-label="Crop horizontal pan"
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        value={cropX}
+                        onChange={(e) => setCropX(parseFloat(e.target.value))}
+                        className="w-full clippy-slider"
+                      />
+                    </div>
+                    {aspectRatio === "vertical9x16_split" && (
+                      <div className="space-y-1">
+                        <div className="text-[10px] font-medium text-zinc-400">
+                          Bottom HUD / Facecam Corner
+                        </div>
+                        <div className="grid grid-cols-4 gap-1">
+                          {(
+                            [
+                              { label: "Top-L", x: 0.16, y: 0.18 },
+                              { label: "Top-R", x: 0.84, y: 0.18 },
+                              { label: "Bot-L", x: 0.16, y: 0.82 },
+                              { label: "Bot-R", x: 0.84, y: 0.82 },
+                            ] as const
+                          ).map((preset) => {
+                            const active =
+                              Math.abs(splitCamX - preset.x) < 0.05 &&
+                              Math.abs(splitCamY - preset.y) < 0.05;
+                            return (
+                              <button
+                                key={preset.label}
+                                type="button"
+                                onClick={() => {
+                                  setSplitCamX(preset.x);
+                                  setSplitCamY(preset.y);
+                                }}
+                                className={`py-1 rounded text-[10px] font-semibold transition-colors ${
+                                  active
+                                    ? "bg-sky-500/25 text-sky-300"
+                                    : "bg-surface-2 text-zinc-400 hover:text-white"
+                                }`}
+                              >
+                                {preset.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <Select<ExportTargetSize>
                   value={exportPreset}
@@ -1950,19 +2541,19 @@ export function ClipEditor({
                       hint: "No extra compression",
                     },
                     {
-                      value: "discord10_mb",
-                      label: "Compact (under 10 MB)",
-                      hint: "Best for quick chat uploads",
-                    },
-                    {
-                      value: "discord25_mb",
-                      label: "Medium (under 25 MB)",
-                      hint: "Balanced quality & size",
+                      value: "discord20_mb",
+                      label: "Discord Free (under 20 MB)",
+                      hint: "Fits standard Discord upload limit",
                     },
                     {
                       value: "discord50_mb",
-                      label: "High (under 50 MB)",
-                      hint: "Higher bitrate",
+                      label: "Discord Nitro Basic (under 50 MB)",
+                      hint: "Nitro Basic & Level 2 boosted servers",
+                    },
+                    {
+                      value: "discord100_mb",
+                      label: "High (under 100 MB)",
+                      hint: "Level 3 servers & Nitro (up to 1 GB)",
                     },
                   ]}
                 />
@@ -1977,7 +2568,45 @@ export function ClipEditor({
                     ariaLabel="Smooth Audio Fade In and Out"
                   />
                 </div>
+
+                <div className="flex items-center justify-between px-0.5">
+                  <span
+                    className="text-[11px] font-medium text-zinc-300"
+                    title="Adds a subtle corner badge on exported clips & GIFs (raw clips are never touched)"
+                  >
+                    Clippy Watermark
+                  </span>
+                  <ToggleSwitch
+                    checked={exportWatermark}
+                    onChange={(v) => onToggleExportWatermark?.(v)}
+                    ariaLabel="Clippy Watermark"
+                  />
+                </div>
               </div>
+
+              {exportingMode !== null && (
+                <div className="rounded-lg bg-surface-0 border border-white/[0.08] px-3 py-2 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-semibold text-zinc-200 flex items-center gap-1.5 tabular-nums">
+                      <Loader2 className="w-3 h-3 animate-spin text-accent" />
+                      {exportingMode === "copy" ? "Preparing copy…" : "Exporting…"} {exportProgress}%
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleCancelExport}
+                      className="text-[11px] font-semibold text-rose-400 hover:text-rose-300 transition-colors"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-surface-2 overflow-hidden">
+                    <div
+                      className="h-full bg-accent transition-[width] duration-150"
+                      style={{ width: `${Math.max(4, exportProgress)}%` }}
+                    />
+                  </div>
+                </div>
+              )}
 
               <div className="grid grid-cols-2 gap-2 pt-0.5">
                 <button
@@ -2088,6 +2717,7 @@ export function ClipEditor({
                 trackVolumes={edits.track_volumes}
                 trackMutes={edits.track_mutes}
                 bookmarks={bookmarks}
+                bookmarkNotes={bookmarkNotes}
                 videoSpec={`${clip.height}p · ${clip.fps}fps`}
                 onTogglePlay={togglePlay}
                 onPreviewTrim={previewTrim}
@@ -2120,6 +2750,9 @@ export function ClipEditor({
       {/* Unsaved Edits Prompt when leaving clip */}
       {pendingLeaveAction !== null && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Unsaved changes"
           onClick={() => setPendingLeaveAction(null)}
           className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
         >
@@ -2182,6 +2815,11 @@ export function ClipEditor({
         clip={clip}
         edits={edits}
         aspectRatio={aspectRatio}
+        cropX={cropX}
+        splitCamX={splitCamX}
+        splitCamY={splitCamY}
+        watermark={exportWatermark}
+        onToggleWatermark={(v) => onToggleExportWatermark?.(v)}
         initialStartSecs={currentTime}
         durationSecs={duration}
         defaultExportDir={defaultExportDir}
@@ -2213,6 +2851,10 @@ export function ClipEditor({
         onConfirm={() => {
           setConfirmResetOpen(false);
           pushUndoSnapshot();
+          setAspectRatio("original");
+          setCropX(0.5);
+          setSplitCamX(0.85);
+          setSplitCamY(0.82);
           setSpeed(1);
           setSplitPoints([]);
           setAudioFade(false);

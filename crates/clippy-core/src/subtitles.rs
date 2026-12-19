@@ -145,6 +145,25 @@ pub fn get_whisper_status() -> WhisperStatus {
     }
 }
 
+/// Returns `(whisper_cli, model_path)` for the fastest locally installed Whisper model,
+/// used for low-latency offline voice-trigger verification without extra downloads.
+pub fn find_fastest_whisper_pair() -> Option<(PathBuf, PathBuf)> {
+    let cli = find_whisper_cli()?;
+    let dir = whisper_dir();
+    for name in [
+        "ggml-tiny.en.bin",
+        "ggml-base.en.bin",
+        "ggml-small.en.bin",
+        "ggml-large-v3-turbo-q5_0.bin",
+    ] {
+        let p = dir.join(name);
+        if p.exists() {
+            return Some((cli, p));
+        }
+    }
+    None
+}
+
 /// Ensures local `whisper-cli.exe` and the selected English model (`base` or `small`) are
 /// installed on-demand inside `%APPDATA%\Clippy\Clippy\data\whisper`.
 pub fn ensure_whisper_installed(model_tier: &str) -> Result<(PathBuf, PathBuf)> {
@@ -441,9 +460,37 @@ fn escape_ass_text(s: &str) -> String {
         .replace('}', "\\}")
 }
 
+/// Maps a source clip timestamp through ordered kept intervals (after subtracting middle cuts)
+/// into the concatenated output timeline before speed scaling.
+pub fn remap_interval_through_kept(
+    w_start: f64,
+    w_end: f64,
+    kept_segments: &[(f64, f64)],
+) -> Option<(f64, f64)> {
+    let mut acc = 0.0f64;
+    let mut out_start: Option<f64> = None;
+    let mut out_end: Option<f64> = None;
+    for &(seg_s, seg_e) in kept_segments {
+        let seg_len = (seg_e - seg_s).max(0.0);
+        if w_end > seg_s && w_start < seg_e {
+            let cs = w_start.max(seg_s) - seg_s + acc;
+            let ce = w_end.min(seg_e) - seg_s + acc;
+            if ce - cs > 0.01 {
+                out_start = Some(out_start.map_or(cs, |prev| prev.min(cs)));
+                out_end = Some(out_end.map_or(ce, |prev| prev.max(ce)));
+            }
+        }
+        acc += seg_len;
+    }
+    match (out_start, out_end) {
+        (Some(s), Some(e)) if e > s => Some((s, e)),
+        _ => None,
+    }
+}
+
 /// Generates a styled CapCut-style ASS (Advanced SubStation Alpha) subtitle file
 /// with per-word active color highlight + smooth pop scale animation, synced to
-/// the trimmed & speed-adjusted export timeline.
+/// the trimmed, cut-adjusted & speed-scaled export timeline.
 pub fn write_capcut_ass_file(
     out_path: &Path,
     payload: &SubtitleExportPayload,
@@ -451,21 +498,29 @@ pub fn write_capcut_ass_file(
     play_res_y: u32,
     trim_start: f64,
     trim_end: f64,
+    kept_segments: &[(f64, f64)],
     speed: f32,
 ) -> Result<()> {
     let style = &payload.style;
     let speed = speed.clamp(0.25, 2.0) as f64;
     let per_line = style.words_per_line.clamp(1, 6);
+    let fallback_seg = [(trim_start, trim_end)];
+    let segments = if kept_segments.is_empty() {
+        &fallback_seg[..]
+    } else {
+        kept_segments
+    };
 
-    // Filter & remap word timestamps into trimmed + speed-scaled output timeline
+    // Filter & remap word timestamps through kept segments (honoring middle cuts) + speed scale
     let mut mapped: Vec<SubtitleWord> = payload
         .words
         .iter()
-        .filter(|w| w.end_secs > trim_start && w.start_secs < trim_end && !w.text.trim().is_empty())
-        .map(|w| {
-            let s = ((w.start_secs - trim_start).max(0.0)) / speed;
-            let e = ((w.end_secs.min(trim_end) - trim_start).max(0.05)) / speed;
-            SubtitleWord {
+        .filter(|w| !w.text.trim().is_empty())
+        .filter_map(|w| {
+            let (s_raw, e_raw) = remap_interval_through_kept(w.start_secs, w.end_secs, segments)?;
+            let s = s_raw.max(0.0) / speed;
+            let e = e_raw.max(s_raw + 0.05) / speed;
+            Some(SubtitleWord {
                 text: if style.uppercase {
                     w.text.to_uppercase()
                 } else {
@@ -473,7 +528,7 @@ pub fn write_capcut_ass_file(
                 },
                 start_secs: s,
                 end_secs: e.max(s + 0.05),
-            }
+            })
         })
         .collect();
 
@@ -500,8 +555,12 @@ pub fn write_capcut_ass_file(
 
     let primary_bgr = hex_to_ass_bgr(&style.text_color);
     let highlight_bgr = hex_to_ass_bgr(&style.highlight_color);
-    let scale_factor = (play_res_y as f32 / 720.0).clamp(0.85, 2.2);
+    // Scale proportionally to BOTH width and height so narrow 9:16 (1080x1920) exports never overflow
+    let scale_factor = (play_res_x as f32 / 1280.0)
+        .min(play_res_y as f32 / 720.0)
+        .clamp(0.72, 2.2);
     let scaled_font = ((style.font_size as f32) * scale_factor).round() as u32;
+    let margin_lr = ((play_res_x as f32) * 0.06).round().clamp(32.0, 96.0) as u32;
 
     let (border_style, outline, shadow, back_color) = match style.preset.as_str() {
         "clean_bar" => (3, 10, 0, "&H55000000"),
@@ -509,20 +568,24 @@ pub fn write_capcut_ass_file(
         _ => (1, 6, 3, "&H80000000"), // capcut_pop
     };
 
-    let cx = play_res_x / 2;
-    let cy = ((play_res_y as f64) * (style.position_y.clamp(10, 92) as f64 / 100.0)).round() as u32;
+    // Position via Alignment=2 (bottom-center) + MarginV rather than \pos() so libass wraps
+    // cleanly within MarginL/MarginR using WrapStyle: 0 on narrow portrait canvases.
+    let pos_pct = style.position_y.clamp(10, 90) as f64 / 100.0;
+    let margin_v = (((1.0 - pos_pct) * play_res_y as f64) - (scaled_font as f64 * 0.5))
+        .round()
+        .clamp(24.0, (play_res_y.saturating_sub(scaled_font + 24)) as f64) as u32;
 
     let mut ass = String::new();
     ass.push_str("[Script Info]\n");
     ass.push_str("ScriptType: v4.00+\n");
     ass.push_str(&format!("PlayResX: {play_res_x}\n"));
     ass.push_str(&format!("PlayResY: {play_res_y}\n"));
-    ass.push_str("WrapStyle: 2\nScaledBorderAndShadow: yes\n\n");
+    ass.push_str("WrapStyle: 0\nScaledBorderAndShadow: yes\n\n");
 
     ass.push_str("[V4+ Styles]\n");
     ass.push_str("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n");
     ass.push_str(&format!(
-        "Style: CapCut,{},{},{},{},&H00000000,{},-1,0,0,0,100,100,0,0,{},{},{},5,40,40,40,1\n\n",
+        "Style: CapCut,{},{},{},{},&H00000000,{},-1,0,0,0,100,100,0,0,{},{},{},2,{},{},{},1\n\n",
         style.font_family,
         scaled_font,
         primary_bgr,
@@ -531,6 +594,9 @@ pub fn write_capcut_ass_file(
         border_style,
         outline,
         shadow,
+        margin_lr,
+        margin_lr,
+        margin_v,
     ));
 
     ass.push_str("[Events]\n");
@@ -544,7 +610,7 @@ pub fn write_capcut_ass_file(
                 .map(|next| next.start_secs.max(active_word.end_secs).min(active_word.end_secs + 0.35))
                 .unwrap_or(active_word.end_secs);
 
-            let mut line = format!("{{\\an5\\pos({cx},{cy})}}");
+            let mut line = String::from("{\\an2}");
             for (i, w) in phrase.iter().enumerate() {
                 if i > 0 {
                     line.push(' ');
@@ -595,5 +661,31 @@ mod tests {
             "mismatched sha256 must fail"
         );
         let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn subtitle_remap_subtracts_middle_cuts_and_wraps_portrait() {
+        // Kept [2..5] (3s) and [10..15] (5s) -> word at 11..12 should land at 4..5
+        let kept = vec![(2.0, 5.0), (10.0, 15.0)];
+        assert_eq!(remap_interval_through_kept(6.0, 8.0, &kept), None);
+        let (s, e) = remap_interval_through_kept(11.0, 12.0, &kept).expect("mapped");
+        assert!((s - 4.0).abs() < 0.001 && (e - 5.0).abs() < 0.001);
+
+        let p = std::env::temp_dir().join(format!("clippy-sub-test-{}.ass", uuid::Uuid::new_v4()));
+        let payload = SubtitleExportPayload {
+            words: vec![
+                SubtitleWord { text: "first".into(), start_secs: 2.5, end_secs: 3.0 },
+                SubtitleWord { text: "cutout".into(), start_secs: 6.5, end_secs: 7.0 },
+                SubtitleWord { text: "after".into(), start_secs: 11.0, end_secs: 11.5 },
+            ],
+            style: SubtitleStyle { enabled: true, ..Default::default() },
+        };
+        write_capcut_ass_file(&p, &payload, 1080, 1920, 2.0, 15.0, &kept, 1.0).expect("write ass");
+        let ass = fs::read_to_string(&p).expect("read ass");
+        let _ = fs::remove_file(&p);
+        assert!(ass.contains("WrapStyle: 0"), "portrait ASS must smart-wrap");
+        assert!(!ass.contains("\\pos("), "ASS should not disable wrapping with \\pos");
+        assert!(!ass.contains("CUTOUT"), "cut words must be omitted");
+        assert!(ass.contains("0:00:04.00"), "post-cut word must shift earlier by cut duration");
     }
 }

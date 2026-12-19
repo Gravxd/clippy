@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Camera,
   Copy,
@@ -46,6 +46,18 @@ export function ScreenshotGallery({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const renameRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!lightbox) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setLightbox(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lightbox]);
 
   const gameCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -233,12 +245,22 @@ export function ScreenshotGallery({
               return (
                 <div
                   key={shot.id}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`View screenshot ${shot.title}`}
                   onClick={() => !isRenaming && setLightbox(shot)}
+                  onKeyDown={(e) => {
+                    if (isRenaming || e.target !== e.currentTarget) return;
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setLightbox(shot);
+                    }
+                  }}
                   onContextMenu={(e) => {
                     e.preventDefault();
                     setMenu({ x: e.clientX, y: e.clientY, shot });
                   }}
-                  className="group rounded-2xl bg-surface-1 border border-zinc-800/90 hover:border-accent/60 overflow-hidden cursor-pointer transition-all hover:-translate-y-0.5 hover:shadow-xl hover:shadow-black/40"
+                  className="group rounded-lg bg-surface-2 hover:bg-surface-3/90 border border-white/[0.06] overflow-hidden cursor-pointer transition-colors"
                 >
                   <div className="relative aspect-video bg-surface-0 overflow-hidden">
                     <img
@@ -253,6 +275,7 @@ export function ScreenshotGallery({
                     </div>
                     <button
                       type="button"
+                      aria-label={shot.favorite ? "Remove from Favorites" : "Add to Favorites"}
                       onClick={(e) => {
                         e.stopPropagation();
                         onToggleFavorite(shot);
@@ -260,7 +283,7 @@ export function ScreenshotGallery({
                       className={`absolute top-2.5 right-2.5 p-1.5 rounded-lg backdrop-blur transition-colors ${
                         shot.favorite
                           ? "bg-amber-400/20 text-amber-400"
-                          : "bg-black/50 text-zinc-300 opacity-0 group-hover:opacity-100 hover:text-amber-400"
+                          : "bg-black/50 text-zinc-300 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 hover:text-amber-400"
                       }`}
                     >
                       <Star
@@ -341,6 +364,9 @@ export function ScreenshotGallery({
       {/* Full-size Lightbox */}
       {lightbox && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightbox.title}
           onClick={() => setLightbox(null)}
           className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex flex-col items-center justify-center p-8"
         >

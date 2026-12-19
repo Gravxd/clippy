@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AlertTriangle } from "lucide-react";
-import { api, formatBytes } from "./api";
+import { api, clipHasSavedEdits, formatBytes } from "./api";
 import type {
   AppConfig,
   CaptureTargetOverride,
@@ -16,6 +16,7 @@ import { Sidebar, type NavTab, type SidebarGameEntry } from "./components/Sideba
 import { ClipLibrary } from "./components/ClipLibrary";
 import { ScreenshotGallery } from "./components/ScreenshotGallery";
 import { ClipEditor } from "./components/ClipEditor";
+import { ClippyCutView } from "./components/ClippyCutView";
 import { PluginsView } from "./components/PluginsView";
 import { SettingsView, type SettingsSection } from "./components/SettingsView";
 import { ConfirmModal } from "./components/ConfirmModal";
@@ -49,12 +50,14 @@ export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("clips");
   const [sidebarGame, setSidebarGame] = useState<string>("All");
   const [settingsSection, setSettingsSection] = useState<SettingsSection | undefined>(undefined);
+  const [settingsTab, setSettingsTab] = useState<string | undefined>(undefined);
   const [clips, setClips] = useState<ClipRecord[]>([]);
   const [screenshots, setScreenshots] = useState<ScreenshotRecord[]>([]);
   const [gameIcons, setGameIcons] = useState<Record<string, string>>({});
   const [selectedClip, setSelectedClip] = useState<ClipRecord | null>(null);
+  const [incomingStudioClips, setIncomingStudioClips] = useState<ClipRecord[] | null>(null);
   const [editorQueueIds, setEditorQueueIds] = useState<string[]>([]);
-  const [editorMode, setEditorMode] = useState(false);
+  const [, setEditorMode] = useState(false);
   const [editorDirty, setEditorDirty] = useState(false);
   const editorDirtyRef = useRef(false);
   const bypassCloseRef = useRef(false);
@@ -75,18 +78,36 @@ export function App() {
 
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [toastVisible, setToastVisible] = useState(false);
+  const [toastIsError, setToastIsError] = useState(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const notify = useCallback((msg: string) => {
+    const isErr = /failed|error|could not|unable|cancelled/i.test(msg);
     setToastMsg(msg);
+    setToastIsError(isErr);
     setToastVisible(true);
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToastVisible(false), 2400);
+    toastTimerRef.current = setTimeout(
+      () => setToastVisible(false),
+      isErr ? 4500 : 2800
+    );
   }, []);
 
   useEffect(() => {
-    editorDirtyRef.current = selectedClip !== null && editorDirty;
-  }, [selectedClip, editorDirty]);
+    if (pendingNav === null) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setPendingNav(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [pendingNav]);
+
+  useEffect(() => {
+    editorDirtyRef.current = (selectedClip !== null || activeTab === "clippycut") && editorDirty;
+  }, [selectedClip, activeTab, editorDirty]);
 
   // Prompt before closing Clippy if the clip editor has unsaved trim/cut/audio edits
   useEffect(() => {
@@ -260,11 +281,28 @@ export function App() {
       }));
   }, [clips, gameIcons]);
 
+  const [diskUsedBytes, setDiskUsedBytes] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!config?.storage.clips_dir) return;
+    let alive = true;
+    api
+      .getStorageOverview(config.storage.clips_dir)
+      .then((ov) => {
+        if (alive) setDiskUsedBytes(ov.clippy_used_bytes);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [config?.storage.clips_dir, clips, screenshots]);
+
   const storageUsedBytes = useMemo(
     () =>
+      diskUsedBytes ??
       clips.reduce((s, c) => s + c.file_size_bytes, 0) +
-      screenshots.reduce((s, sh) => s + sh.file_size_bytes, 0),
-    [clips, screenshots]
+        screenshots.reduce((s, sh) => s + sh.file_size_bytes, 0),
+    [diskUsedBytes, clips, screenshots]
   );
 
   // Ordered clip queue for Next / Previous browsing inside ClipEditor
@@ -421,14 +459,21 @@ export function App() {
         onTogglePause={handleTogglePause}
         onStartDaemon={handleStartDaemon}
         onSelectCaptureOverride={handleSelectCaptureOverride}
+        onOpenSettings={() => {
+          setSelectedClip(null);
+          setEditorMode(false);
+          setSettingsSection("capture");
+          setSettingsTab(undefined);
+          setActiveTab("settings");
+        }}
       />
       <div className="flex-1 flex overflow-hidden">
       <Sidebar
         activeTab={activeTab}
         selectedGame={sidebarGame}
-        collapsed={selectedClip !== null && editorMode}
+        collapsed={false}
         onSelectTab={(tab) => {
-          if (selectedClip && editorDirty) {
+          if ((selectedClip || activeTab === "clippycut") && editorDirty) {
             setPendingNav({ type: "tab", tab });
             return;
           }
@@ -440,11 +485,12 @@ export function App() {
           }
           if (tab === "settings") {
             setSettingsSection(undefined);
+            setSettingsTab(undefined);
           }
           setActiveTab(tab);
         }}
         onSelectGame={(game) => {
-          if (selectedClip && editorDirty) {
+          if ((selectedClip || activeTab === "clippycut") && editorDirty) {
             setPendingNav({ type: "tab", tab: "clips" });
             return;
           }
@@ -455,7 +501,7 @@ export function App() {
           setActiveTab("clips");
         }}
         onOpenStorageSettings={() => {
-          if (selectedClip && editorDirty) {
+          if ((selectedClip || activeTab === "clippycut") && editorDirty) {
             setPendingNav({ type: "tab", tab: "settings" });
             return;
           }
@@ -463,6 +509,7 @@ export function App() {
           setEditorMode(false);
           setEditorDirty(false);
           setSettingsSection("storage");
+          setSettingsTab(undefined);
           setActiveTab("settings");
         }}
         updateState={updateState}
@@ -490,6 +537,17 @@ export function App() {
             clip={selectedClip}
             gameIconUrl={gameIcons[selectedClip.game_name] ?? null}
             defaultExportDir={config.storage.clips_dir}
+            exportWatermark={config.export_watermark ?? true}
+            onToggleExportWatermark={async (enabled) => {
+              const next: AppConfig = { ...config, export_watermark: enabled };
+              setConfig(next);
+              try {
+                const saved = await api.saveConfig(next);
+                setConfig(saved);
+              } catch {
+                // keep optimistic UI state
+              }
+            }}
             onBack={() => {
               setSelectedClip(null);
               setEditorMode(false);
@@ -514,6 +572,26 @@ export function App() {
             onUpdated={refreshClips}
             onNotify={notify}
             onRequestDelete={(clip) => setPendingDelete(clip)}
+            onOpenInClippyCut={(clip) => {
+              setIncomingStudioClips([clip]);
+              setSelectedClip(null);
+              setEditorMode(false);
+              setEditorDirty(false);
+              setActiveTab("clippycut");
+            }}
+          />
+        )}
+        {!selectedClip && activeTab === "clippycut" && (
+          <ClippyCutView
+            clips={clips}
+            gameIcons={gameIcons}
+            defaultWatermark={config.export_watermark ?? true}
+            defaultExportDir={config.storage.clips_dir}
+            incomingClips={incomingStudioClips}
+            onConsumedIncoming={() => setIncomingStudioClips(null)}
+            onDirtyChange={setEditorDirty}
+            saveActionRef={editorSaveRef}
+            onNotify={notify}
           />
         )}
         {!selectedClip && activeTab === "plugins" && (
@@ -522,9 +600,11 @@ export function App() {
         {!selectedClip && activeTab === "settings" && (
           <SettingsView
             config={config}
+            daemon={daemon}
             clips={clips}
             updateState={updateState}
             initialSection={settingsSection}
+            initialTab={settingsTab}
             onInstallUpdate={async () => {
               try {
                 await api.installUpdate();
@@ -620,8 +700,72 @@ export function App() {
                 );
               }}
               onCopyClip={async (clip) => {
+                if (clipHasSavedEdits(clip)) {
+                  try {
+                    const res = await api.exportClip(clip.id, clip.edits, {
+                      target_size: "original",
+                      aspect_ratio: clip.edits.aspect_ratio ?? "original",
+                      crop_x: clip.edits.crop_x ?? 0.5,
+                      split_cam_x: clip.edits.split_cam_x ?? 0.85,
+                      split_cam_y: clip.edits.split_cam_y ?? 0.82,
+                      speed: clip.edits.speed ?? 1,
+                      fade_in_secs: clip.edits.fade_in_secs ?? 0,
+                      fade_out_secs: clip.edits.fade_out_secs ?? 0,
+                      subtitles:
+                        clip.edits.subtitles?.style?.enabled &&
+                        (clip.edits.subtitles.words?.length ?? 0) > 0
+                          ? clip.edits.subtitles
+                          : null,
+                      watermark: config.export_watermark ?? true,
+                      copy_to_clipboard: true,
+                      output_path: null,
+                    });
+                    notify(
+                      `Copied edited clip (${formatBytes(res.file_size_bytes)}) to clipboard`
+                    );
+                  } catch (e) {
+                    notify(`Copy failed: ${String(e)}`);
+                  }
+                } else {
+                  await api.copyClipToClipboard(clip.file_path);
+                  notify("Copied clip file to clipboard");
+                }
+              }}
+              onCopyForDiscord={async (clip, targetSize) => {
+                try {
+                  notify(
+                    targetSize === "discord20_mb"
+                      ? "Compressing clip under 20 MB for Discord..."
+                      : "Compressing clip under 50 MB for Discord..."
+                  );
+                  const res = await api.exportClip(clip.id, clip.edits, {
+                    target_size: targetSize,
+                    aspect_ratio: clip.edits.aspect_ratio ?? "original",
+                    crop_x: clip.edits.crop_x ?? 0.5,
+                    split_cam_x: clip.edits.split_cam_x ?? 0.85,
+                    split_cam_y: clip.edits.split_cam_y ?? 0.82,
+                    speed: clip.edits.speed ?? 1,
+                    fade_in_secs: clip.edits.fade_in_secs ?? 0,
+                    fade_out_secs: clip.edits.fade_out_secs ?? 0,
+                    subtitles:
+                      clip.edits.subtitles?.style?.enabled &&
+                      (clip.edits.subtitles.words?.length ?? 0) > 0
+                        ? clip.edits.subtitles
+                        : null,
+                    watermark: config.export_watermark ?? true,
+                    copy_to_clipboard: true,
+                    output_path: null,
+                  });
+                  notify(
+                    `Copied for Discord (${formatBytes(res.file_size_bytes)}) to clipboard`
+                  );
+                } catch (e) {
+                  notify(`Discord copy failed: ${String(e)}`);
+                }
+              }}
+              onCopyOriginalClip={async (clip) => {
                 await api.copyClipToClipboard(clip.file_path);
-                notify("Copied clip file to clipboard");
+                notify("Copied original raw file to clipboard");
               }}
               onStitchClips={async (clipIds) => {
                 try {
@@ -633,6 +777,13 @@ export function App() {
                 } catch (e) {
                   notify(`Stitch failed: ${String(e)}`);
                 }
+              }}
+              onOpenInClippyCut={(selectedList) => {
+                setIncomingStudioClips(selectedList);
+                setSelectedClip(null);
+                setEditorMode(false);
+                setEditorDirty(false);
+                setActiveTab("clippycut");
               }}
               onImportClips={handleImportClips}
             />
@@ -690,6 +841,9 @@ export function App() {
       {/* Unsaved Edits Prompt on Tab Switch or Window Close */}
       {pendingNav !== null && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Unsaved changes"
           onClick={() => setPendingNav(null)}
           className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
         >
@@ -708,10 +862,13 @@ export function App() {
                     : "Unsaved changes"}
                 </h3>
                 <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
-                  You have unsaved edits on your open clip. Save them before{" "}
+                  You have unsaved edits on your open{" "}
+                  {selectedClip ? "clip" : "project"}. Save them before{" "}
                   {pendingNav.type === "close"
                     ? "closing Clippy?"
-                    : "leaving this clip?"}
+                    : selectedClip
+                    ? "leaving this clip?"
+                    : "leaving the Video Editor?"}
                 </p>
               </div>
             </div>
@@ -798,9 +955,21 @@ export function App() {
         appVersion={appVersion}
         onClose={() => setHelpOpen(false)}
         onNotify={notify}
+        onOpenSettings={(section, tab) => {
+          if (selectedClip && editorDirty) {
+            setPendingNav({ type: "tab", tab: "settings" });
+            return;
+          }
+          setSelectedClip(null);
+          setEditorMode(false);
+          setEditorDirty(false);
+          setSettingsSection(section);
+          setSettingsTab(tab);
+          setActiveTab("settings");
+        }}
       />
 
-      <Toast message={toastMsg} visible={toastVisible} />
+      <Toast message={toastMsg} visible={toastVisible} isError={toastIsError} />
     </div>
   );
 }

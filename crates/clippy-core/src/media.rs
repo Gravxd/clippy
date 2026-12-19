@@ -7,12 +7,14 @@ use crate::subtitles::{write_capcut_ass_file, SubtitleExportPayload};
 use anyhow::{bail, Context, Result};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::BufWriter;
+use std::io::{BufRead, BufReader, BufWriter, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use uuid::Uuid;
 
 #[cfg(windows)]
@@ -20,14 +22,18 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportTargetSize {
     Original,
     Discord10Mb,
+    Discord20Mb,
     Discord25Mb,
     Discord50Mb,
+    Discord100Mb,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -36,6 +42,9 @@ pub enum AspectRatio {
     #[default]
     Original,
     Vertical9x16,
+    Vertical9x16Blur,
+    Vertical9x16Split,
+    Portrait4x5,
     Square1x1,
 }
 
@@ -43,11 +52,29 @@ fn default_speed() -> f32 {
     1.0
 }
 
+fn default_crop_x() -> f32 {
+    0.5
+}
+
+fn default_split_cam_x() -> f32 {
+    0.85
+}
+
+fn default_split_cam_y() -> f32 {
+    0.82
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportOptions {
     pub target_size: ExportTargetSize,
     #[serde(default)]
     pub aspect_ratio: AspectRatio,
+    #[serde(default = "default_crop_x")]
+    pub crop_x: f32,
+    #[serde(default = "default_split_cam_x")]
+    pub split_cam_x: f32,
+    #[serde(default = "default_split_cam_y")]
+    pub split_cam_y: f32,
     #[serde(default = "default_speed")]
     pub speed: f32,
     #[serde(default)]
@@ -56,6 +83,8 @@ pub struct ExportOptions {
     pub fade_out_secs: f32,
     #[serde(default)]
     pub subtitles: Option<SubtitleExportPayload>,
+    #[serde(default)]
+    pub watermark: bool,
     pub copy_to_clipboard: bool,
     pub output_path: Option<PathBuf>,
 }
@@ -79,6 +108,14 @@ pub struct GifExportOptions {
     pub bottom_text: String,
     #[serde(default)]
     pub aspect_ratio: AspectRatio,
+    #[serde(default = "default_crop_x")]
+    pub crop_x: f32,
+    #[serde(default = "default_split_cam_x")]
+    pub split_cam_x: f32,
+    #[serde(default = "default_split_cam_y")]
+    pub split_cam_y: f32,
+    #[serde(default)]
+    pub watermark: bool,
     pub copy_to_clipboard: bool,
     pub output_path: Option<PathBuf>,
 }
@@ -139,12 +176,20 @@ pub struct GrabFrameOptions {
     pub timestamp_secs: f64,
     #[serde(default)]
     pub aspect_ratio: AspectRatio,
+    #[serde(default = "default_crop_x")]
+    pub crop_x: f32,
+    #[serde(default = "default_split_cam_x")]
+    pub split_cam_x: f32,
+    #[serde(default = "default_split_cam_y")]
+    pub split_cam_y: f32,
     #[serde(default)]
     pub subtitles: Option<SubtitleExportPayload>,
     #[serde(default)]
     pub top_text: String,
     #[serde(default)]
     pub bottom_text: String,
+    #[serde(default)]
+    pub watermark: bool,
     pub copy_to_clipboard: bool,
 }
 
@@ -186,7 +231,7 @@ pub fn find_ffmpeg() -> PathBuf {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VideoEncoder {
+pub(crate) enum VideoEncoder {
     Nvenc,
     Amf,
     Qsv,
@@ -195,7 +240,7 @@ enum VideoEncoder {
 
 static PREFERRED_VIDEO_ENCODER: OnceLock<VideoEncoder> = OnceLock::new();
 
-fn preferred_video_encoder() -> VideoEncoder {
+pub(crate) fn preferred_video_encoder() -> VideoEncoder {
     *PREFERRED_VIDEO_ENCODER.get_or_init(|| {
         let caps = crate::hardware::probe_hardware_capabilities();
         let name = caps.h264_name.unwrap_or_default().to_ascii_lowercase();
@@ -211,7 +256,7 @@ fn preferred_video_encoder() -> VideoEncoder {
     })
 }
 
-fn push_video_encode_args(
+pub(crate) fn push_video_encode_args(
     args: &mut Vec<String>,
     encoder: VideoEncoder,
     target_bitrate_kbps: Option<u32>,
@@ -219,7 +264,7 @@ fn push_video_encode_args(
     match (encoder, target_bitrate_kbps) {
         (VideoEncoder::Nvenc, None) => {
             args.extend(
-                ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-pix_fmt", "yuv420p"]
+                ["-c:v", "h264_nvenc", "-preset", "p2", "-cq", "20", "-pix_fmt", "yuv420p"]
                     .into_iter()
                     .map(String::from),
             );
@@ -227,7 +272,7 @@ fn push_video_encode_args(
         (VideoEncoder::Amf, None) => {
             args.extend(
                 [
-                    "-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "20",
+                    "-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "20",
                     "-qp_p", "20", "-pix_fmt", "yuv420p",
                 ]
                 .into_iter()
@@ -240,7 +285,7 @@ fn push_video_encode_args(
                     "-c:v",
                     "h264_qsv",
                     "-preset",
-                    "medium",
+                    "faster",
                     "-global_quality",
                     "20",
                     "-pix_fmt",
@@ -274,7 +319,7 @@ fn push_video_encode_args(
                 VideoEncoder::Nvenc => {
                     args.extend(
                         [
-                            "-c:v", "h264_nvenc", "-preset", "p5", "-b:v", &bv, "-maxrate",
+                            "-c:v", "h264_nvenc", "-preset", "p2", "-b:v", &bv, "-maxrate",
                             &maxrate, "-bufsize", &bufsize, "-pix_fmt", "yuv420p",
                         ]
                         .into_iter()
@@ -320,7 +365,7 @@ fn push_video_encode_args(
 pub fn new_hidden_cmd(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut cmd = Command::new(program);
     #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
     cmd
 }
 
@@ -780,11 +825,12 @@ pub fn extract_isolated_audio_tracks(clip: &ClipRecord) -> Result<Vec<ExtractedT
     Ok(results)
 }
 
-/// Appends mathematically irreversible pixel-redaction filters for all `boxes` onto `filter`.
-/// Returns the output pad label (without brackets) to feed into downstream video filters.
-pub(crate) fn append_privacy_boxes_filter(
+/// Appends mathematically irreversible pixel-redaction filters for all `boxes` onto `filter`
+/// using a custom label prefix so multiple clips can safely share one `filter_complex` graph.
+pub(crate) fn append_privacy_boxes_filter_prefixed(
     filter: &mut String,
     in_label: &str,
+    prefix: &str,
     boxes: &[PrivacyBox],
     vid_w: u32,
     vid_h: u32,
@@ -816,7 +862,7 @@ pub(crate) fn append_privacy_boxes_filter(
             py = vh.saturating_sub(ph) & !1;
         }
 
-        let next = format!("pbox{idx}");
+        let next = format!("{prefix}pbox{idx}");
         match b.style {
             PrivacyBoxStyle::Solid => {
                 // Solid opaque fill: 0 bits of original image entropy remain
@@ -831,7 +877,7 @@ pub(crate) fn append_privacy_boxes_filter(
                 let tiny_h = (ph / 28).clamp(2, 6);
                 let sigma = ((pw.min(ph) as f64) * 0.25).clamp(2.0, 14.0);
                 filter.push_str(&format!(
-                    "[{cur}]split=2[pb{idx}][ps{idx}];[ps{idx}]crop={pw}:{ph}:{px}:{py},scale={tiny_w}:{tiny_h}:flags=area,scale={pw}:{ph}:flags=neighbor,gblur=sigma={sigma:.1}[pf{idx}];[pb{idx}][pf{idx}]overlay={px}:{py}:shortest=1[{next}];"
+                    "[{cur}]split=2[{prefix}pb{idx}][{prefix}ps{idx}];[{prefix}ps{idx}]crop={pw}:{ph}:{px}:{py},scale={tiny_w}:{tiny_h}:flags=area,scale={pw}:{ph}:flags=neighbor,gblur=sigma={sigma:.1}[{prefix}pf{idx}];[{prefix}pb{idx}][{prefix}pf{idx}]overlay={px}:{py}:shortest=1[{next}];"
                 ));
             }
         }
@@ -841,25 +887,49 @@ pub(crate) fn append_privacy_boxes_filter(
     cur
 }
 
-/// Exports a clip applying non-destructive trim + per-track mute/volume mix,
-/// optionally targeting Discord's 10MB / 25MB / 50MB upload limits.
-pub fn export_edited_clip(
-    clip: &ClipRecord,
-    edits: &ClipEdits,
-    options: &ExportOptions,
-) -> Result<ExportResult> {
-    let start = edits.trim_start.max(0.0);
-    let end = edits
-        .trim_end
-        .unwrap_or(clip.duration_secs)
-        .min(clip.duration_secs)
-        .max(start + 0.1);
-    let speed = options.speed.clamp(0.25, 2.0);
-    let speed_changed = (speed - 1.0).abs() > 0.01;
+/// Appends mathematically irreversible pixel-redaction filters for all `boxes` onto `filter`.
+/// Returns the output pad label (without brackets) to feed into downstream video filters.
+pub(crate) fn append_privacy_boxes_filter(
+    filter: &mut String,
+    in_label: &str,
+    boxes: &[PrivacyBox],
+    vid_w: u32,
+    vid_h: u32,
+) -> String {
+    append_privacy_boxes_filter_prefixed(filter, in_label, "", boxes, vid_w, vid_h)
+}
 
-    // Build kept intervals by subtracting any middle cut_ranges from [start, end]
-    let mut cuts: Vec<(f64, f64)> = edits
-        .cut_ranges
+static IN_FLIGHT_EXPORTS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn export_lock_for_key(key: &str) -> Arc<Mutex<()>> {
+    let map = IN_FLIGHT_EXPORTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 64 {
+        guard.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    guard
+        .entry(key.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn parse_aspect_ratio_opt(raw: Option<&str>) -> AspectRatio {
+    match raw.unwrap_or("original") {
+        "vertical9x16" => AspectRatio::Vertical9x16,
+        "vertical9x16_blur" => AspectRatio::Vertical9x16Blur,
+        "vertical9x16_split" => AspectRatio::Vertical9x16Split,
+        "portrait4x5" => AspectRatio::Portrait4x5,
+        "square1x1" => AspectRatio::Square1x1,
+        _ => AspectRatio::Original,
+    }
+}
+
+pub(crate) fn build_kept_segments(
+    start: f64,
+    end: f64,
+    cut_ranges: &[crate::db::CutRange],
+) -> Vec<(f64, f64)> {
+    let mut cuts: Vec<(f64, f64)> = cut_ranges
         .iter()
         .filter_map(|c| {
             let s = c.start.max(start).min(end);
@@ -897,12 +967,242 @@ pub fn export_edited_clip(
     if kept_segments.is_empty() {
         kept_segments.push((start, end));
     }
+    kept_segments
+}
 
+pub(crate) fn unique_export_path(dir: &Path, stem: &str, suffix: &str, ext: &str) -> PathBuf {
+    let first = dir.join(format!("{stem}_{suffix}.{ext}"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..=9999 {
+        let candidate = dir.join(format!("{stem}_{suffix}_{n}.{ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!(
+        "{stem}_{suffix}_{}.{ext}",
+        Uuid::new_v4().to_string().split('-').next().unwrap_or("x")
+    ))
+}
+
+fn compute_export_cache_hash(
+    clip: &ClipRecord,
+    edits: &ClipEdits,
+    options: &ExportOptions,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"clippy-export-v3|");
+    h.update(clip.id.as_bytes());
+    h.update(clip.file_size_bytes.to_le_bytes());
+    if let Ok(ej) = serde_json::to_string(edits) {
+        h.update(ej.as_bytes());
+    }
+    if let Ok(ts) = serde_json::to_string(&options.target_size) {
+        h.update(ts.as_bytes());
+    }
+    if let Ok(ar) = serde_json::to_string(&options.aspect_ratio) {
+        h.update(ar.as_bytes());
+    }
+    h.update(options.crop_x.to_bits().to_le_bytes());
+    h.update(options.split_cam_x.to_bits().to_le_bytes());
+    h.update(options.split_cam_y.to_bits().to_le_bytes());
+    h.update(options.speed.to_bits().to_le_bytes());
+    h.update(options.fade_in_secs.to_bits().to_le_bytes());
+    h.update(options.fade_out_secs.to_bits().to_le_bytes());
+    h.update([u8::from(options.watermark)]);
+    if let Some(subs) = &options.subtitles {
+        if let Ok(sj) = serde_json::to_string(subs) {
+            h.update(sj.as_bytes());
+        }
+    }
+    let digest = h.finalize();
+    digest[..6].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn prune_export_cache(exports_dir: &Path, keep_max: usize) {
+    let Ok(rd) = fs::read_dir(exports_dir) else {
+        return;
+    };
+    let mut entries: Vec<(PathBuf, std::time::SystemTime)> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("mp4"))
+                .unwrap_or(false)
+                && !p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.contains(".tmp."))
+                    .unwrap_or(false)
+        })
+        .filter_map(|p| {
+            let mtime = fs::metadata(&p).ok()?.modified().ok()?;
+            Some((p, mtime))
+        })
+        .collect();
+    if entries.len() <= keep_max {
+        return;
+    }
+    entries.sort_by(|a, b| b.1.cmp(&a.1));
+    for (old_path, _) in entries.into_iter().skip(keep_max) {
+        let _ = fs::remove_file(old_path);
+    }
+}
+
+/// Pre-renders the default clipboard copy of an edited clip in the background right after Save
+/// so clicking Copy in the Library or Editor copies to clipboard instantaneously (< 5 ms).
+pub fn prewarm_clipboard_export(clip: &ClipRecord, edits: &ClipEdits, watermark: bool) {
+    let subtitles = edits
+        .subtitles
+        .as_ref()
+        .filter(|s| s.style.enabled && !s.words.is_empty())
+        .cloned();
+    let opts = ExportOptions {
+        target_size: ExportTargetSize::Original,
+        aspect_ratio: parse_aspect_ratio_opt(edits.aspect_ratio.as_deref()),
+        crop_x: edits.crop_x.unwrap_or(0.5),
+        split_cam_x: edits.split_cam_x.unwrap_or(0.85),
+        split_cam_y: edits.split_cam_y.unwrap_or(0.82),
+        speed: edits.speed.unwrap_or(1.0),
+        fade_in_secs: edits.fade_in_secs.unwrap_or(0.0),
+        fade_out_secs: edits.fade_out_secs.unwrap_or(0.0),
+        subtitles,
+        watermark,
+        copy_to_clipboard: true,
+        output_path: None,
+    };
+    let _ = export_edited_clip_inner(clip, edits, &opts, false, None, &mut |_| {});
+}
+
+/// Exports a clip applying non-destructive trim + per-track mute/volume mix,
+/// optionally targeting Discord's 10MB / 25MB / 50MB upload limits.
+pub fn export_edited_clip(
+    clip: &ClipRecord,
+    edits: &ClipEdits,
+    options: &ExportOptions,
+) -> Result<ExportResult> {
+    export_edited_clip_inner(
+        clip,
+        edits,
+        options,
+        options.copy_to_clipboard,
+        None,
+        &mut |_| {},
+    )
+}
+
+/// Exports a clip while emitting progress (`0.0..=1.0`) and honoring a cancellation flag.
+pub fn export_edited_clip_with_progress<F: FnMut(f32)>(
+    clip: &ClipRecord,
+    edits: &ClipEdits,
+    options: &ExportOptions,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: F,
+) -> Result<ExportResult> {
+    export_edited_clip_inner(
+        clip,
+        edits,
+        options,
+        options.copy_to_clipboard,
+        cancel,
+        &mut on_progress,
+    )
+}
+
+pub(crate) fn run_ffmpeg_monitored(
+    ffmpeg: &Path,
+    args: &[String],
+    out_path: &Path,
+    total_duration_secs: f64,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(f32),
+) -> Result<(bool, bool, String)> {
+    let mut cmd = new_hidden_cmd(ffmpeg);
+    cmd.args(["-progress", "pipe:1", "-nostats"])
+        .args(args)
+        .arg(out_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().context("failed spawning ffmpeg export")?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    // Drain stderr on a dedicated thread so FFmpeg can never deadlock on a full pipe buffer
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut err) = stderr {
+            let _ = err.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    let mut cancelled = false;
+    let total_us = (total_duration_secs.max(0.1) * 1_000_000.0) as f64;
+    if let Some(out) = stdout {
+        let reader = BufReader::new(out);
+        for line in reader.lines().map_while(Result::ok) {
+            if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                cancelled = true;
+                let _ = child.kill();
+                break;
+            }
+            if let Some(val) = line.strip_prefix("out_time_us=") {
+                if let Ok(us) = val.trim().parse::<f64>() {
+                    if us >= 0.0 {
+                        let pct = (us / total_us).clamp(0.0, 0.99) as f32;
+                        on_progress(pct);
+                    }
+                }
+            } else if line.trim() == "progress=end" {
+                on_progress(1.0);
+            }
+        }
+    }
+
+    if !cancelled && cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+        cancelled = true;
+        let _ = child.kill();
+    }
+
+    let status = child.wait().context("failed waiting for ffmpeg export")?;
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+    Ok((status.success() && !cancelled, cancelled, stderr_text))
+}
+
+fn export_edited_clip_inner(
+    clip: &ClipRecord,
+    edits: &ClipEdits,
+    options: &ExportOptions,
+    actually_copy_clipboard: bool,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(f32),
+) -> Result<ExportResult> {
+    let start = edits.trim_start.max(0.0);
+    let end = edits
+        .trim_end
+        .unwrap_or(clip.duration_secs)
+        .min(clip.duration_secs)
+        .max(start + 0.1);
+    let speed = options.speed.clamp(0.25, 2.0);
+    let speed_changed = (speed - 1.0).abs() > 0.01;
+
+    let kept_segments = build_kept_segments(start, end, &edits.cut_ranges);
     let total_kept_secs: f64 = kept_segments.iter().map(|(s, e)| e - s).sum();
     let out_duration = (total_kept_secs / speed as f64).max(0.1);
     let has_cuts = kept_segments.len() > 1
         || (kept_segments[0].0 - start).abs() > 0.05
         || (kept_segments[0].1 - end).abs() > 0.05;
+
+    let cache_hash = if options.output_path.is_none() && options.copy_to_clipboard {
+        Some(compute_export_cache_hash(clip, edits, options))
+    } else {
+        None
+    };
 
     let out_path = match &options.output_path {
         Some(p) => {
@@ -937,19 +1237,46 @@ pub fn export_edited_clip(
                     }
                 })
                 .collect();
-            let suffix = match options.target_size {
-                ExportTargetSize::Original => "edited",
-                ExportTargetSize::Discord10Mb => "discord10mb",
-                ExportTargetSize::Discord25Mb => "discord25mb",
-                ExportTargetSize::Discord50Mb => "discord50mb",
-            };
-            exports_dir.join(format!(
-                "{}_{}.mp4",
-                safe_title.trim().replace(' ', "_"),
-                suffix
-            ))
+            let stem = safe_title.trim().replace(' ', "_");
+            let stem = if stem.is_empty() { "clip" } else { stem.as_str() };
+            if let Some(ref hash) = cache_hash {
+                exports_dir.join(format!("{stem}_{hash}.mp4"))
+            } else {
+                let suffix = match options.target_size {
+                    ExportTargetSize::Original => "edited",
+                    ExportTargetSize::Discord10Mb => "discord10mb",
+                    ExportTargetSize::Discord20Mb => "discord20mb",
+                    ExportTargetSize::Discord25Mb => "discord25mb",
+                    ExportTargetSize::Discord50Mb => "discord50mb",
+                    ExportTargetSize::Discord100Mb => "discord100mb",
+                };
+                unique_export_path(&exports_dir, stem, suffix, "mp4")
+            }
         }
     };
+
+    // Serialize concurrent requests for the exact same cached clipboard export and return
+    // immediately (< 5 ms) if already rendered on disk.
+    let cache_lock = cache_hash.as_deref().map(export_lock_for_key);
+    let _cache_guard = cache_lock
+        .as_ref()
+        .map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
+    if cache_hash.is_some() {
+        if let Ok(meta) = fs::metadata(&out_path) {
+            if meta.len() > 0 {
+                let copied = if actually_copy_clipboard {
+                    copy_file_to_clipboard(&out_path).is_ok()
+                } else {
+                    false
+                };
+                return Ok(ExportResult {
+                    output_path: out_path.to_string_lossy().to_string(),
+                    file_size_bytes: meta.len(),
+                    copied_to_clipboard: copied,
+                });
+            }
+        }
+    }
 
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent)?;
@@ -968,7 +1295,7 @@ pub fn export_edited_clip(
     };
 
     let active_tracks: Vec<_> = candidate_tracks
-        .into_iter()
+        .iter()
         .filter_map(|t| {
             let muted = edits.track_mutes.get(&t.id).copied().unwrap_or(false);
             let vol = edits.track_volumes.get(&t.id).copied().unwrap_or(1.0);
@@ -1003,23 +1330,27 @@ pub fn export_edited_clip(
     }
 
     let has_audio = !active_tracks.is_empty();
+    let audio_unmodified = has_audio
+        && !speed_changed
+        && fade_in <= 0.05
+        && fade_out <= 0.05
+        && clip.tracks.iter().any(|t| t.stream_index == 0)
+        && candidate_tracks.iter().all(|t| {
+            !edits.track_mutes.get(&t.id).copied().unwrap_or(false)
+                && (edits.track_volumes.get(&t.id).copied().unwrap_or(1.0) - 1.0).abs() <= 0.01
+        });
+    let copy_audio = audio_unmodified && !has_cuts && options.target_size == ExportTargetSize::Original;
     let is_trimmed = has_cuts || start > 0.05 || (clip.duration_secs - end) > 0.05;
-    let mut vf_parts: Vec<String> = Vec::new();
-    let (play_res_x, play_res_y) = match options.aspect_ratio {
-        AspectRatio::Original => (clip.width.max(1280), clip.height.max(720)),
-        AspectRatio::Vertical9x16 => {
-            vf_parts.push("crop=trunc(ih*9/16/2)*2:ih,scale=720:1280".to_string());
-            (720, 1280)
-        }
-        AspectRatio::Square1x1 => {
-            vf_parts.push(
-                "crop=trunc(min(iw\\,ih)/2)*2:trunc(min(iw\\,ih)/2)*2,scale=1080:1080".to_string(),
-            );
-            (1080, 1080)
-        }
-    };
+    let (play_res_x, play_res_y) = aspect_ratio_output_dims(
+        options.aspect_ratio,
+        clip.width.max(1280),
+        clip.height.max(720),
+        None,
+    );
+
+    let mut post_vf_parts: Vec<String> = Vec::new();
     if speed_changed {
-        vf_parts.push(format!("setpts=PTS/{speed:.4}"));
+        post_vf_parts.push(format!("setpts=PTS/{speed:.4}"));
     }
 
     let mut temp_ass_path: Option<PathBuf> = None;
@@ -1028,28 +1359,87 @@ pub fn export_edited_clip(
             let subs_dir = AppConfig::cache_dir().join("subtitles");
             let _ = fs::create_dir_all(&subs_dir);
             let ass_file = subs_dir.join(format!("export_{}.ass", Uuid::new_v4()));
-            if write_capcut_ass_file(&ass_file, subs, play_res_x, play_res_y, start, end, speed)
-                .is_ok()
+            if write_capcut_ass_file(
+                &ass_file,
+                subs,
+                play_res_x,
+                play_res_y,
+                start,
+                end,
+                &kept_segments,
+                speed,
+            )
+            .is_ok()
             {
                 let escaped = ass_file
                     .to_string_lossy()
                     .replace('\\', "/")
                     .replace(':', "\\:")
                     .replace('\'', "\\'");
-                vf_parts.push(format!("ass='{escaped}'"));
+                post_vf_parts.push(format!("ass='{escaped}'"));
                 temp_ass_path = Some(ass_file);
             }
         }
     }
 
     let has_privacy_boxes = !edits.privacy_boxes.is_empty();
-    let has_vf = !vf_parts.is_empty();
-    let needs_video_reencode = is_trimmed || has_vf || has_privacy_boxes;
+    let has_aspect_change = options.aspect_ratio != AspectRatio::Original;
+    let has_post_vf = !post_vf_parts.is_empty();
+    let has_video_graph =
+        has_privacy_boxes || has_aspect_change || has_post_vf || options.watermark;
+    let needs_video_reencode = is_trimmed || has_video_graph;
     let audio_kbps = if has_audio { 128u32 } else { 0u32 };
 
+    let append_video_pipeline = |filter: &mut String, src_label: &str| {
+        let v_redacted = append_privacy_boxes_filter(
+            filter,
+            src_label,
+            &edits.privacy_boxes,
+            clip.width,
+            clip.height,
+        );
+        let (v_framed, out_w, out_h) = append_aspect_ratio_filter(
+            filter,
+            &v_redacted,
+            options.aspect_ratio,
+            clip.width,
+            clip.height,
+            None,
+            options.crop_x,
+            options.split_cam_x,
+            options.split_cam_y,
+        );
+        let v_post = if has_post_vf {
+            filter.push_str(&format!("[{v_framed}]{}[vpost];", post_vf_parts.join(",")));
+            "vpost".to_string()
+        } else {
+            v_framed
+        };
+        let v_final = if options.watermark {
+            append_watermark_filter(filter, &v_post, out_w, out_h)
+        } else {
+            v_post
+        };
+        filter.push_str(&format!("[{v_final}]null[vout]"));
+    };
+
     if has_cuts {
-        // Multi-segment cut & concat inside a single filter_complex graph
-        base_args.extend(["-y", "-i", &clip.file_path].into_iter().map(String::from));
+        // Multi-segment cut & concat inside a single filter_complex graph.
+        // Fast-seek past leading trimmed footage so FFmpeg never decodes discarded minutes.
+        let seek_base = if kept_segments[0].0 > 1.0 {
+            kept_segments[0].0
+        } else {
+            0.0
+        };
+        if seek_base > 0.0 {
+            base_args.extend(
+                ["-y", "-ss", &format!("{seek_base:.3}"), "-i", &clip.file_path]
+                    .into_iter()
+                    .map(String::from),
+            );
+        } else {
+            base_args.extend(["-y", "-i", &clip.file_path].into_iter().map(String::from));
+        }
         let mut filter = String::new();
         let mut concat_inputs = String::new();
 
@@ -1065,7 +1455,7 @@ pub fn export_edited_clip(
                     inputs.push_str(&format!("[at{i}]"));
                 }
                 filter.push_str(&format!(
-                    "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0[amix_all];",
+                    "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.95:attack=5:release=50[amix_all];",
                     active_tracks.len()
                 ));
             }
@@ -1082,8 +1472,10 @@ pub fn export_edited_clip(
         }
 
         for (i, (seg_s, seg_e)) in kept_segments.iter().enumerate() {
+            let rel_s = (seg_s - seek_base).max(0.0);
+            let rel_e = (seg_e - seek_base).max(rel_s + 0.05);
             filter.push_str(&format!(
-                "[0:v:0]trim=start={seg_s:.3}:end={seg_e:.3},setpts=PTS-STARTPTS[vs{i}];"
+                "[0:v:0]trim=start={rel_s:.3}:end={rel_e:.3},setpts=PTS-STARTPTS[vs{i}];"
             ));
             concat_inputs.push_str(&format!("[vs{i}]"));
             if has_audio {
@@ -1093,7 +1485,7 @@ pub fn export_edited_clip(
                     "[amix_all]".to_string()
                 };
                 filter.push_str(&format!(
-                    "{src}atrim=start={seg_s:.3}:end={seg_e:.3},asetpts=PTS-STARTPTS[as{i}];"
+                    "{src}atrim=start={rel_s:.3}:end={rel_e:.3},asetpts=PTS-STARTPTS[as{i}];"
                 ));
                 concat_inputs.push_str(&format!("[as{i}]"));
             }
@@ -1104,18 +1496,8 @@ pub fn export_edited_clip(
                 "{concat_inputs}concat=n={}:v=1:a=1[vcat][acat];",
                 kept_segments.len()
             ));
-            let v_redacted = append_privacy_boxes_filter(
-                &mut filter,
-                "vcat",
-                &edits.privacy_boxes,
-                clip.width,
-                clip.height,
-            );
-            if has_vf {
-                filter.push_str(&format!("[{v_redacted}]{}[vout];", vf_parts.join(",")));
-            } else {
-                filter.push_str(&format!("[{v_redacted}]null[vout];"));
-            }
+            append_video_pipeline(&mut filter, "vcat");
+            filter.push(';');
             let a_post = format!("{atempo_chain}{afade_chain}");
             if a_post.is_empty() {
                 filter.push_str("[acat]anull[aout]");
@@ -1132,18 +1514,7 @@ pub fn export_edited_clip(
                 "{concat_inputs}concat=n={}:v=1:a=0[vcat];",
                 kept_segments.len()
             ));
-            let v_redacted = append_privacy_boxes_filter(
-                &mut filter,
-                "vcat",
-                &edits.privacy_boxes,
-                clip.width,
-                clip.height,
-            );
-            if has_vf {
-                filter.push_str(&format!("[{v_redacted}]{}[vout]", vf_parts.join(",")));
-            } else {
-                filter.push_str(&format!("[{v_redacted}]null[vout]"));
-            }
+            append_video_pipeline(&mut filter, "vcat");
             base_args.extend(
                 ["-filter_complex", &filter, "-map", "[vout]", "-an"]
                     .into_iter()
@@ -1159,22 +1530,17 @@ pub fn export_edited_clip(
                 .map(String::from),
         );
 
-        if has_privacy_boxes {
+        if has_video_graph {
             let mut filter = String::new();
-            let v_redacted = append_privacy_boxes_filter(
-                &mut filter,
-                "0:v:0",
-                &edits.privacy_boxes,
-                clip.width,
-                clip.height,
-            );
-            if has_vf {
-                filter.push_str(&format!("[{v_redacted}]{}[vout]", vf_parts.join(",")));
-            } else {
-                filter.push_str(&format!("[{v_redacted}]null[vout]"));
-            }
+            append_video_pipeline(&mut filter, "0:v:0");
 
-            if has_audio {
+            if copy_audio {
+                base_args.extend(
+                    ["-filter_complex", &filter, "-map", "[vout]", "-map", "0:a:0"]
+                        .into_iter()
+                        .map(String::from),
+                );
+            } else if has_audio {
                 filter.push(';');
                 if active_tracks.len() == 1 {
                     let (idx, vol) = active_tracks[0];
@@ -1188,7 +1554,7 @@ pub fn export_edited_clip(
                         inputs.push_str(&format!("[a{i}]"));
                     }
                     filter.push_str(&format!(
-                        "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0{atempo_chain}{afade_chain}[aout]",
+                        "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.95:attack=5:release=50{atempo_chain}{afade_chain}[aout]",
                         active_tracks.len()
                     ));
                 }
@@ -1204,41 +1570,40 @@ pub fn export_edited_clip(
                         .map(String::from),
                 );
             }
-        } else {
-            if has_audio {
-                if active_tracks.len() == 1 {
-                    let (idx, vol) = active_tracks[0];
-                    let fc = format!("[0:a:{idx}]volume={vol:.3}{atempo_chain}{afade_chain}[aout]");
-                    base_args.extend(
-                        ["-filter_complex", &fc, "-map", "0:v:0", "-map", "[aout]"]
-                            .into_iter()
-                            .map(String::from),
-                    );
-                } else {
-                    let mut filter = String::new();
-                    let mut inputs = String::new();
-                    for (i, (idx, vol)) in active_tracks.iter().enumerate() {
-                        filter.push_str(&format!("[0:a:{idx}]volume={vol:.3}[a{i}];"));
-                        inputs.push_str(&format!("[a{i}]"));
-                    }
-                    filter.push_str(&format!(
-                        "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0{atempo_chain}{afade_chain}[aout]",
-                        active_tracks.len()
-                    ));
-                    base_args.extend(
-                        ["-filter_complex", &filter, "-map", "0:v:0", "-map", "[aout]"]
-                            .into_iter()
-                            .map(String::from),
-                    );
-                }
+        } else if copy_audio {
+            base_args.extend(
+                ["-map", "0:v:0", "-map", "0:a:0"]
+                    .into_iter()
+                    .map(String::from),
+            );
+        } else if has_audio {
+            if active_tracks.len() == 1 {
+                let (idx, vol) = active_tracks[0];
+                let fc = format!("[0:a:{idx}]volume={vol:.3}{atempo_chain}{afade_chain}[aout]");
+                base_args.extend(
+                    ["-filter_complex", &fc, "-map", "0:v:0", "-map", "[aout]"]
+                        .into_iter()
+                        .map(String::from),
+                );
             } else {
-                base_args.extend(["-map", "0:v:0", "-an"].into_iter().map(String::from));
+                let mut filter = String::new();
+                let mut inputs = String::new();
+                for (i, (idx, vol)) in active_tracks.iter().enumerate() {
+                    filter.push_str(&format!("[0:a:{idx}]volume={vol:.3}[a{i}];"));
+                    inputs.push_str(&format!("[a{i}]"));
+                }
+                filter.push_str(&format!(
+                    "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.95:attack=5:release=50{atempo_chain}{afade_chain}[aout]",
+                    active_tracks.len()
+                ));
+                base_args.extend(
+                    ["-filter_complex", &filter, "-map", "0:v:0", "-map", "[aout]"]
+                        .into_iter()
+                        .map(String::from),
+                );
             }
-
-            if has_vf {
-                base_args.push("-vf".to_string());
-                base_args.push(vf_parts.join(","));
-            }
+        } else {
+            base_args.extend(["-map", "0:v:0", "-an"].into_iter().map(String::from));
         }
     }
 
@@ -1248,8 +1613,10 @@ pub fn export_edited_clip(
         target => {
             let max_mb = match target {
                 ExportTargetSize::Discord10Mb => 9.5,
+                ExportTargetSize::Discord20Mb => 19.0,
                 ExportTargetSize::Discord25Mb => 24.0,
                 ExportTargetSize::Discord50Mb => 48.5,
+                ExportTargetSize::Discord100Mb => 96.0,
                 ExportTargetSize::Original => unreachable!(),
             };
             let total_kbps = ((max_mb * 8.0 * 1024.0) / out_duration).floor() as u32;
@@ -1258,7 +1625,22 @@ pub fn export_edited_clip(
         }
     };
 
-    let run_export = |encoder: Option<VideoEncoder>| -> Result<std::process::Output> {
+    // Write cached clipboard exports via an atomic temp file so concurrent callers never see partial files
+    let write_path = if cache_hash.is_some() {
+        let tmp_name = format!(
+            "{}.{}.tmp.mp4",
+            out_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("clip"),
+            Uuid::new_v4().simple()
+        );
+        out_path.with_file_name(tmp_name)
+    } else {
+        out_path.clone()
+    };
+
+    let mut run_export = |encoder: Option<VideoEncoder>| -> Result<(bool, bool, String)> {
         let mut args = base_args.clone();
         match encoder {
             None => {
@@ -1269,7 +1651,9 @@ pub fn export_edited_clip(
                 push_video_encode_args(&mut args, enc, target_video_kbps);
             }
         }
-        if has_audio {
+        if copy_audio {
+            args.extend(["-c:a", "copy"].into_iter().map(String::from));
+        } else if has_audio {
             args.extend(
                 ["-c:a", "aac", "-b:a", &format!("{audio_kbps}k")]
                     .into_iter()
@@ -1278,34 +1662,44 @@ pub fn export_edited_clip(
         }
         args.push("-movflags".to_string());
         args.push("+faststart".to_string());
-        let mut cmd = new_hidden_cmd(&ffmpeg);
-        cmd.args(&args).arg(&out_path);
-        cmd.output().context("failed running ffmpeg export")
+        run_ffmpeg_monitored(&ffmpeg, &args, &write_path, out_duration, cancel, on_progress)
     };
 
-    let output = if copy_video {
+    let (ok, cancelled, stderr_msg) = if copy_video {
         run_export(None)?
     } else {
         let pref = preferred_video_encoder();
-        let first = run_export(Some(pref))?;
-        if !first.status.success() && pref != VideoEncoder::X264 {
+        let (first_ok, first_cancel, first_err) = run_export(Some(pref))?;
+        if !first_ok && !first_cancel && pref != VideoEncoder::X264 {
             run_export(Some(VideoEncoder::X264))?
         } else {
-            first
+            (first_ok, first_cancel, first_err)
         }
     };
     if let Some(ass_p) = temp_ass_path {
         let _ = fs::remove_file(ass_p);
     }
-    if !output.status.success() {
-        bail!(
-            "ffmpeg export failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+    if cancelled {
+        let _ = fs::remove_file(&write_path);
+        bail!("Export cancelled");
+    }
+    if !ok {
+        let _ = fs::remove_file(&write_path);
+        bail!("ffmpeg export failed: {stderr_msg}");
+    }
+
+    if write_path != out_path {
+        if fs::rename(&write_path, &out_path).is_err() {
+            let _ = fs::copy(&write_path, &out_path);
+            let _ = fs::remove_file(&write_path);
+        }
+        if let Some(dir) = out_path.parent() {
+            prune_export_cache(dir, 16);
+        }
     }
 
     let size = fs::metadata(&out_path)?.len();
-    let copied = if options.copy_to_clipboard {
+    let copied = if actually_copy_clipboard {
         copy_file_to_clipboard(&out_path).is_ok()
     } else {
         false
@@ -1348,14 +1742,16 @@ pub fn save_bgra_png(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Resul
 }
 
 /// Stitches 2 or more clips into a single seamless MP4 montage and registers it in SQLite.
+/// Honors every clip's saved trim, middle cut ranges, irreversible privacy blur boxes,
+/// per-track audio mutes/volumes (with limiter), and burned-in subtitles.
 pub fn stitch_clips(clips: &[ClipRecord], title: &str, config: &AppConfig) -> Result<ClipRecord> {
     if clips.len() < 2 {
         bail!("select at least 2 clips to stitch");
     }
 
     let first = &clips[0];
-    let target_w = first.width.max(1280);
-    let target_h = first.height.max(720);
+    let target_w = first.width.max(1280) & !1;
+    let target_h = first.height.max(720) & !1;
     let target_fps = first.fps.max(30);
 
     let now = Local::now();
@@ -1368,29 +1764,14 @@ pub fn stitch_clips(clips: &[ClipRecord], title: &str, config: &AppConfig) -> Re
 
     let out_dir = config.clip_output_dir("Montages");
     fs::create_dir_all(&out_dir)?;
-    let out_mp4 = out_dir.join(format!("Montage_{stamp}.mp4"));
+    let out_mp4 = unique_export_path(&out_dir, &format!("Montage_{stamp}"), "stitch", "mp4");
 
     let ffmpeg = find_ffmpeg();
     let mut base_args: Vec<String> = vec!["-y".to_string()];
-
-    for c in clips {
-        let s = c.edits.trim_start.max(0.0);
-        let e = c
-            .edits
-            .trim_end
-            .unwrap_or(c.duration_secs)
-            .min(c.duration_secs)
-            .max(s + 0.1);
-        base_args.extend(
-            ["-ss", &format!("{s:.3}"), "-to", &format!("{e:.3}"), "-i", &c.file_path]
-                .into_iter()
-                .map(String::from),
-        );
-    }
-
     let mut filter = String::new();
     let mut concat_inputs = String::new();
     let mut total_dur = 0.0f64;
+    let mut temp_ass_files: Vec<PathBuf> = Vec::new();
 
     for (i, c) in clips.iter().enumerate() {
         let s = c.edits.trim_start.max(0.0);
@@ -1400,12 +1781,212 @@ pub fn stitch_clips(clips: &[ClipRecord], title: &str, config: &AppConfig) -> Re
             .unwrap_or(c.duration_secs)
             .min(c.duration_secs)
             .max(s + 0.1);
-        total_dur += e - s;
+        let kept_segments = build_kept_segments(s, e, &c.edits.cut_ranges);
+        let clip_kept_dur: f64 = kept_segments.iter().map(|(a, b)| (b - a).max(0.05)).sum();
+        total_dur += clip_kept_dur;
+
+        let has_cuts = kept_segments.len() > 1
+            || (kept_segments[0].0 - s).abs() > 0.05
+            || (kept_segments[0].1 - e).abs() > 0.05;
+
+        let seek_base = if has_cuts {
+            if kept_segments[0].0 > 1.0 {
+                kept_segments[0].0
+            } else {
+                0.0
+            }
+        } else {
+            s
+        };
+
+        if has_cuts {
+            if seek_base > 0.0 {
+                base_args.extend(
+                    ["-ss", &format!("{seek_base:.3}"), "-i", &c.file_path]
+                        .into_iter()
+                        .map(String::from),
+                );
+            } else {
+                base_args.extend(["-i", &c.file_path].into_iter().map(String::from));
+            }
+        } else {
+            base_args.extend(
+                [
+                    "-ss",
+                    &format!("{s:.3}"),
+                    "-to",
+                    &format!("{e:.3}"),
+                    "-i",
+                    &c.file_path,
+                ]
+                .into_iter()
+                .map(String::from),
+            );
+        }
+
+        // Resolve active audio tracks honoring per-track mutes & volumes
+        let isolated: Vec<_> = c
+            .tracks
+            .iter()
+            .filter(|t| t.kind != AudioTrackKind::Mix)
+            .collect();
+        let candidates = if isolated.is_empty() {
+            c.tracks.iter().collect::<Vec<_>>()
+        } else {
+            isolated
+        };
+        let active_tracks: Vec<(usize, f32)> = candidates
+            .iter()
+            .filter_map(|t| {
+                let muted = c.edits.track_mutes.get(&t.id).copied().unwrap_or(false);
+                let vol = c.edits.track_volumes.get(&t.id).copied().unwrap_or(1.0);
+                if muted || vol <= 0.001 {
+                    None
+                } else {
+                    Some((t.stream_index, vol.clamp(0.0, 2.0)))
+                }
+            })
+            .collect();
+
+        // 1) Prepare per-clip video + audio after middle cuts
+        let (v_after_cuts, a_after_cuts) = if has_cuts {
+            if active_tracks.len() == 1 {
+                let (idx, vol) = active_tracks[0];
+                filter.push_str(&format!("[{i}:a:{idx}]volume={vol:.3}[c{i}_amix];"));
+            } else if active_tracks.len() > 1 {
+                let mut a_in = String::new();
+                for (ti, (idx, vol)) in active_tracks.iter().enumerate() {
+                    filter.push_str(&format!("[{i}:a:{idx}]volume={vol:.3}[c{i}_at{ti}];"));
+                    a_in.push_str(&format!("[c{i}_at{ti}]"));
+                }
+                filter.push_str(&format!(
+                    "{a_in}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.95:attack=5:release=50[c{i}_amix];",
+                    active_tracks.len()
+                ));
+            }
+            if !active_tracks.is_empty() && kept_segments.len() > 1 {
+                let mut splits = String::new();
+                for si in 0..kept_segments.len() {
+                    splits.push_str(&format!("[c{i}_asrc{si}]"));
+                }
+                filter.push_str(&format!(
+                    "[c{i}_amix]asplit={}{splits};",
+                    kept_segments.len()
+                ));
+            }
+
+            let mut seg_concat = String::new();
+            for (si, (seg_s, seg_e)) in kept_segments.iter().enumerate() {
+                let rel_s = (seg_s - seek_base).max(0.0);
+                let rel_e = (seg_e - seek_base).max(rel_s + 0.05);
+                filter.push_str(&format!(
+                    "[{i}:v:0]trim=start={rel_s:.3}:end={rel_e:.3},setpts=PTS-STARTPTS[c{i}_vs{si}];"
+                ));
+                seg_concat.push_str(&format!("[c{i}_vs{si}]"));
+                if !active_tracks.is_empty() {
+                    let asrc = if kept_segments.len() > 1 {
+                        format!("[c{i}_asrc{si}]")
+                    } else {
+                        format!("[c{i}_amix]")
+                    };
+                    filter.push_str(&format!(
+                        "{asrc}atrim=start={rel_s:.3}:end={rel_e:.3},asetpts=PTS-STARTPTS[c{i}_as{si}];"
+                    ));
+                    seg_concat.push_str(&format!("[c{i}_as{si}]"));
+                }
+            }
+            if !active_tracks.is_empty() {
+                filter.push_str(&format!(
+                    "{seg_concat}concat=n={}:v=1:a=1[c{i}_vcut][c{i}_acut];",
+                    kept_segments.len()
+                ));
+                (format!("c{i}_vcut"), Some(format!("c{i}_acut")))
+            } else {
+                filter.push_str(&format!(
+                    "{seg_concat}concat=n={}:v=1:a=0[c{i}_vcut];",
+                    kept_segments.len()
+                ));
+                (format!("c{i}_vcut"), None)
+            }
+        } else {
+            let a_lbl = if active_tracks.len() == 1 {
+                let (idx, vol) = active_tracks[0];
+                filter.push_str(&format!("[{i}:a:{idx}]volume={vol:.3}[c{i}_acut];"));
+                Some(format!("c{i}_acut"))
+            } else if active_tracks.len() > 1 {
+                let mut a_in = String::new();
+                for (ti, (idx, vol)) in active_tracks.iter().enumerate() {
+                    filter.push_str(&format!("[{i}:a:{idx}]volume={vol:.3}[c{i}_at{ti}];"));
+                    a_in.push_str(&format!("[c{i}_at{ti}]"));
+                }
+                filter.push_str(&format!(
+                    "{a_in}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.95:attack=5:release=50[c{i}_acut];",
+                    active_tracks.len()
+                ));
+                Some(format!("c{i}_acut"))
+            } else {
+                None
+            };
+            (format!("{i}:v:0"), a_lbl)
+        };
+
+        // 2) Apply irreversible privacy blur boxes BEFORE scaling
+        let v_redacted = append_privacy_boxes_filter_prefixed(
+            &mut filter,
+            &v_after_cuts,
+            &format!("c{i}_"),
+            &c.edits.privacy_boxes,
+            c.width,
+            c.height,
+        );
+
+        // 3) Optional burned-in subtitles per clip (honoring middle cuts)
+        let mut sub_filter = String::new();
+        if let Some(subs) = c.edits.subtitles.as_ref() {
+            if subs.style.enabled && !subs.words.is_empty() {
+                let subs_dir = AppConfig::cache_dir().join("subtitles");
+                let _ = fs::create_dir_all(&subs_dir);
+                let ass_file = subs_dir.join(format!("stitch_{i}_{}.ass", Uuid::new_v4()));
+                if write_capcut_ass_file(
+                    &ass_file,
+                    subs,
+                    target_w,
+                    target_h,
+                    s,
+                    e,
+                    &kept_segments,
+                    1.0,
+                )
+                .is_ok()
+                {
+                    let escaped = ass_file
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .replace(':', "\\:")
+                        .replace('\'', "\\'");
+                    sub_filter = format!(",ass='{escaped}'");
+                    temp_ass_files.push(ass_file);
+                }
+            }
+        }
+
         filter.push_str(&format!(
-            "[{i}:v:0]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,fps={target_fps},setsar=1[v{i}];[{i}:a:0]aformat=sample_rates=48000:channel_layouts=stereo[a{i}];"
+            "[{v_redacted}]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease:flags=lanczos,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,fps={target_fps},setsar=1{sub_filter}[v{i}];"
         ));
+
+        if let Some(a_lbl) = a_after_cuts {
+            filter.push_str(&format!(
+                "[{a_lbl}]aformat=sample_rates=48000:channel_layouts=stereo[a{i}];"
+            ));
+        } else {
+            // Clip had all tracks muted or no audio: emit clean matching silence so concat never fails
+            filter.push_str(&format!(
+                "anullsrc=r=48000:cl=stereo,atrim=duration={clip_kept_dur:.3},asetpts=PTS-STARTPTS[a{i}];"
+            ));
+        }
         concat_inputs.push_str(&format!("[v{i}][a{i}]"));
     }
+
     filter.push_str(&format!(
         "{concat_inputs}concat=n={}:v=1:a=1[vout][aout]",
         clips.len()
@@ -1437,6 +2018,9 @@ pub fn stitch_clips(clips: &[ClipRecord], title: &str, config: &AppConfig) -> Re
     } else {
         first_try
     };
+    for p in temp_ass_files {
+        let _ = fs::remove_file(p);
+    }
     if !output.status.success() {
         bail!(
             "ffmpeg stitch failed: {}",
@@ -1731,7 +2315,7 @@ pub fn play_save_sound(volume: f32, custom_path: Option<&str>) {
 #[cfg(not(windows))]
 pub fn play_save_sound(_volume: f32, _custom_path: Option<&str>) {}
 
-fn find_caption_font_escaped() -> String {
+pub(crate) fn find_caption_font_escaped() -> String {
     let candidates = [
         r"C:\Windows\Fonts\impact.ttf",
         r"C:\Windows\Fonts\arialbd.ttf",
@@ -1760,6 +2344,26 @@ pub(crate) fn escape_ffmpeg_drawtext(input: &str) -> String {
     out
 }
 
+fn wrap_caption_lines(text: &str, max_chars: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        if current.is_empty() {
+            current.push_str(word);
+        } else if current.chars().count() + 1 + word.chars().count() <= max_chars {
+            current.push(' ');
+            current.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
 pub(crate) fn build_caption_drawtext_filters(
     top_text: &str,
     bottom_text: &str,
@@ -1769,22 +2373,196 @@ pub(crate) fn build_caption_drawtext_filters(
     let font = find_caption_font_escaped();
     let font_size = ((target_width as f32) * 0.068).round().clamp(20.0, 76.0) as u32;
     let border_w = ((font_size as f32) * 0.09).round().clamp(2.0, 5.0) as u32;
+    let line_step = ((font_size as f32) * 1.18).round() as u32;
+    let max_chars = ((target_width as f32 * 0.88) / (font_size as f32 * 0.56))
+        .round()
+        .clamp(14.0, 32.0) as usize;
 
-    let top = top_text.trim();
+    let top = top_text.trim().to_uppercase();
     if !top.is_empty() {
-        let esc = escape_ffmpeg_drawtext(top);
-        filters.push(format!(
-            "drawtext=fontfile='{font}':text='{esc}':fontcolor=white:fontsize={font_size}:borderw={border_w}:bordercolor=black:x=(w-text_w)/2:y=max(10\\,h*0.04)"
-        ));
+        for (idx, line) in wrap_caption_lines(&top, max_chars).iter().enumerate() {
+            let esc = escape_ffmpeg_drawtext(line);
+            let y_off = (idx as u32) * line_step;
+            filters.push(format!(
+                "drawtext=fontfile='{font}':text='{esc}':fontcolor=white:fontsize={font_size}:borderw={border_w}:bordercolor=black:x=(w-text_w)/2:y=max(10\\,h*0.04)+{y_off}"
+            ));
+        }
     }
-    let bottom = bottom_text.trim();
+    let bottom = bottom_text.trim().to_uppercase();
     if !bottom.is_empty() {
-        let esc = escape_ffmpeg_drawtext(bottom);
-        filters.push(format!(
-            "drawtext=fontfile='{font}':text='{esc}':fontcolor=white:fontsize={font_size}:borderw={border_w}:bordercolor=black:x=(w-text_w)/2:y=h-text_h-max(12\\,h*0.05)"
-        ));
+        let lines = wrap_caption_lines(&bottom, max_chars);
+        let count = lines.len();
+        for (idx, line) in lines.iter().enumerate() {
+            let esc = escape_ffmpeg_drawtext(line);
+            let from_bottom = ((count - 1 - idx) as u32) * line_step;
+            filters.push(format!(
+                "drawtext=fontfile='{font}':text='{esc}':fontcolor=white:fontsize={font_size}:borderw={border_w}:bordercolor=black:x=(w-text_w)/2:y=h-text_h-max(12\\,h*0.05)-{from_bottom}"
+            ));
+        }
     }
     filters
+}
+
+/// Computes target `(width, height)` for an export aspect ratio (always even pixels).
+pub(crate) fn aspect_ratio_output_dims(
+    aspect_ratio: AspectRatio,
+    src_w: u32,
+    src_h: u32,
+    gif_target_width: Option<u32>,
+) -> (u32, u32) {
+    let even = |v: u32| -> u32 { (v.max(2) / 2) * 2 };
+    match (aspect_ratio, gif_target_width) {
+        (AspectRatio::Original, Some(gw)) => {
+            let w = even(gw);
+            let h = if src_w > 0 && src_h > 0 {
+                even(((w as f64) * (src_h as f64) / (src_w as f64)).round() as u32)
+            } else {
+                even((w * 9) / 16)
+            };
+            (w, h)
+        }
+        (AspectRatio::Original, None) => (even(src_w.max(1280)), even(src_h.max(720))),
+        (
+            AspectRatio::Vertical9x16 | AspectRatio::Vertical9x16Blur | AspectRatio::Vertical9x16Split,
+            Some(gw),
+        ) => {
+            let w = even(gw);
+            let h = even(((w as f64) * 16.0 / 9.0).round() as u32);
+            (w, h)
+        }
+        (
+            AspectRatio::Vertical9x16 | AspectRatio::Vertical9x16Blur | AspectRatio::Vertical9x16Split,
+            None,
+        ) => (1080, 1920),
+        (AspectRatio::Portrait4x5, Some(gw)) => {
+            let w = even(gw);
+            let h = even(((w as f64) * 5.0 / 4.0).round() as u32);
+            (w, h)
+        }
+        (AspectRatio::Portrait4x5, None) => (1080, 1350),
+        (AspectRatio::Square1x1, Some(gw)) => {
+            let s = even(gw);
+            (s, s)
+        }
+        (AspectRatio::Square1x1, None) => (1080, 1080),
+    }
+}
+
+/// Appends aspect-ratio framing (pannable crop, blurred 9:16 fit, or stacked Gameplay + HUD/Cam)
+/// onto a `filter_complex` graph, always normalizing to `setsar=1`.
+pub(crate) fn append_aspect_ratio_filter(
+    filter: &mut String,
+    in_label: &str,
+    aspect_ratio: AspectRatio,
+    src_w: u32,
+    src_h: u32,
+    gif_target_width: Option<u32>,
+    crop_x: f32,
+    split_cam_x: f32,
+    split_cam_y: f32,
+) -> (String, u32, u32) {
+    let (out_w, out_h) = aspect_ratio_output_dims(aspect_ratio, src_w, src_h, gif_target_width);
+    let cx = crop_x.clamp(0.0, 1.0);
+    match aspect_ratio {
+        AspectRatio::Original => (in_label.to_string(), out_w, out_h),
+        AspectRatio::Vertical9x16 => {
+            filter.push_str(&format!(
+                "[{in_label}]crop=w=trunc(min(iw\\,ih*9/16)/2)*2:h=trunc(min(ih\\,iw*16/9)/2)*2:x=trunc((iw-out_w)*{cx:.4}/2)*2:y=trunc((ih-out_h)/4)*2,scale={out_w}:{out_h}:flags=lanczos,setsar=1[ar_out];"
+            ));
+            ("ar_out".to_string(), out_w, out_h)
+        }
+        AspectRatio::Vertical9x16Blur => {
+            let sigma = ((out_h as f32) * 0.015).round().clamp(10.0, 28.0) as u32;
+            filter.push_str(&format!(
+                "[{in_label}]split=2[ar_bg_src][ar_fg_src];\
+                 [ar_bg_src]scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=lanczos,crop={out_w}:{out_h},gblur=sigma={sigma},eq=brightness=-0.12:saturation=0.9,setsar=1[ar_bg];\
+                 [ar_fg_src]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1[ar_fg];\
+                 [ar_bg][ar_fg]overlay=(W-w)/2:(H-h)/2,setsar=1[ar_out];"
+            ));
+            ("ar_out".to_string(), out_w, out_h)
+        }
+        AspectRatio::Vertical9x16Split => {
+            // Top 62%: pannable gameplay frame; Bottom 38%: zoomed HUD / facecam region
+            let top_h = ((out_h * 62 / 100) / 2) * 2;
+            let bot_h = out_h.saturating_sub(top_h).max(2);
+            let top_ratio = out_w as f64 / top_h as f64;
+            let bot_ratio = out_w as f64 / bot_h as f64;
+            let cam_x = split_cam_x.clamp(0.0, 1.0);
+            let cam_y = split_cam_y.clamp(0.0, 1.0);
+            filter.push_str(&format!(
+                "[{in_label}]split=2[ar_top_src][ar_bot_src];\
+                 [ar_top_src]crop=w=trunc(min(iw\\,ih*{top_ratio:.4})/2)*2:h=trunc(min(ih\\,iw/{top_ratio:.4})/2)*2:x=trunc((iw-out_w)*{cx:.4}/2)*2:y=trunc((ih-out_h)/4)*2,scale={out_w}:{top_h}:flags=lanczos,setsar=1[ar_top];\
+                 [ar_bot_src]crop=w=trunc(min(iw*0.42\\,ih*0.38*{bot_ratio:.4})/2)*2:h=trunc(min(ih*0.38\\,iw*0.42/{bot_ratio:.4})/2)*2:x=trunc(max(0\\,min(iw-out_w\\,iw*{cam_x:.4}-out_w/2))/2)*2:y=trunc(max(0\\,min(ih-out_h\\,ih*{cam_y:.4}-out_h/2))/2)*2,scale={out_w}:{bot_h}:flags=lanczos,setsar=1[ar_bot];\
+                 [ar_top][ar_bot]vstack=inputs=2,setsar=1[ar_out];"
+            ));
+            ("ar_out".to_string(), out_w, out_h)
+        }
+        AspectRatio::Portrait4x5 => {
+            filter.push_str(&format!(
+                "[{in_label}]crop=w=trunc(min(iw\\,ih*4/5)/2)*2:h=trunc(min(ih\\,iw*5/4)/2)*2:x=trunc((iw-out_w)*{cx:.4}/2)*2:y=trunc((ih-out_h)/4)*2,scale={out_w}:{out_h}:flags=lanczos,setsar=1[ar_out];"
+            ));
+            ("ar_out".to_string(), out_w, out_h)
+        }
+        AspectRatio::Square1x1 => {
+            filter.push_str(&format!(
+                "[{in_label}]crop=w=trunc(min(iw\\,ih)/2)*2:h=trunc(min(iw\\,ih)/2)*2:x=trunc((iw-out_w)*{cx:.4}/2)*2:y=trunc((ih-out_h)/4)*2,scale={out_w}:{out_h}:flags=lanczos,setsar=1[ar_out];"
+            ));
+            ("ar_out".to_string(), out_w, out_h)
+        }
+    }
+}
+
+const WATERMARK_LOGO_PNG: &[u8] = include_bytes!("../../../apps/ui/src-tauri/icons/icon.png");
+
+fn ensure_watermark_logo_escaped() -> Option<String> {
+    let dir = AppConfig::cache_dir();
+    fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("clippy-watermark-logo.png");
+    let needs_write = fs::metadata(&path)
+        .map(|m| m.len() != WATERMARK_LOGO_PNG.len() as u64)
+        .unwrap_or(true);
+    if needs_write {
+        fs::write(&path, WATERMARK_LOGO_PNG).ok()?;
+    }
+    Some(
+        path.to_string_lossy()
+            .replace('\\', "/")
+            .replace(':', "\\:")
+            .replace('\'', "\\'"),
+    )
+}
+
+/// Appends a clean floating Clippy logo + "CLIPPY" wordmark positioned bottom-left,
+/// raised ~13.5% from the bottom so Discord/web media controls never cover it.
+pub(crate) fn append_watermark_filter(
+    filter: &mut String,
+    in_label: &str,
+    out_w: u32,
+    out_h: u32,
+) -> String {
+    let font = find_caption_font_escaped();
+    let short_side = out_w.min(out_h).max(320) as f32;
+    let icon_sz = (short_side * 0.026).round().clamp(14.0, 38.0) as u32;
+    let font_size = (icon_sz as f32 * 0.78).round().clamp(11.0, 30.0) as u32;
+    let margin_x = (short_side * 0.026).round().clamp(10.0, 36.0) as u32;
+    let bottom_offset = ((out_h as f32) * 0.135).round().clamp(36.0, 260.0) as u32;
+    let y_logo = out_h.saturating_sub(icon_sz + bottom_offset);
+    let y_text = y_logo + icon_sz.saturating_sub(font_size) / 2;
+
+    if let Some(logo_esc) = ensure_watermark_logo_escaped() {
+        let gap = (icon_sz as f32 * 0.28).round().clamp(4.0, 12.0) as u32;
+        let text_x = margin_x + icon_sz + gap;
+        filter.push_str(&format!(
+            "movie='{logo_esc}',scale={icon_sz}:{icon_sz}:flags=lanczos,format=rgba,colorchannelmixer=aa=0.80[wmlogo];\
+             [{in_label}][wmlogo]overlay=x={margin_x}:y={y_logo}[wm_icon];\
+             [wm_icon]drawtext=fontfile='{font}':text='CLIPPY':fontsize={font_size}:fontcolor=white@0.80:borderw=1:bordercolor=black@0.45:shadowcolor=black@0.65:shadowx=1:shadowy=2:x={text_x}:y={y_text}[wm_out];"
+        ));
+    } else {
+        filter.push_str(&format!(
+            "[{in_label}]drawtext=fontfile='{font}':text='CLIPPY':fontsize={font_size}:fontcolor=white@0.80:borderw=1:bordercolor=black@0.45:shadowcolor=black@0.65:shadowx=1:shadowy=2:x={margin_x}:y={y_text}[wm_out];"
+        ));
+    }
+    "wm_out".to_string()
 }
 
 pub(crate) fn clamp_gif_window(
@@ -1860,27 +2638,38 @@ pub fn export_clip_gif(
         clip.height,
     );
 
+    let (v_framed, out_w, out_h) = append_aspect_ratio_filter(
+        &mut filter,
+        &v_after_blur,
+        options.aspect_ratio,
+        clip.width,
+        clip.height,
+        Some(width),
+        options.crop_x,
+        options.split_cam_x,
+        options.split_cam_y,
+    );
+
     let mut post: Vec<String> = Vec::new();
-    match options.aspect_ratio {
-        AspectRatio::Original => {}
-        AspectRatio::Vertical9x16 => {
-            post.push("crop=trunc(ih*9/16/2)*2:ih".to_string());
-        }
-        AspectRatio::Square1x1 => {
-            post.push("crop=trunc(min(iw\\,ih)/2)*2:trunc(min(iw\\,ih)/2)*2".to_string());
-        }
+    if options.aspect_ratio == AspectRatio::Original {
+        post.push(format!("scale={width}:-2:flags=lanczos,setsar=1"));
     }
-    post.push(format!("scale={width}:-2:flags=lanczos"));
     post.push(format!("fps={fps}"));
     post.extend(build_caption_drawtext_filters(
         &options.top_text,
         &options.bottom_text,
-        width,
+        out_w,
     ));
 
+    filter.push_str(&format!("[{v_framed}]{}[gpre];", post.join(",")));
+    let v_gif_src = if options.watermark {
+        append_watermark_filter(&mut filter, "gpre", out_w, out_h)
+    } else {
+        "gpre".to_string()
+    };
+
     filter.push_str(&format!(
-        "[{v_after_blur}]{},split[g0][g1];[g0]palettegen=stats_mode=diff[gp];[g1][gp]paletteuse=dither=sierra2_4a[gout]",
-        post.join(",")
+        "[{v_gif_src}]split[g0][g1];[g0]palettegen=stats_mode=diff[gp];[g1][gp]paletteuse=dither=sierra2_4a[gout]"
     ));
 
     let ffmpeg = find_ffmpeg();
@@ -2113,7 +2902,7 @@ pub fn export_clip_audio(
                 inputs.push_str(&format!("[at{i}]"));
             }
             filter.push_str(&format!(
-                "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0[amix_all];",
+                "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.95:attack=5:release=50[amix_all];",
                 active_tracks.len()
             ));
         }
@@ -2171,7 +2960,7 @@ pub fn export_clip_audio(
                 inputs.push_str(&format!("[a{i}]"));
             }
             f.push_str(&format!(
-                "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0{atempo_chain}{afade_chain}[aout]",
+                "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.95:attack=5:release=50{atempo_chain}{afade_chain}[aout]",
                 active_tracks.len()
             ));
             f
@@ -2557,28 +3346,26 @@ pub fn grab_clip_frame(
         clip.height,
     );
 
-    let mut post: Vec<String> = Vec::new();
-    let (out_w, out_h) = match options.aspect_ratio {
-        AspectRatio::Original => (clip.width.max(1280), clip.height.max(720)),
-        AspectRatio::Vertical9x16 => {
-            post.push("crop=trunc(ih*9/16/2)*2:ih,scale=720:1280".to_string());
-            (720, 1280)
-        }
-        AspectRatio::Square1x1 => {
-            post.push(
-                "crop=trunc(min(iw\\,ih)/2)*2:trunc(min(iw\\,ih)/2)*2,scale=1080:1080".to_string(),
-            );
-            (1080, 1080)
-        }
-    };
+    let (v_framed, out_w, out_h) = append_aspect_ratio_filter(
+        &mut filter,
+        &v_after_blur,
+        options.aspect_ratio,
+        clip.width,
+        clip.height,
+        None,
+        options.crop_x,
+        options.split_cam_x,
+        options.split_cam_y,
+    );
 
+    let mut post: Vec<String> = Vec::new();
     let mut temp_ass_path: Option<PathBuf> = None;
     if let Some(subs) = options.subtitles.as_ref() {
         if subs.style.enabled && !subs.words.is_empty() {
             let subs_dir = AppConfig::cache_dir().join("subtitles");
             let _ = fs::create_dir_all(&subs_dir);
             let ass_file = subs_dir.join(format!("frame_{}.ass", Uuid::new_v4()));
-            if write_capcut_ass_file(&ass_file, subs, out_w, out_h, ts, ts + 2.0, 1.0).is_ok() {
+            if write_capcut_ass_file(&ass_file, subs, out_w, out_h, ts, ts + 2.0, &[], 1.0).is_ok() {
                 let escaped = ass_file
                     .to_string_lossy()
                     .replace('\\', "/")
@@ -2596,11 +3383,18 @@ pub fn grab_clip_frame(
         out_w,
     ));
 
-    if post.is_empty() {
-        filter.push_str(&format!("[{v_after_blur}]null[fout]"));
+    let v_post = if post.is_empty() {
+        v_framed
     } else {
-        filter.push_str(&format!("[{v_after_blur}]{}[fout]", post.join(",")));
-    }
+        filter.push_str(&format!("[{v_framed}]{}[fpost];", post.join(",")));
+        "fpost".to_string()
+    };
+    let v_final = if options.watermark {
+        append_watermark_filter(&mut filter, &v_post, out_w, out_h)
+    } else {
+        v_post
+    };
+    filter.push_str(&format!("[{v_final}]null[fout]"));
 
     let ffmpeg = find_ffmpeg();
     let output = new_hidden_cmd(&ffmpeg)
@@ -2714,7 +3508,15 @@ mod tests {
         let filters = build_caption_drawtext_filters("WHAT A SAVE: 100%", "Can't believe it!", 480);
         assert_eq!(filters.len(), 2);
         assert!(filters[0].contains("WHAT A SAVE\\: 100\\%"));
-        assert!(filters[1].contains("Can\u{2019}t believe it!"));
+        assert!(filters[1].contains("CAN\u{2019}T BELIEVE IT!"));
+
+        // Long caption wraps into multiple stacked drawtext lines
+        let wrapped = build_caption_drawtext_filters(
+            "THIS IS A VERY LONG CAPTION THAT SHOULD WRAP CLEANLY",
+            "",
+            480,
+        );
+        assert!(wrapped.len() >= 2, "long GIF caption must wrap across lines");
     }
 
     #[test]
@@ -2745,5 +3547,77 @@ mod tests {
         assert!(filter.contains("overlay="));
         assert!(filter.contains("drawbox="), "solid box must use opaque drawbox");
         assert!(filter.contains("color=0x09090b@1.0:t=fill"));
+    }
+
+    #[test]
+    fn aspect_ratio_filters_produce_exact_hd_dims_and_square_sar() {
+        let mut f_vert = String::new();
+        let (lbl_v, vw, vh) = append_aspect_ratio_filter(
+            &mut f_vert,
+            "0:v:0",
+            AspectRatio::Vertical9x16,
+            1920,
+            1080,
+            None,
+            0.25,
+            0.85,
+            0.82,
+        );
+        assert_eq!((lbl_v.as_str(), vw, vh), ("ar_out", 1080, 1920));
+        assert!(f_vert.contains("scale=1080:1920:flags=lanczos,setsar=1"));
+        assert!(f_vert.contains("0.2500"), "crop_x offset must be encoded in crop filter");
+
+        let mut f_blur = String::new();
+        let (lbl_b, bw, bh) = append_aspect_ratio_filter(
+            &mut f_blur,
+            "0:v:0",
+            AspectRatio::Vertical9x16Blur,
+            1920,
+            1080,
+            None,
+            0.5,
+            0.85,
+            0.82,
+        );
+        assert_eq!((lbl_b.as_str(), bw, bh), ("ar_out", 1080, 1920));
+        assert!(f_blur.contains("gblur=sigma="));
+        assert!(f_blur.contains("overlay=(W-w)/2:(H-h)/2,setsar=1"));
+
+        let mut f_split = String::new();
+        let (lbl_s, sw, sh) = append_aspect_ratio_filter(
+            &mut f_split,
+            "0:v:0",
+            AspectRatio::Vertical9x16Split,
+            1920,
+            1080,
+            None,
+            0.5,
+            0.85,
+            0.82,
+        );
+        assert_eq!((lbl_s.as_str(), sw, sh), ("ar_out", 1080, 1920));
+        assert!(f_split.contains("vstack=inputs=2,setsar=1"));
+
+        let mut f_45 = String::new();
+        let (_, pw, ph) = append_aspect_ratio_filter(
+            &mut f_45,
+            "0:v:0",
+            AspectRatio::Portrait4x5,
+            1920,
+            1080,
+            None,
+            0.5,
+            0.85,
+            0.82,
+        );
+        assert_eq!((pw, ph), (1080, 1350));
+        assert!(f_45.contains("scale=1080:1350:flags=lanczos,setsar=1"));
+
+        let mut f_wm = String::new();
+        let wm_out = append_watermark_filter(&mut f_wm, "vpost", 1920, 1080);
+        assert_eq!(wm_out, "wm_out");
+        assert!(f_wm.contains("text='CLIPPY'"));
+        assert!(f_wm.contains("overlay=x="));
+        assert!(f_wm.contains("clippy-watermark-logo.png"));
     }
 }

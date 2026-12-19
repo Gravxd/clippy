@@ -1,14 +1,18 @@
 use anyhow::{bail, Context, Result};
 use chrono::Local;
 use clippy_core::config::{AppConfig, Codec};
-use clippy_core::db::{AudioTrackKind, AudioTrackMeta, ClipEdits, ClipRecord, ClippyDb};
+use clippy_core::db::{
+    normalize_tags, AudioTrackKind, AudioTrackMeta, BookmarkEntry, ClipEdits, ClipRecord, ClippyDb,
+};
 use clippy_core::media::{find_ffmpeg, generate_thumbnail, new_hidden_cmd};
+use crossbeam_channel::{bounded, unbounded, Sender};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -16,6 +20,202 @@ use uuid::Uuid;
 
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: usize = 2;
+const TS_TIMEBASE: u64 = 90_000;
+
+fn mpeg2_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= (b as u32) << 24;
+        for _ in 0..8 {
+            if (crc & 0x8000_0000) != 0 {
+                crc = (crc << 1) ^ 0x04C1_1DB7;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Minimal ISO 13818-1 MPEG-TS streaming muxer for Annex-B H.264 & HEVC video packets
+/// carrying exact 90 kHz PTS timestamps (zero external crates, crash-safe on power loss,
+/// and eliminates A/V drift when frames drop or pace unevenly).
+struct MpegTsVideoWriter<W: Write> {
+    out: W,
+    codec: Codec,
+    cc_pat: u8,
+    cc_pmt: u8,
+    cc_vid: u8,
+    last_pts_90k: Option<u64>,
+}
+
+impl<W: Write> MpegTsVideoWriter<W> {
+    fn new(out: W, codec: Codec) -> Self {
+        Self {
+            out,
+            codec,
+            cc_pat: 0,
+            cc_pmt: 0,
+            cc_vid: 0,
+            last_pts_90k: None,
+        }
+    }
+
+    fn write_pat_pmt(&mut self) -> std::io::Result<()> {
+        // PAT (PID 0x0000): Program 1 -> PMT PID 0x1000
+        let mut pat_sec = vec![
+            0x00, // table_id
+            0xB0, 0x0D, // section_syntax_indicator=1, section_length=13
+            0x00, 0x01, // transport_stream_id=1
+            0xC1, // version=0, current_next=1
+            0x00, 0x00, // section_number=0, last_section_number=0
+            0x00, 0x01, // program_number=1
+            0xF0, 0x00, // reserved + PMT PID 0x1000
+        ];
+        let crc = mpeg2_crc32(&pat_sec);
+        pat_sec.extend_from_slice(&crc.to_be_bytes());
+        let mut pkt = [0xFFu8; 188];
+        pkt[0] = 0x47;
+        pkt[1] = 0x40; // PUSI=1, PID=0x0000
+        pkt[2] = 0x00;
+        pkt[3] = 0x10 | (self.cc_pat & 0x0F);
+        self.cc_pat = (self.cc_pat + 1) & 0x0F;
+        pkt[4] = 0x00; // pointer_field
+        pkt[5..5 + pat_sec.len()].copy_from_slice(&pat_sec);
+        self.out.write_all(&pkt)?;
+
+        // PMT (PID 0x1000): PCR PID 0x0100, single video elementary stream on PID 0x0100
+        let stream_type = match self.codec {
+            Codec::H264 => 0x1Bu8,
+            Codec::Hevc => 0x24u8,
+            Codec::Av1 => 0x1Bu8,
+        };
+        let mut pmt_sec = vec![
+            0x02, // table_id
+            0xB0, 0x12, // section_length=18
+            0x00, 0x01, // program_number=1
+            0xC1, // version=0, current_next=1
+            0x00, 0x00, // section 0/0
+            0xE1, 0x00, // PCR PID 0x0100
+            0xF0, 0x00, // program_info_length=0
+            stream_type,
+            0xE1, 0x00, // elementary PID 0x0100
+            0xF0, 0x00, // ES_info_length=0
+        ];
+        let pmt_crc = mpeg2_crc32(&pmt_sec);
+        pmt_sec.extend_from_slice(&pmt_crc.to_be_bytes());
+        let mut pkt2 = [0xFFu8; 188];
+        pkt2[0] = 0x47;
+        pkt2[1] = 0x50; // PUSI=1, PID=0x1000
+        pkt2[2] = 0x00;
+        pkt2[3] = 0x10 | (self.cc_pmt & 0x0F);
+        self.cc_pmt = (self.cc_pmt + 1) & 0x0F;
+        pkt2[4] = 0x00;
+        pkt2[5..5 + pmt_sec.len()].copy_from_slice(&pmt_sec);
+        self.out.write_all(&pkt2)?;
+        Ok(())
+    }
+
+    fn write_video_frame(
+        &mut self,
+        rel_pts_us: i64,
+        is_keyframe: bool,
+        payload: &[u8],
+    ) -> std::io::Result<()> {
+        if payload.is_empty() {
+            return Ok(());
+        }
+        if is_keyframe || self.last_pts_90k.is_none() {
+            self.write_pat_pmt()?;
+        }
+
+        // Convert relative microseconds to 90 kHz ticks, ensuring strict monotonicity
+        let raw_90k = ((rel_pts_us.max(0) as u128 * TS_TIMEBASE as u128) / 1_000_000u128) as u64;
+        let pts_90k = match self.last_pts_90k {
+            Some(prev) => raw_90k.max(prev + 1),
+            None => raw_90k,
+        };
+        self.last_pts_90k = Some(pts_90k);
+        let pts33 = pts_90k & 0x1_FFFF_FFFF;
+
+        // 14-byte PES header (unbounded video packet, PTS-only)
+        let pes_hdr: [u8; 14] = [
+            0x00,
+            0x00,
+            0x01,
+            0xE0, // video stream_id
+            0x00,
+            0x00, // unbounded length (standard for video in TS)
+            0x80, // marker '10'
+            0x80, // PTS flag only
+            0x05, // header data length = 5 bytes
+            0x21 | (((pts33 >> 30) & 0x07) << 1) as u8,
+            ((pts33 >> 22) & 0xFF) as u8,
+            0x01 | (((pts33 >> 15) & 0x7F) << 1) as u8,
+            ((pts33 >> 7) & 0xFF) as u8,
+            0x01 | ((pts33 & 0x7F) << 1) as u8,
+        ];
+
+        // Emit PES header + payload across 188-byte TS packets on PID 0x0100
+        let total = pes_hdr.len() + payload.len();
+        let mut offset = 0usize;
+        let mut first = true;
+        while offset < total {
+            let remaining = total - offset;
+            let mut pkt = [0xFFu8; 188];
+            pkt[0] = 0x47;
+            pkt[1] = if first { 0x41 } else { 0x01 }; // PID 0x0100 (+ PUSI on first)
+            pkt[2] = 0x00;
+
+            let max_body = 184usize;
+            let need_ra_flag = first && is_keyframe;
+            let body_start = if remaining < max_body {
+                let stuff = max_body - remaining;
+                pkt[3] = 0x30 | (self.cc_vid & 0x0F); // adaptation + payload
+                pkt[4] = (stuff - 1) as u8;
+                if stuff >= 2 {
+                    pkt[5] = if need_ra_flag { 0x40 } else { 0x00 };
+                }
+                4 + stuff
+            } else if need_ra_flag {
+                // 2-byte adaptation field with random_access_indicator=1
+                pkt[3] = 0x30 | (self.cc_vid & 0x0F);
+                pkt[4] = 1;
+                pkt[5] = 0x40;
+                6
+            } else {
+                pkt[3] = 0x10 | (self.cc_vid & 0x0F); // payload only
+                4
+            };
+            self.cc_vid = (self.cc_vid + 1) & 0x0F;
+
+            let cap = 188 - body_start;
+            let take = remaining.min(cap);
+            let mut dst = body_start;
+            let mut cur = offset;
+            let mut left = take;
+            if cur < pes_hdr.len() {
+                let n = (pes_hdr.len() - cur).min(left);
+                pkt[dst..dst + n].copy_from_slice(&pes_hdr[cur..cur + n]);
+                dst += n;
+                cur += n;
+                left -= n;
+            }
+            if left > 0 {
+                let p_off = cur - pes_hdr.len();
+                pkt[dst..dst + left].copy_from_slice(&payload[p_off..p_off + left]);
+            }
+            self.out.write_all(&pkt)?;
+            offset += take;
+            first = false;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackSpec {
@@ -44,6 +244,41 @@ pub struct FinalizedDiskSession {
     pub meta: DiskSessionMeta,
     pub duration_secs: f64,
     pub bookmarks_secs: Vec<f64>,
+    pub bookmark_entries: Vec<BookmarkEntry>,
+}
+
+#[derive(Debug, Clone)]
+struct BufferedBookmark {
+    ts_us: i64,
+    kind: String,
+    note: String,
+}
+
+/// Metadata applied to a saved replay clip on top of the defaults.
+#[derive(Debug, Clone, Default)]
+pub struct ClipExtras {
+    pub title_override: Option<String>,
+    pub tags: Vec<String>,
+}
+
+/// Typed entries for the editor. Plain highlights stay in `bookmarks` only so manual
+/// bookmarks behave exactly as before.
+fn typed_bookmark_entries(entries: &[BookmarkEntry]) -> Vec<BookmarkEntry> {
+    entries
+        .iter()
+        .filter(|e| e.kind != "highlight")
+        .cloned()
+        .collect()
+}
+
+fn write_json_atomic<T: Serialize>(dir: &Path, name: &str, value: &T) {
+    let tmp = dir.join(format!("{name}.tmp"));
+    let dst = dir.join(name);
+    if let Ok(bytes) = serde_json::to_vec(value) {
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = fs::rename(&tmp, &dst);
+        }
+    }
 }
 
 struct DiskAudioTrackWriter {
@@ -51,20 +286,35 @@ struct DiskAudioTrackWriter {
     written_frames: usize,
 }
 
+enum VideoDiskSink {
+    MpegTs(MpegTsVideoWriter<BufWriter<File>>),
+    Av1Ivf {
+        file: BufWriter<File>,
+        last_pts_90k: Option<u64>,
+    },
+}
+
 struct DiskSessionWriter {
     dir: PathBuf,
     meta: DiskSessionMeta,
-    video_file: BufWriter<File>,
+    video_sink: VideoDiskSink,
     audio_files: HashMap<String, DiskAudioTrackWriter>,
     start_pts_us: Option<i64>,
     last_pts_us: Option<i64>,
     video_frames: u32,
     bookmarks_secs: Vec<f64>,
+    bookmark_entries: Vec<BookmarkEntry>,
     last_flush: Instant,
+    elapsed_ms: Arc<AtomicU64>,
 }
 
 impl DiskSessionWriter {
-    fn open(base_dir: &Path, mut meta: DiskSessionMeta, tracks: Vec<TrackSpec>) -> Result<Self> {
+    fn open(
+        base_dir: &Path,
+        mut meta: DiskSessionMeta,
+        tracks: Vec<TrackSpec>,
+        elapsed_ms: Arc<AtomicU64>,
+    ) -> Result<Self> {
         if meta.tracks.is_empty() {
             meta.tracks = tracks;
         }
@@ -77,26 +327,29 @@ impl DiskSessionWriter {
         fs::write(&meta_tmp, serde_json::to_vec_pretty(&meta)?)?;
         let _ = fs::rename(&meta_tmp, &meta_path);
 
-        let video_ext = match meta.codec {
-            Codec::H264 => "h264",
-            Codec::Hevc => "h265",
-            Codec::Av1 => "ivf",
-        };
-        let mut video_file = BufWriter::with_capacity(256 * 1024, File::create(dir.join(format!("video.{video_ext}")))?);
-        if meta.codec == Codec::Av1 {
-            // Streaming On2 IVF header (frame_count=0 is valid even if power cuts before finalize)
+        let video_sink = if meta.codec == Codec::Av1 {
+            let mut video_file =
+                BufWriter::with_capacity(256 * 1024, File::create(dir.join("video.ivf"))?);
+            // Streaming On2 IVF header with 90 kHz timebase for exact per-frame PTS
             video_file.write_all(b"DKIF")?;
             video_file.write_all(&0u16.to_le_bytes())?;
             video_file.write_all(&32u16.to_le_bytes())?;
             video_file.write_all(b"AV01")?;
             video_file.write_all(&(meta.width as u16).to_le_bytes())?;
             video_file.write_all(&(meta.height as u16).to_le_bytes())?;
-            video_file.write_all(&meta.fps.max(1).to_le_bytes())?;
+            video_file.write_all(&(TS_TIMEBASE as u32).to_le_bytes())?;
             video_file.write_all(&1u32.to_le_bytes())?;
             video_file.write_all(&0u32.to_le_bytes())?;
             video_file.write_all(&0u32.to_le_bytes())?;
             video_file.flush()?;
-        }
+            VideoDiskSink::Av1Ivf {
+                file: video_file,
+                last_pts_90k: None,
+            }
+        } else {
+            let f = BufWriter::with_capacity(256 * 1024, File::create(dir.join("video.ts"))?);
+            VideoDiskSink::MpegTs(MpegTsVideoWriter::new(f, meta.codec))
+        };
 
         let mut audio_files = HashMap::new();
         for (idx, spec) in meta.tracks.iter().enumerate() {
@@ -113,13 +366,15 @@ impl DiskSessionWriter {
         Ok(Self {
             dir,
             meta,
-            video_file,
+            video_sink,
             audio_files,
             start_pts_us: None,
             last_pts_us: None,
             video_frames: 0,
             bookmarks_secs: Vec::new(),
+            bookmark_entries: Vec::new(),
             last_flush: Instant::now(),
+            elapsed_ms,
         })
     }
 
@@ -130,12 +385,29 @@ impl DiskSessionWriter {
             }
             self.start_pts_us = Some(pkt.pts_us);
         }
+        let start_us = self.start_pts_us.unwrap_or(pkt.pts_us);
         self.last_pts_us = Some(pkt.pts_us);
-        if self.meta.codec == Codec::Av1 {
-            let _ = self.video_file.write_all(&(pkt.data.len() as u32).to_le_bytes());
-            let _ = self.video_file.write_all(&(self.video_frames as u64).to_le_bytes());
+        let rel_us = (pkt.pts_us - start_us).max(0);
+        self.elapsed_ms
+            .store((rel_us / 1000) as u64, Ordering::Relaxed);
+
+        match &mut self.video_sink {
+            VideoDiskSink::MpegTs(ts) => {
+                let _ = ts.write_video_frame(rel_us, pkt.is_keyframe, &pkt.data);
+            }
+            VideoDiskSink::Av1Ivf { file, last_pts_90k } => {
+                let raw_90k =
+                    ((rel_us as u128 * TS_TIMEBASE as u128) / 1_000_000u128) as u64;
+                let pts_90k = match *last_pts_90k {
+                    Some(prev) => raw_90k.max(prev + 1),
+                    None => raw_90k,
+                };
+                *last_pts_90k = Some(pts_90k);
+                let _ = file.write_all(&(pkt.data.len() as u32).to_le_bytes());
+                let _ = file.write_all(&pts_90k.to_le_bytes());
+                let _ = file.write_all(&pkt.data);
+            }
         }
-        let _ = self.video_file.write_all(&pkt.data);
         self.video_frames = self.video_frames.saturating_add(1);
         self.maybe_flush();
     }
@@ -186,30 +458,33 @@ impl DiskSessionWriter {
         }
     }
 
-    fn add_bookmark(&mut self, now_us: i64) {
-        if let Some(start_us) = self.start_pts_us {
-            let rel = ((now_us - start_us).max(0) as f64 / 1_000_000.0 * 100.0).round() / 100.0;
-            self.bookmarks_secs.push(rel);
-            let tmp = self.dir.join("bookmarks.json.tmp");
-            let dst = self.dir.join("bookmarks.json");
-            if let Ok(bytes) = serde_json::to_vec(&self.bookmarks_secs) {
-                if fs::write(&tmp, bytes).is_ok() {
-                    let _ = fs::rename(&tmp, &dst);
-                }
-            }
-        }
-    }
-
-    fn elapsed_secs(&self) -> f64 {
-        match (self.start_pts_us, self.last_pts_us) {
-            (Some(s), Some(e)) if e > s => ((e - s) as f64 / 1_000_000.0 * 10.0).round() / 10.0,
-            _ => 0.0,
+    fn add_bookmark(&mut self, bm: BufferedBookmark) {
+        let Some(start_us) = self.start_pts_us else {
+            return;
+        };
+        let rel = ((bm.ts_us - start_us).max(0) as f64 / 1_000_000.0 * 100.0).round() / 100.0;
+        self.bookmarks_secs.push(rel);
+        write_json_atomic(&self.dir, "bookmarks.json", &self.bookmarks_secs);
+        if bm.kind != "highlight" {
+            self.bookmark_entries.push(BookmarkEntry {
+                time_secs: rel,
+                kind: bm.kind,
+                note: bm.note,
+            });
+            write_json_atomic(&self.dir, "bookmark_entries.json", &self.bookmark_entries);
         }
     }
 
     fn maybe_flush(&mut self) {
         if self.last_flush.elapsed() >= Duration::from_millis(1500) {
-            let _ = self.video_file.flush();
+            match &mut self.video_sink {
+                VideoDiskSink::MpegTs(ts) => {
+                    let _ = ts.flush();
+                }
+                VideoDiskSink::Av1Ivf { file, .. } => {
+                    let _ = file.flush();
+                }
+            }
             for tw in self.audio_files.values_mut() {
                 let _ = tw.file.flush();
             }
@@ -222,13 +497,20 @@ impl DiskSessionWriter {
             (Some(s), Some(e)) if e > s => ((e - s) as f64 / 1_000_000.0).max(0.5),
             _ => 0.0,
         };
-        let _ = self.video_file.flush();
-        if self.meta.codec == Codec::Av1 && self.video_frames > 0 {
-            if let Ok(mut f) = self.video_file.into_inner() {
-                if f.seek(SeekFrom::Start(24)).is_ok() {
-                    let _ = f.write_all(&self.video_frames.to_le_bytes());
+        match self.video_sink {
+            VideoDiskSink::MpegTs(mut ts) => {
+                let _ = ts.flush();
+            }
+            VideoDiskSink::Av1Ivf { mut file, .. } => {
+                let _ = file.flush();
+                if self.video_frames > 0 {
+                    if let Ok(mut f) = file.into_inner() {
+                        if f.seek(SeekFrom::Start(24)).is_ok() {
+                            let _ = f.write_all(&self.video_frames.to_le_bytes());
+                        }
+                        let _ = f.flush();
+                    }
                 }
-                let _ = f.flush();
             }
         }
         let target_frames = (duration_secs * AUDIO_SAMPLE_RATE as f64).ceil() as usize;
@@ -249,7 +531,74 @@ impl DiskSessionWriter {
             meta: self.meta,
             duration_secs,
             bookmarks_secs: self.bookmarks_secs,
+            bookmark_entries: self.bookmark_entries,
         })
+    }
+}
+
+enum DiskWriteOp {
+    Video(EncodedVideoPacket),
+    Audio {
+        track_id: String,
+        pts_us: i64,
+        samples: Arc<[i16]>,
+    },
+    Bookmark(BufferedBookmark),
+    Finalize(Sender<Option<FinalizedDiskSession>>),
+}
+
+/// Offloads all disk-session file writes, flushes, and bookmark renames to a dedicated
+/// background thread so capture & WASAPI audio threads NEVER stall on disk or AV I/O.
+struct DiskWriterHandle {
+    tx: Sender<DiskWriteOp>,
+    elapsed_ms: Arc<AtomicU64>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DiskWriterHandle {
+    fn spawn(base_dir: &Path, meta: DiskSessionMeta, tracks: Vec<TrackSpec>) -> Result<Self> {
+        let elapsed_ms = Arc::new(AtomicU64::new(0));
+        let mut writer = DiskSessionWriter::open(base_dir, meta, tracks, elapsed_ms.clone())?;
+        let (tx, rx) = unbounded::<DiskWriteOp>();
+        let thread = std::thread::spawn(move || {
+            while let Ok(op) = rx.recv() {
+                match op {
+                    DiskWriteOp::Video(pkt) => writer.write_video(&pkt),
+                    DiskWriteOp::Audio {
+                        track_id,
+                        pts_us,
+                        samples,
+                    } => writer.write_audio(&track_id, pts_us, &samples),
+                    DiskWriteOp::Bookmark(bm) => writer.add_bookmark(bm),
+                    DiskWriteOp::Finalize(reply) => {
+                        let res = writer.finalize();
+                        let _ = reply.send(res);
+                        return;
+                    }
+                }
+            }
+            let _ = writer.finalize();
+        });
+        Ok(Self {
+            tx,
+            elapsed_ms,
+            thread: Some(thread),
+        })
+    }
+
+    fn elapsed_secs(&self) -> f64 {
+        let ms = self.elapsed_ms.load(Ordering::Relaxed);
+        ((ms as f64 / 1000.0) * 10.0).round() / 10.0
+    }
+
+    fn finalize(mut self) -> Option<FinalizedDiskSession> {
+        let (reply_tx, reply_rx) = bounded(1);
+        let _ = self.tx.send(DiskWriteOp::Finalize(reply_tx));
+        let res = reply_rx.recv_timeout(Duration::from_secs(15)).ok().flatten();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        res
     }
 }
 
@@ -280,14 +629,14 @@ fn write_zero_frames(w: &mut impl Write, mut frames: usize) -> std::io::Result<(
 pub struct EncodedVideoPacket {
     pub pts_us: i64,
     pub is_keyframe: bool,
-    pub data: Vec<u8>,
+    pub data: Arc<[u8]>,
 }
 
 #[derive(Clone)]
 pub struct PcmChunk {
     pub pts_us: i64,
-    /// Interleaved 48kHz stereo i16 PCM samples
-    pub samples: Vec<i16>,
+    /// Interleaved 48kHz stereo i16 PCM samples (Arc for zero-copy snapshots)
+    pub samples: Arc<[i16]>,
 }
 
 #[derive(Default)]
@@ -297,9 +646,9 @@ struct BufferInner {
     track_specs: Vec<TrackSpec>,
     audio_tracks: HashMap<String, VecDeque<PcmChunk>>,
     audio_bytes: usize,
-    bookmarks_us: VecDeque<i64>,
+    bookmarks: VecDeque<BufferedBookmark>,
     max_duration_us: i64,
-    disk_session: Option<DiskSessionWriter>,
+    disk_session: Option<DiskWriterHandle>,
 }
 
 #[derive(Clone)]
@@ -317,6 +666,7 @@ pub struct ReplaySnapshot {
     pub tracks: Vec<SnapshotTrack>,
     pub duration_secs: f64,
     pub bookmarks_secs: Vec<f64>,
+    pub bookmark_entries: Vec<BookmarkEntry>,
 }
 
 impl ReplayBuffer {
@@ -360,7 +710,7 @@ impl ReplayBuffer {
             q.shrink_to_fit();
         }
         inner.audio_bytes = 0;
-        inner.bookmarks_us.clear();
+        inner.bookmarks.clear();
     }
 
     pub fn clear_video_only(&self) {
@@ -370,13 +720,15 @@ impl ReplayBuffer {
     }
 
     pub fn start_disk_recording_in(&self, base_dir: &Path, meta: DiskSessionMeta) -> Result<()> {
-        let mut inner = self.inner.lock();
-        if let Some(old) = inner.disk_session.take() {
-            let _ = old.finalize();
+        let (old, tracks) = {
+            let mut inner = self.inner.lock();
+            (inner.disk_session.take(), inner.track_specs.clone())
+        };
+        if let Some(prev) = old {
+            let _ = prev.finalize();
         }
-        let tracks = inner.track_specs.clone();
-        let writer = DiskSessionWriter::open(base_dir, meta, tracks)?;
-        inner.disk_session = Some(writer);
+        let writer = DiskWriterHandle::spawn(base_dir, meta, tracks)?;
+        self.inner.lock().disk_session = Some(writer);
         Ok(())
     }
 
@@ -391,25 +743,30 @@ impl ReplayBuffer {
     }
 
     pub fn stop_disk_recording(&self) -> Option<FinalizedDiskSession> {
-        let mut inner = self.inner.lock();
-        inner.disk_session.take().and_then(|d| d.finalize())
+        let old = self.inner.lock().disk_session.take();
+        old.and_then(|d| d.finalize())
     }
 
     /// Cleanly finalizes the active part on disk and immediately opens the next part
-    /// with zero RAM bloat so multi-hour sessions stay flat in memory.
+    /// with zero RAM bloat and zero mutex blocking during file finalization.
     pub fn rotate_disk_recording_in(
         &self,
         base_dir: &Path,
         next_meta: DiskSessionMeta,
     ) -> Option<FinalizedDiskSession> {
-        let mut inner = self.inner.lock();
-        let finished = inner.disk_session.take().and_then(|d| d.finalize());
-        let tracks = inner.track_specs.clone();
-        match DiskSessionWriter::open(base_dir, next_meta, tracks) {
-            Ok(w) => inner.disk_session = Some(w),
-            Err(e) => warn!("failed opening next disk recording part: {e}"),
-        }
-        finished
+        let tracks = self.inner.lock().track_specs.clone();
+        let next_writer = match DiskWriterHandle::spawn(base_dir, next_meta, tracks) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                warn!("failed opening next disk recording part: {e}");
+                None
+            }
+        };
+        let prev = {
+            let mut inner = self.inner.lock();
+            std::mem::replace(&mut inner.disk_session, next_writer)
+        };
+        prev.and_then(|d| d.finalize())
     }
 
     pub fn rotate_disk_recording(&self, next_meta: DiskSessionMeta) -> Option<FinalizedDiskSession> {
@@ -420,8 +777,8 @@ impl ReplayBuffer {
     pub fn push_video(&self, packet: EncodedVideoPacket) {
         let mut inner = self.inner.lock();
         let latest = packet.pts_us;
-        if let Some(disk) = inner.disk_session.as_mut() {
-            disk.write_video(&packet);
+        if let Some(disk) = inner.disk_session.as_ref() {
+            let _ = disk.tx.send(DiskWriteOp::Video(packet.clone()));
         }
         inner.video_bytes += packet.data.len();
         inner.video.push_back(packet);
@@ -464,11 +821,20 @@ impl ReplayBuffer {
         }
         // Skip storing all-zero / silent chunks in RAM & disk — gap zero-fill restores silence accurately
         let is_silent = samples.iter().all(|&s| s.abs() <= 2);
+        let shared_samples: Option<Arc<[i16]>> = if is_silent {
+            None
+        } else {
+            Some(Arc::from(samples))
+        };
 
         let mut inner = self.inner.lock();
-        if !is_silent {
-            if let Some(disk) = inner.disk_session.as_mut() {
-                disk.write_audio(track_id, pts_us, &samples);
+        if let Some(ref arc) = shared_samples {
+            if let Some(disk) = inner.disk_session.as_ref() {
+                let _ = disk.tx.send(DiskWriteOp::Audio {
+                    track_id: track_id.to_string(),
+                    pts_us,
+                    samples: arc.clone(),
+                });
             }
         }
 
@@ -479,9 +845,12 @@ impl ReplayBuffer {
             .or_default();
 
         let mut added_bytes = 0usize;
-        if !is_silent {
-            added_bytes = samples.len() * std::mem::size_of::<i16>();
-            queue.push_back(PcmChunk { pts_us, samples });
+        if let Some(arc) = shared_samples {
+            added_bytes = arc.len() * std::mem::size_of::<i16>();
+            queue.push_back(PcmChunk {
+                pts_us,
+                samples: arc,
+            });
         }
 
         let mut removed_bytes = 0usize;
@@ -497,18 +866,31 @@ impl ReplayBuffer {
     }
 
     pub fn add_bookmark(&self, now_us: i64) {
+        self.add_bookmark_with(now_us, "highlight", "");
+    }
+
+    pub fn add_bookmark_with(&self, ts_us: i64, kind: &str, note: &str) {
+        let bm = BufferedBookmark {
+            ts_us,
+            kind: kind.to_string(),
+            note: note.to_string(),
+        };
         let mut inner = self.inner.lock();
-        if let Some(disk) = inner.disk_session.as_mut() {
-            disk.add_bookmark(now_us);
+        if let Some(disk) = inner.disk_session.as_ref() {
+            let _ = disk.tx.send(DiskWriteOp::Bookmark(bm.clone()));
         }
-        inner.bookmarks_us.push_back(now_us);
-        let cutoff = now_us - inner.max_duration_us;
-        while let Some(&front) = inner.bookmarks_us.front() {
-            if front >= cutoff {
-                break;
-            }
-            inner.bookmarks_us.pop_front();
+        let pos = inner.bookmarks.partition_point(|b| b.ts_us <= ts_us);
+        inner.bookmarks.insert(pos, bm);
+        let newest = inner.bookmarks.back().map_or(ts_us, |b| b.ts_us);
+        let cutoff = newest - inner.max_duration_us;
+        while inner.bookmarks.front().is_some_and(|b| b.ts_us < cutoff) {
+            inner.bookmarks.pop_front();
         }
+    }
+
+    pub fn has_ready_clip(&self) -> bool {
+        let inner = self.inner.lock();
+        inner.video.len() >= 2 && inner.video.iter().any(|p| p.is_keyframe)
     }
 
     pub fn stats(&self) -> (f64, f64) {
@@ -523,66 +905,96 @@ impl ReplayBuffer {
         ((secs * 10.0).round() / 10.0, (mb * 10.0).round() / 10.0)
     }
 
+    /// Cheaply clones Arc pointers under the mutex (~microseconds), then renders PCM
+    /// tracks completely outside the lock so capture & WASAPI audio threads never stall.
     pub fn snapshot(&self, target_duration_secs: u32) -> Option<ReplaySnapshot> {
-        let inner = self.inner.lock();
-        let last_pts = inner.video.back()?.pts_us;
-        let desired_start = last_pts - (target_duration_secs as i64 * 1_000_000);
+        let (video_packets, raw_tracks, start_pts, duration_secs, bookmark_entries) = {
+            let inner = self.inner.lock();
+            let last_pts = inner.video.back()?.pts_us;
+            let desired_start = last_pts - (target_duration_secs as i64 * 1_000_000);
 
-        let start_idx = inner
-            .video
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.is_keyframe && p.pts_us <= desired_start)
-            .map(|(i, _)| i)
-            .last()
-            .or_else(|| inner.video.iter().position(|p| p.is_keyframe))?;
+            let start_idx = inner
+                .video
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.is_keyframe && p.pts_us <= desired_start)
+                .map(|(i, _)| i)
+                .last()
+                .or_else(|| inner.video.iter().position(|p| p.is_keyframe))?;
 
-        let video_packets: Vec<EncodedVideoPacket> =
-            inner.video.iter().skip(start_idx).cloned().collect();
-        if video_packets.len() < 2 {
-            return None;
-        }
+            // Clones Arc<[u8]> pointers only (zero payload byte copies)
+            let video_packets: Vec<EncodedVideoPacket> =
+                inner.video.iter().skip(start_idx).cloned().collect();
+            if video_packets.len() < 2 {
+                return None;
+            }
 
-        let start_pts = video_packets.first()?.pts_us;
-        let end_pts = video_packets.last()?.pts_us;
-        let duration_secs = ((end_pts - start_pts) as f64 / 1_000_000.0).max(0.5);
+            let start_pts = video_packets.first()?.pts_us;
+            let end_pts = video_packets.last()?.pts_us;
+            let duration_secs = ((end_pts - start_pts) as f64 / 1_000_000.0).max(0.5);
+
+            // Clones Arc<[i16]> pointers only (zero PCM byte copies under lock)
+            let mut raw_tracks: Vec<(TrackSpec, Vec<PcmChunk>)> =
+                Vec::with_capacity(inner.track_specs.len());
+            for spec in &inner.track_specs {
+                let chunks = inner
+                    .audio_tracks
+                    .get(&spec.id)
+                    .map(|q| {
+                        q.iter()
+                            .filter(|c| c.pts_us <= end_pts + 500_000)
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                raw_tracks.push((spec.clone(), chunks));
+            }
+
+            let bookmark_entries: Vec<BookmarkEntry> = inner
+                .bookmarks
+                .iter()
+                .filter(|b| b.ts_us >= start_pts && b.ts_us <= end_pts)
+                .map(|b| BookmarkEntry {
+                    time_secs: (b.ts_us - start_pts) as f64 / 1_000_000.0,
+                    kind: b.kind.clone(),
+                    note: b.note.clone(),
+                })
+                .collect();
+
+            (
+                video_packets,
+                raw_tracks,
+                start_pts,
+                duration_secs,
+                bookmark_entries,
+            )
+        };
+        let bookmarks_secs = bookmark_entries.iter().map(|e| e.time_secs).collect();
+
+        // Render PCM timelines completely outside the buffer mutex
         let total_frames = (duration_secs * AUDIO_SAMPLE_RATE as f64).ceil() as usize;
-
-        let mut tracks = Vec::with_capacity(inner.track_specs.len());
-        for spec in &inner.track_specs {
-            let pcm = inner
-                .audio_tracks
-                .get(&spec.id)
-                .map(|q| render_track_window(q, start_pts, total_frames))
-                .unwrap_or_else(|| vec![0i16; total_frames * AUDIO_CHANNELS]);
-            tracks.push(SnapshotTrack {
-                spec: spec.clone(),
-                pcm,
-            });
+        let mut tracks = Vec::with_capacity(raw_tracks.len());
+        for (spec, chunks) in raw_tracks {
+            let pcm = if chunks.is_empty() {
+                vec![0i16; total_frames * AUDIO_CHANNELS]
+            } else {
+                render_track_window(&chunks, start_pts, total_frames)
+            };
+            tracks.push(SnapshotTrack { spec, pcm });
         }
-
-        let bookmarks_secs = inner
-            .bookmarks_us
-            .iter()
-            .filter(|&&t| t >= start_pts && t <= end_pts)
-            .map(|&t| (t - start_pts) as f64 / 1_000_000.0)
-            .collect();
 
         Some(ReplaySnapshot {
             video_packets,
             tracks,
             duration_secs,
             bookmarks_secs,
+            bookmark_entries,
         })
     }
 }
 
 /// Aligns timestamped PCM chunks onto a fixed-length 48kHz stereo timeline.
-fn render_track_window(
-    chunks: &VecDeque<PcmChunk>,
-    start_pts_us: i64,
-    total_frames: usize,
-) -> Vec<i16> {
+fn render_track_window(chunks: &[PcmChunk], start_pts_us: i64, total_frames: usize) -> Vec<i16> {
     let mut out = vec![0i16; total_frames * AUDIO_CHANNELS];
     for chunk in chunks {
         let offset_us = chunk.pts_us - start_pts_us;
@@ -646,7 +1058,7 @@ pub fn save_snapshot_to_clip(
     fps: u32,
     codec: Codec,
     clip_type: &str,
-    title_override: Option<&str>,
+    extras: &ClipExtras,
 ) -> Result<ClipRecord> {
     let clip_id = Uuid::new_v4().to_string();
     let now = Local::now();
@@ -669,16 +1081,21 @@ pub fn save_snapshot_to_clip(
     let tmp_dir = AppConfig::cache_dir().join("mux").join(&clip_id);
     fs::create_dir_all(&tmp_dir)?;
 
-    let (video_ext, video_fmt, codec_str) = match codec {
-        Codec::H264 => ("h264", "h264", "h264"),
-        Codec::Hevc => ("h265", "hevc", "hevc"),
-        Codec::Av1 => ("ivf", "ivf", "av1"),
+    let (video_ext, codec_str) = match codec {
+        Codec::H264 => ("ts", "h264"),
+        Codec::Hevc => ("ts", "hevc"),
+        Codec::Av1 => ("ivf", "av1"),
     };
     let raw_video = tmp_dir.join(format!("video.{video_ext}"));
+    let first_pts_us = snapshot
+        .video_packets
+        .first()
+        .map(|p| p.pts_us)
+        .unwrap_or(0);
     {
-        let mut vf = File::create(&raw_video)?;
+        let mut vf = BufWriter::with_capacity(256 * 1024, File::create(&raw_video)?);
         if codec == Codec::Av1 {
-            // Standard 32-byte On2 IVF header so FFmpeg muxes AV1 frames with exact timestamps & metadata
+            // Standard 32-byte On2 IVF header with 90 kHz timebase so real frame PTS are preserved
             let frame_count = snapshot.video_packets.len() as u32;
             vf.write_all(b"DKIF")?;
             vf.write_all(&0u16.to_le_bytes())?; // version
@@ -686,19 +1103,31 @@ pub fn save_snapshot_to_clip(
             vf.write_all(b"AV01")?; // FourCC
             vf.write_all(&(width as u16).to_le_bytes())?;
             vf.write_all(&(height as u16).to_le_bytes())?;
-            vf.write_all(&fps.max(1).to_le_bytes())?; // timebase den (fps)
+            vf.write_all(&(TS_TIMEBASE as u32).to_le_bytes())?; // timebase den (90 kHz)
             vf.write_all(&1u32.to_le_bytes())?; // timebase num (1)
             vf.write_all(&frame_count.to_le_bytes())?;
             vf.write_all(&0u32.to_le_bytes())?; // reserved
-            for (idx, pkt) in snapshot.video_packets.iter().enumerate() {
-                vf.write_all(&(pkt.data.len() as u32).to_le_bytes())?;
-                vf.write_all(&(idx as u64).to_le_bytes())?;
-                vf.write_all(&pkt.data)?;
-            }
-        } else {
+            let mut last_pts_90k: Option<u64> = None;
             for pkt in &snapshot.video_packets {
+                let rel_us = (pkt.pts_us - first_pts_us).max(0) as u128;
+                let raw_90k = ((rel_us * TS_TIMEBASE as u128) / 1_000_000u128) as u64;
+                let pts_90k = match last_pts_90k {
+                    Some(prev) => raw_90k.max(prev + 1),
+                    None => raw_90k,
+                };
+                last_pts_90k = Some(pts_90k);
+                vf.write_all(&(pkt.data.len() as u32).to_le_bytes())?;
+                vf.write_all(&pts_90k.to_le_bytes())?;
                 vf.write_all(&pkt.data)?;
             }
+            vf.flush()?;
+        } else {
+            let mut ts = MpegTsVideoWriter::new(vf, codec);
+            for pkt in &snapshot.video_packets {
+                let rel_us = (pkt.pts_us - first_pts_us).max(0);
+                ts.write_video_frame(rel_us, pkt.is_keyframe, &pkt.data)?;
+            }
+            ts.flush()?;
         }
     }
 
@@ -724,7 +1153,6 @@ pub fn save_snapshot_to_clip(
 
     let ffmpeg = find_ffmpeg();
     let rate = AUDIO_SAMPLE_RATE.to_string();
-    let fps_str = fps.to_string();
 
     let mut args: Vec<String> = vec!["-y".into()];
     if codec == Codec::Av1 {
@@ -736,12 +1164,8 @@ pub fn save_snapshot_to_clip(
         ]);
     } else {
         args.extend([
-            "-fflags".into(),
-            "+genpts".into(),
-            "-r".into(),
-            fps_str,
             "-f".into(),
-            video_fmt.into(),
+            "mpegts".into(),
             "-i".into(),
             raw_video.to_string_lossy().into(),
         ]);
@@ -849,8 +1273,9 @@ pub fn save_snapshot_to_clip(
 
     let record = ClipRecord {
         id: clip_id,
-        title: title_override
-            .map(String::from)
+        title: extras
+            .title_override
+            .clone()
             .unwrap_or_else(|| format!("{clean_game} — {}", now.format("%b %d %H:%M"))),
         game_name: clean_game.to_string(),
         process_name: process_name.to_string(),
@@ -865,9 +1290,12 @@ pub fn save_snapshot_to_clip(
         codec: codec_str.to_string(),
         favorite: false,
         clip_type: clip_type.to_string(),
-        tags: Vec::new(),
+        tags: normalize_tags(&extras.tags),
         tracks: tracks_meta,
-        edits: ClipEdits::default(),
+        edits: ClipEdits {
+            bookmark_entries: typed_bookmark_entries(&snapshot.bookmark_entries),
+            ..ClipEdits::default()
+        },
         bookmarks: snapshot.bookmarks_secs,
     };
 
@@ -993,12 +1421,18 @@ pub fn mux_disk_session_to_clip(
         .collect();
     let out_mp4 = out_dir.join(format!("{safe_prefix}_{stamp}.mp4"));
 
-    let (video_ext, video_fmt, codec_str) = match meta.codec {
+    let (legacy_ext, legacy_fmt, codec_str) = match meta.codec {
         Codec::H264 => ("h264", "h264", "h264"),
         Codec::Hevc => ("h265", "hevc", "hevc"),
         Codec::Av1 => ("ivf", "ivf", "av1"),
     };
-    let raw_video = session.dir.join(format!("video.{video_ext}"));
+    let ts_video = session.dir.join("video.ts");
+    let legacy_video = session.dir.join(format!("video.{legacy_ext}"));
+    let (raw_video, use_mpegts) = if meta.codec != Codec::Av1 && ts_video.exists() {
+        (ts_video, true)
+    } else {
+        (legacy_video, false)
+    };
     if !raw_video.exists() || fs::metadata(&raw_video).map(|m| m.len()).unwrap_or(0) < 4096 {
         let _ = fs::remove_dir_all(&session.dir);
         bail!("disk recording had no video frames");
@@ -1027,6 +1461,13 @@ pub fn mux_disk_session_to_clip(
             "-i".into(),
             raw_video.to_string_lossy().into(),
         ]);
+    } else if use_mpegts {
+        args.extend([
+            "-f".into(),
+            "mpegts".into(),
+            "-i".into(),
+            raw_video.to_string_lossy().into(),
+        ]);
     } else {
         args.extend([
             "-fflags".into(),
@@ -1034,7 +1475,7 @@ pub fn mux_disk_session_to_clip(
             "-r".into(),
             fps_str,
             "-f".into(),
-            video_fmt.into(),
+            legacy_fmt.into(),
             "-i".into(),
             raw_video.to_string_lossy().into(),
         ]);
@@ -1167,7 +1608,10 @@ pub fn mux_disk_session_to_clip(
             Vec::new()
         },
         tracks: tracks_meta,
-        edits: ClipEdits::default(),
+        edits: ClipEdits {
+            bookmark_entries: typed_bookmark_entries(&session.bookmark_entries),
+            ..ClipEdits::default()
+        },
         bookmarks: session.bookmarks_secs,
     };
 
@@ -1215,12 +1659,17 @@ pub fn recover_crashed_sessions(dirs: Vec<PathBuf>, config: &AppConfig) {
             let _ = fs::remove_dir_all(&dir);
             continue;
         };
-        let video_ext = match meta.codec {
+        let legacy_ext = match meta.codec {
             Codec::H264 => "h264",
             Codec::Hevc => "h265",
             Codec::Av1 => "ivf",
         };
-        let video_path = dir.join(format!("video.{video_ext}"));
+        let ts_path = dir.join("video.ts");
+        let video_path = if meta.codec != Codec::Av1 && ts_path.exists() {
+            ts_path
+        } else {
+            dir.join(format!("video.{legacy_ext}"))
+        };
         let video_len = fs::metadata(&video_path).map(|m| m.len()).unwrap_or(0);
         if video_len < 64 * 1024 {
             let _ = fs::remove_dir_all(&dir);
@@ -1230,6 +1679,11 @@ pub fn recover_crashed_sessions(dirs: Vec<PathBuf>, config: &AppConfig) {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        let bookmark_entries: Vec<BookmarkEntry> =
+            fs::read_to_string(dir.join("bookmark_entries.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
 
         info!(
             "recovering unfinalized recording for {} ({} KB on disk)...",
@@ -1241,6 +1695,7 @@ pub fn recover_crashed_sessions(dirs: Vec<PathBuf>, config: &AppConfig) {
             meta,
             duration_secs: 0.0, // probed from muxed MP4
             bookmarks_secs,
+            bookmark_entries,
         };
         match mux_disk_session_to_clip(session, config, true) {
             Ok(rec) => info!("recovered crashed session into library: {}", rec.title),
@@ -1272,7 +1727,7 @@ mod tests {
             buf.push_video(EncodedVideoPacket {
                 pts_us: sec * 1_000_000,
                 is_keyframe: sec % 4 == 0,
-                data: vec![0xAA; 100_000],
+                data: Arc::from(vec![0xAA; 100_000]),
             });
         }
         let (secs, _) = buf.stats();
@@ -1280,6 +1735,32 @@ mod tests {
             secs <= 21.0,
             "replay buffer should evict old packets even with wide GOPs (got {secs}s)"
         );
+    }
+
+    #[test]
+    fn snapshot_keeps_typed_bookmarks_inside_window() {
+        let buf = ReplayBuffer::new(10);
+        for sec in 0..12i64 {
+            buf.push_video(EncodedVideoPacket {
+                pts_us: sec * 1_000_000,
+                is_keyframe: sec % 2 == 0,
+                data: Arc::from(vec![0u8; 16]),
+            });
+        }
+        buf.add_bookmark(4_000_000);
+        buf.add_bookmark_with(9_000_000, "kill", "Headshot · Pistol");
+        buf.add_bookmark_with(6_500_000, "event", "Heist");
+        buf.add_bookmark_with(11_500_000, "death", "after last frame");
+
+        let snap = buf.snapshot(10).expect("snapshot");
+        let kinds: Vec<&str> = snap.bookmark_entries.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["highlight", "event", "kill"]);
+        assert_eq!(snap.bookmarks_secs.len(), 3);
+        assert_eq!(snap.bookmark_entries[2].note, "Headshot · Pistol");
+
+        let typed = typed_bookmark_entries(&snap.bookmark_entries);
+        assert_eq!(typed.len(), 2);
+        assert!(typed.iter().all(|e| e.kind != "highlight"));
     }
 
     #[test]
@@ -1314,7 +1795,7 @@ mod tests {
             buf.push_video(EncodedVideoPacket {
                 pts_us: sec * 1_000_000,
                 is_keyframe: sec % 2 == 0,
-                data: vec![0xBB; 50_000],
+                data: Arc::from(vec![0xBB; 50_000]),
             });
             buf.push_audio("game", sec * 1_000_000, vec![4000i16; 9600]);
         }
@@ -1325,9 +1806,9 @@ mod tests {
             ram_secs <= 18.0,
             "RAM buffer must stay flat during disk recording (got {ram_secs}s)"
         );
-        // Crash-safety check: meta.json + video.h264 already exist on disk before finalize
+        // Crash-safety check: meta.json + video.ts already exist on disk before finalize
         assert!(tmp_root.join("part-1").join("meta.json").exists());
-        assert!(tmp_root.join("part-1").join("video.h264").exists());
+        assert!(tmp_root.join("part-1").join("video.ts").exists());
 
         // Rotate to Part 2 cleanly
         let part1 = buf
@@ -1341,7 +1822,7 @@ mod tests {
             buf.push_video(EncodedVideoPacket {
                 pts_us: sec * 1_000_000,
                 is_keyframe: sec % 2 == 0,
-                data: vec![0xCC; 50_000],
+                data: Arc::from(vec![0xCC; 50_000]),
             });
         }
         let part2 = buf.stop_disk_recording().expect("part 2 finalized");
@@ -1349,5 +1830,147 @@ mod tests {
         assert!(buf.is_long_recording().is_none());
 
         let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn mpegts_writer_produces_aligned_packets_with_monotonic_pts() {
+        let mut raw = Vec::new();
+        {
+            let mut ts = MpegTsVideoWriter::new(&mut raw, Codec::H264);
+            ts.write_video_frame(0, true, &[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E])
+                .expect("keyframe");
+            ts.write_video_frame(33_333, false, &[0, 0, 0, 1, 0x41, 0x9A, 0x01])
+                .expect("p-frame");
+            ts.flush().expect("flush");
+        }
+        assert!(raw.len() >= 188 * 4);
+        assert_eq!(raw.len() % 188, 0, "MPEG-TS must be 188-byte aligned");
+        for chunk in raw.chunks_exact(188) {
+            assert_eq!(chunk[0], 0x47, "every TS packet must start with sync byte 0x47");
+        }
+    }
+
+    #[test]
+    fn mpegts_writer_demuxes_in_ffmpeg_and_preserves_pts_gap() {
+        use std::process::Command;
+
+        let ffmpeg = clippy_core::media::find_ffmpeg();
+        if Command::new(&ffmpeg).arg("-version").output().is_err() {
+            return;
+        }
+        let ffprobe = {
+            let sibling = ffmpeg.with_file_name("ffprobe.exe");
+            if sibling.exists() {
+                sibling
+            } else {
+                PathBuf::from("ffprobe")
+            }
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!("clippy-ts-e2e-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let raw_h264 = tmp_dir.join("in.h264");
+        let ts_path = tmp_dir.join("video.ts");
+        let mp4_path = tmp_dir.join("out.mp4");
+
+        // Generate 10 intra-only Annex-B H.264 frames so each IDR access unit is self-contained.
+        let gen = Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=320x180:r=10:d=1",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "1",
+                "-bf",
+                "0",
+                "-f",
+                "h264",
+            ])
+            .arg(&raw_h264)
+            .output()
+            .expect("spawn ffmpeg");
+        assert!(
+            gen.status.success(),
+            "ffmpeg h264 gen failed: {}",
+            String::from_utf8_lossy(&gen.stderr)
+        );
+
+        let annexb = fs::read(&raw_h264).unwrap();
+        // Split at SPS (NAL type 7) start codes (00 00 00 01 67) so every chunk is 1 access unit.
+        let mut starts = Vec::new();
+        for i in 0..annexb.len().saturating_sub(5) {
+            if annexb[i..i + 4] == [0, 0, 0, 1] && (annexb[i + 4] & 0x1F) == 7 {
+                starts.push(i);
+            }
+        }
+        assert!(starts.len() >= 8, "expected >=8 H.264 access units, got {}", starts.len());
+
+        // Write frames into MpegTsVideoWriter with a 1.0s dropped-frame gap halfway through
+        {
+            let f = File::create(&ts_path).unwrap();
+            let mut ts = MpegTsVideoWriter::new(BufWriter::new(f), Codec::H264);
+            for (idx, &s) in starts.iter().enumerate() {
+                let end = starts.get(idx + 1).copied().unwrap_or(annexb.len());
+                let gap_us = if idx >= 5 { 1_000_000i64 } else { 0 };
+                let pts_us = (idx as i64) * 100_000 + gap_us;
+                ts.write_video_frame(pts_us, true, &annexb[s..end]).unwrap();
+            }
+            ts.flush().unwrap();
+        }
+
+        let mux = Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "mpegts",
+                "-i",
+            ])
+            .arg(&ts_path)
+            .args(["-c:v", "copy", "-movflags", "+faststart"])
+            .arg(&mp4_path)
+            .output()
+            .expect("spawn ffmpeg mux");
+        assert!(
+            mux.status.success(),
+            "ffmpeg mpegts mux failed: {}",
+            String::from_utf8_lossy(&mux.stderr)
+        );
+
+        let probe = Command::new(&ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+            ])
+            .arg(&mp4_path)
+            .output()
+            .expect("spawn ffprobe");
+        assert!(probe.status.success());
+        let dur: f64 = String::from_utf8_lossy(&probe.stdout)
+            .trim()
+            .parse()
+            .expect("parse duration");
+        // 10 frames @ 100ms + 1.0s gap = ~1.9-2.0s total duration (raw Annex-B would squeeze to 1.0s!)
+        assert!(
+            dur >= 1.75,
+            "expected MPEG-TS PTS gap to be preserved (~1.9-2.0s), got {dur}s"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

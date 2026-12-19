@@ -8,6 +8,7 @@ import {
   Loader2,
   Puzzle,
   Radio,
+  Scissors,
   Settings,
   Star,
 } from "lucide-react";
@@ -19,6 +20,7 @@ export type NavTab =
   | "recordings"
   | "screenshots"
   | "favorites"
+  | "clippycut"
   | "plugins"
   | "settings";
 
@@ -154,6 +156,36 @@ export function Sidebar({
               );
             })}
           </nav>
+        </div>
+
+        {/* Video Editor */}
+        <div className="space-y-1">
+          {!collapsed && (
+            <div className="px-2.5 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+              Create
+            </div>
+          )}
+          <button
+            type="button"
+            title={collapsed ? "Video Editor" : "Multi-track video & montage editor"}
+            onClick={() => onSelectTab("clippycut")}
+            className={`w-full flex items-center ${
+              collapsed ? "justify-center px-0" : "justify-between px-2.5"
+            } py-2 rounded-md text-xs font-medium transition-colors ${
+              activeTab === "clippycut"
+                ? "bg-white/[0.09] text-white font-semibold"
+                : "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04]"
+            }`}
+          >
+            <span className="flex items-center gap-2.5">
+              <Scissors
+                className={`w-4 h-4 ${
+                  activeTab === "clippycut" ? "text-white" : "text-zinc-500"
+                }`}
+              />
+              {!collapsed && "Video Editor"}
+            </span>
+          </button>
         </div>
 
         {/* Clipped Games quick-jump list */}

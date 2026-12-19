@@ -14,8 +14,43 @@ export interface ReleaseNotes {
 
 export const CHANGELOG: ReleaseNotes[] = [
   {
-    version: "0.1.12",
+    version: "0.1.13",
     date: "Latest",
+    headline: "Video Editor Studio, Instant Saving-to-Saved Notification, Single-File Full Sessions & Whisper Voice Verification",
+    changes: [
+      {
+        kind: "added",
+        text: "Video Editor (Multi-Clip Studio): non-destructive multi-clip timeline with virtualized Media Bin (game filter, favorites, bulk add, and external video/audio/PNG import), dual A/B gapless preview, 20 transitions with live preview, smooth animated zoom & pan keyframes (plus 1-click Zoom Punch), draggable text & image overlays with center snap, project-wide local Whisper Auto-Captions, expandable Game / Discord / Mic track sub-lanes, multi-lane Music & SFX with waveforms & auto-lowering, Beat Markers (M), TikTok/Shorts/Reels safe-zone guides, 2s autosave, Cancel Export, and .EDL export for Premiere & DaVinci Resolve.",
+      },
+      {
+        kind: "added",
+        text: "Instant live-morphing notifications: pressing your Save Clip keybind (or stopping a recording) now glides the dark-glass pill in immediately with \"Saving Clip...\" and an animated violet spinner, then smoothly morphs in-place into \"Clip Saved\" with an emerald checkmark once saved.",
+      },
+      {
+        kind: "added",
+        text: "Single-file Full Session Recording: added an \"Off (1 file)\" split option so entire multi-hour game sessions can auto-record into one continuous crash-safe file, plus a quick Auto-Record Full Game Sessions toggle right under Clip Length in Settings → Capture.",
+      },
+      {
+        kind: "added",
+        text: "Quick Edit upgrades: privacy blur boxes, speed controls, audio fade-in/out, Split-Cam vertical framing, and updated Discord size presets (Free <20 MB, Nitro Basic <50 MB, High <100 MB, Full Quality).",
+      },
+      {
+        kind: "improved",
+        text: "Two-stage Offline Voice Command pairs SAPI detection with local Whisper verification to cut out false triggers during Discord chat while keeping responsive pickup.",
+      },
+      {
+        kind: "improved",
+        text: "Updated export watermark with the Clippy logo positioned cleanly above Discord/player controls, redesigned full-width 2-column Plugins page, direct Settings links inside Help & Feedback FAQs, 1-frame (←/→) stepping in Quick Edit, and Stream Deck plugin v0.1.8 with IPC token auth.",
+      },
+      {
+        kind: "fixed",
+        text: "Fixed the sidebar Storage usage not matching the Settings → Storage total, copying a trimmed clip copying the raw untrimmed file, and Full Session Recording not stopping immediately when turned off mid-game or switching directly between games.",
+      },
+    ],
+  },
+  {
+    version: "0.1.12",
+    date: "Previous",
     headline: "Continuous Replay Buffer, Running-App Overrides, 10x Faster Editor Timeline & Clip Browsing",
     changes: [
       {

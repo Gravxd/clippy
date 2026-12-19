@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   ArrowDownCircle,
   Check,
+  ChevronDown,
   Cog,
   FileText,
   FolderOpen,
@@ -27,6 +28,7 @@ import type {
   AppConfig,
   AudioDevice,
   ClipRecord,
+  DaemonStatus,
   DisplayInfo,
   DriveInfo,
   GameOverride,
@@ -49,9 +51,11 @@ import { formatLengthLabel } from "./OnboardingWizard";
 
 interface SettingsViewProps {
   config: AppConfig;
+  daemon?: DaemonStatus;
   clips: ClipRecord[];
   updateState: UpdateState;
   initialSection?: SettingsSection;
+  initialTab?: string;
   onInstallUpdate: () => void;
   onConfigSaved: (next: AppConfig) => void;
   onClipsChanged: () => void;
@@ -182,7 +186,7 @@ const SETTINGS_INDEX: SettingSearchItem[] = [
   { id: "capture-length", section: "capture", tab: "quality", title: "Clip Length", description: "Instant replay duration from 15s up to 10m", keywords: "duration replay buffer seconds minutes length" },
   { id: "capture-bitrate", section: "capture", tab: "quality", title: "Video Quality (Bitrate)", description: "Adjust sharpness vs file size in Mbps", keywords: "bitrate mbps sharpness compression quality" },
   { id: "capture-game-only", section: "capture", tab: "source", title: "Only Capture While a Game Is Running", description: "Use 0% GPU on Desktop and start automatically when a game launches", keywords: "game only idle gpu desktop zero usage battery power" },
-  { id: "capture-full-session", section: "capture", tab: "modes", title: "Full Session Recording", description: "Auto-record entire game sessions in split intervals from launch to close", keywords: "full session auto record parts interval split medal long recording" },
+  { id: "capture-full-session", section: "capture", tab: "modes", title: "Full Session Recording", description: "Auto-record entire game sessions from launch to close (single file or split parts)", keywords: "full session auto record whole game entire hour continuous single file parts interval split medal long recording" },
   { id: "capture-voice-clip", section: "capture", tab: "modes", title: "Voice Command (\"Clippy, clip that\")", description: "Hands-free offline voice trigger to save clips (off by default)", keywords: "voice command speech say clippy clip that hands free auto microphone" },
   { id: "capture-notifications", section: "capture", tab: "alerts", title: "In-Game Clip Notification", description: "Subtle popup over your game when a clip saves", keywords: "toast alert popup notification overlay banner" },
   { id: "capture-rec-pill", section: "capture", tab: "alerts", title: "Long Recording Corner Indicator", description: "Tiny pulsing REC timer pill while Long Recording is active", keywords: "rec indicator pill overlay long recording" },
@@ -303,9 +307,11 @@ function describeBitrate(
 
 export function SettingsView({
   config: initial,
+  daemon: _daemon,
   clips,
   updateState,
   initialSection,
+  initialTab,
   onInstallUpdate,
   onConfigSaved,
   onClipsChanged,
@@ -317,7 +323,7 @@ export function SettingsView({
     initialSection ?? "capture"
   );
   const [subTab, setSubTab] = useState<string>(
-    SECTION_TABS[initialSection ?? "capture"][0]?.id ?? ""
+    initialTab ?? SECTION_TABS[initialSection ?? "capture"][0]?.id ?? ""
   );
   const scrollBodyRef = useRef<HTMLDivElement | null>(null);
   const [search, setSearch] = useState("");
@@ -357,6 +363,7 @@ export function SettingsView({
   const [newGameApp, setNewGameApp] = useState("");
   const [newIgnoredApp, setNewIgnoredApp] = useState("");
   const [showAllIgnored, setShowAllIgnored] = useState(false);
+  const [showAdvancedVideo, setShowAdvancedVideo] = useState(false);
   const [newExcludedApp, setNewExcludedApp] = useState("");
   const [ovExe, setOvExe] = useState("");
   const [ovRes, setOvRes] = useState<AppConfig["capture"]["resolution"]>("p1080");
@@ -389,10 +396,10 @@ export function SettingsView({
   useEffect(() => {
     if (initialSection) {
       setSection(initialSection);
-      setSubTab(SECTION_TABS[initialSection][0]?.id ?? "");
+      setSubTab(initialTab ?? SECTION_TABS[initialSection][0]?.id ?? "");
       scrollBodyRef.current?.scrollTo({ top: 0 });
     }
-  }, [initialSection]);
+  }, [initialSection, initialTab]);
 
   const selectSection = (next: SettingsSection) => {
     setSearch("");
@@ -1105,11 +1112,11 @@ export function SettingsView({
                     <div>
                       <div className="text-xs font-semibold text-zinc-100">Framerate</div>
                       <div className="text-[11px] text-zinc-400 mt-0.5">
-                        60 fps is smooth for most games; 120 fps uses larger files.
+                        60 fps is smooth for most games; 120–240 fps for high-refresh play.
                       </div>
                     </div>
                     <div className="inline-flex p-0.5 rounded-md bg-surface-0">
-                      {([30, 60, 120] as const).map((fps) => {
+                      {([30, 60, 120, 144, 240] as const).map((fps) => {
                         const active = draft.capture.fps === fps;
                         return (
                           <button
@@ -1128,61 +1135,17 @@ export function SettingsView({
                                 },
                               })
                             }
-                            className={`px-3 py-1.5 rounded text-xs font-semibold tabular-nums transition-colors ${
+                            className={`px-2.5 py-1.5 rounded text-xs font-semibold tabular-nums transition-colors ${
                               active
                                 ? "bg-accent text-white"
                                 : "text-zinc-400 hover:text-zinc-100"
                             }`}
                           >
-                            {fps} fps
+                            {fps}
                           </button>
                         );
                       })}
                     </div>
-                  </div>
-
-                  <div className="px-4 py-3 flex items-center justify-between gap-4 flex-wrap">
-                    <div>
-                      <div className="text-xs font-semibold text-zinc-100">Video Format</div>
-                      <div className="text-[11px] text-zinc-400 mt-0.5">
-                        H.264 plays everywhere; H.265 &amp; AV1 save disk space.
-                      </div>
-                    </div>
-                    <Select
-                      className="w-48"
-                      value={draft.capture.codec}
-                      onChange={(codec) =>
-                        persist({
-                          ...draft,
-                          capture: { ...draft.capture, codec },
-                        })
-                      }
-                      options={[
-                        {
-                          value: "h264",
-                          label: "H.264",
-                          hint: "Best compatibility everywhere",
-                        },
-                        {
-                          value: "hevc",
-                          label: "H.265 / HEVC",
-                          hint:
-                            hwCaps && !hwCaps.hevc
-                              ? "Not supported on this GPU"
-                              : "Smaller files, sharp quality",
-                          disabled: hwCaps ? !hwCaps.hevc : false,
-                        },
-                        {
-                          value: "av1",
-                          label: "AV1",
-                          hint:
-                            hwCaps && !hwCaps.av1
-                              ? "Requires RTX 40/50, RX 7000+, or Intel Arc"
-                              : "Crispest quality & smallest files",
-                          disabled: hwCaps ? !hwCaps.av1 : false,
-                        },
-                      ]}
-                    />
                   </div>
                 </div>
 
@@ -1229,10 +1192,112 @@ export function SettingsView({
                     </div>
                   </div>
 
-                  <div
-                    data-setting-id="capture-bitrate"
-                    className={`px-4 py-3.5 space-y-3 ${highlightRing("capture-bitrate")}`}
+                  {/* Quick Full-Session Recording toggle right beneath Clip Length for easy discovery */}
+                  <div className="px-4 py-3.5 flex items-center justify-between gap-4">
+                    <div>
+                      <div className="text-xs font-semibold text-zinc-100">
+                        Auto-Record Full Game Sessions
+                      </div>
+                      <div className="text-[11px] text-zinc-400 mt-0.5">
+                        Automatically record from game launch to close while Instant Replay clips still work.{" "}
+                        <button
+                          type="button"
+                          onClick={() => setSubTab("modes")}
+                          className="text-accent hover:underline font-medium"
+                        >
+                          Split options
+                        </button>
+                      </div>
+                    </div>
+                    <ToggleSwitch
+                      checked={draft.capture.full_session_recording ?? false}
+                      onChange={(v) =>
+                        persist({
+                          ...draft,
+                          capture: { ...draft.capture, full_session_recording: v },
+                        })
+                      }
+                      ariaLabel="Auto-Record Full Game Sessions"
+                    />
+                  </div>
+                </div>
+
+                {/* Collapsible Advanced Video Options (Codec + Bitrate) so casual setup stays uncluttered */}
+                <div className="rounded-lg bg-surface-2 border border-white/[0.06] overflow-hidden">
+                  <button
+                    type="button"
+                    aria-expanded={showAdvancedVideo || highlightedId === "capture-bitrate"}
+                    onClick={() => setShowAdvancedVideo((v) => !v)}
+                    className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-white/[0.03] transition-colors"
                   >
+                    <div>
+                      <div className="text-xs font-semibold text-zinc-100">
+                        Advanced Video Options
+                      </div>
+                      <div className="text-[11px] text-zinc-400 mt-0.5 tabular-nums">
+                        {draft.capture.codec.toUpperCase()} · {(draft.capture.bitrate_kbps / 1000).toFixed(0)} Mbps
+                        {estimate ? ` · ~${estimate.clip_file_mb.toFixed(0)} MB per clip` : ""}
+                      </div>
+                    </div>
+                    <ChevronDown
+                      className={`w-4 h-4 text-zinc-400 transition-transform ${
+                        showAdvancedVideo || highlightedId === "capture-bitrate"
+                          ? "rotate-180 text-white"
+                          : ""
+                      }`}
+                    />
+                  </button>
+
+                  {(showAdvancedVideo || highlightedId === "capture-bitrate") && (
+                    <div className="border-t border-white/[0.06] divide-y divide-white/[0.06]">
+                      <div className="px-4 py-3 flex items-center justify-between gap-4 flex-wrap">
+                        <div>
+                          <div className="text-xs font-semibold text-zinc-100">Video Format</div>
+                          <div className="text-[11px] text-zinc-400 mt-0.5">
+                            H.264 plays everywhere; H.265 &amp; AV1 save disk space.
+                          </div>
+                        </div>
+                        <Select
+                          className="w-48"
+                          value={draft.capture.codec}
+                          onChange={(codec) =>
+                            persist({
+                              ...draft,
+                              capture: { ...draft.capture, codec },
+                            })
+                          }
+                          options={[
+                            {
+                              value: "h264",
+                              label: "H.264",
+                              hint: "Best compatibility everywhere",
+                            },
+                            {
+                              value: "hevc",
+                              label: "H.265 / HEVC",
+                              hint:
+                                hwCaps && !hwCaps.hevc
+                                  ? "Not supported on this GPU"
+                                  : "Smaller files, sharp quality",
+                              disabled: hwCaps ? !hwCaps.hevc : false,
+                            },
+                            {
+                              value: "av1",
+                              label: "AV1",
+                              hint:
+                                hwCaps && !hwCaps.av1
+                                  ? "Requires RTX 40/50, RX 7000+, or Intel Arc"
+                                  : "Crispest quality & smallest files",
+                              disabled: hwCaps ? !hwCaps.av1 : false,
+                            },
+                          ]}
+                        />
+                      </div>
+
+                      <div
+                        data-setting-id="capture-bitrate"
+                        className={`px-4 py-3.5 space-y-3 ${highlightRing("capture-bitrate")}`}
+                      >
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-semibold text-zinc-100">
                         Bitrate
@@ -1360,6 +1425,8 @@ export function SettingsView({
                       </div>
                     )}
                   </div>
+                    </div>
+                  )}
                 </div>
                   </>
                 )}
@@ -1529,7 +1596,7 @@ export function SettingsView({
                           Full Session Recording
                         </div>
                         <div className="text-[11px] text-zinc-400 mt-0.5">
-                          Auto-record entire game sessions from launch to close, saved in clean parts. Closing mid-interval still saves everything.
+                          Auto-record entire game sessions from launch to close — either as one continuous file or split into clean parts.
                         </div>
                       </div>
                       <ToggleSwitch
@@ -1550,11 +1617,13 @@ export function SettingsView({
                             Auto-Split Interval
                           </div>
                           <div className="text-[11px] text-zinc-500">
-                            Saves a new part automatically. Instant Replay clips still work while recording.
+                            {(draft.capture.full_session_split_mins ?? 15) === 0
+                              ? "Records the whole session into one single file until the game closes."
+                              : "Saves a new part automatically. Instant Replay clips still work while recording."}
                           </div>
                         </div>
                         <div className="inline-flex p-0.5 rounded-md bg-surface-0">
-                          {[5, 10, 15, 30, 60].map((mins) => {
+                          {[0, 5, 10, 15, 30, 60].map((mins) => {
                             const active = (draft.capture.full_session_split_mins ?? 15) === mins;
                             return (
                               <button
@@ -1575,7 +1644,7 @@ export function SettingsView({
                                     : "text-zinc-400 hover:text-zinc-100"
                                 }`}
                               >
-                                {mins}m
+                                {mins === 0 ? "Off (1 file)" : `${mins}m`}
                               </button>
                             );
                           })}

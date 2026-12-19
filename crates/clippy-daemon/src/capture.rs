@@ -3,9 +3,10 @@ use crate::encoder::{mf_hardware::MfHardwareEncoder, EncoderConfig, VideoEncoder
 #[cfg(windows)]
 use crate::hdr::win_hdr::{detect_monitor_hdr, HdrToneMapper};
 use anyhow::{anyhow, Result};
-use clippy_core::config::{CaptureSettings, Codec};
+use clippy_core::config::{CaptureSettings, Codec, Resolution};
 use crossbeam_channel::{bounded, Receiver, Sender};
-use std::sync::atomic::{AtomicBool, Ordering};
+use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -16,12 +17,21 @@ pub struct CapturedFrameRgba {
     pub bgra: Vec<u8>,
 }
 
+#[derive(Default)]
+pub struct CaptureTelemetry {
+    pub dropped_frames: AtomicU64,
+    pub encoder_avg_us: AtomicU64,
+    pub needs_restart: AtomicBool,
+    pub warning: Mutex<Option<String>>,
+}
+
 pub struct CaptureSessionHandle {
     pub encoder_name: String,
     pub actual_codec: Codec,
     pub hdr_active: bool,
     pub output_width: u32,
     pub output_height: u32,
+    pub telemetry: Arc<CaptureTelemetry>,
     stop: Arc<AtomicBool>,
     screenshot_req_tx: Sender<Sender<Result<CapturedFrameRgba>>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -38,6 +48,10 @@ impl CaptureSessionHandle {
             .map_err(|_| anyhow!("timed out capturing screenshot frame"))?
     }
 
+    pub fn needs_restart(&self) -> bool {
+        self.telemetry.needs_restart.load(Ordering::Relaxed)
+    }
+
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
@@ -49,6 +63,7 @@ impl CaptureSessionHandle {
 #[cfg(windows)]
 fn create_video_processor(
     video_device: &windows::Win32::Graphics::Direct3D11::ID3D11VideoDevice,
+    video_context: &windows::Win32::Graphics::Direct3D11::ID3D11VideoContext,
     nv12_tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
     src_w: u32,
     src_h: u32,
@@ -61,9 +76,9 @@ fn create_video_processor(
 )> {
     use windows::Win32::Graphics::Direct3D11::{
         ID3D11VideoProcessorOutputView, D3D11_TEX2D_VPOV, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-        D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-        D3D11_VPOV_DIMENSION_TEXTURE2D,
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+        D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPOV_DIMENSION_TEXTURE2D,
     };
 
     unsafe {
@@ -78,6 +93,18 @@ fn create_video_processor(
         };
         let vp_enum = video_device.CreateVideoProcessorEnumerator(&vp_desc)?;
         let vp = video_device.CreateVideoProcessor(&vp_enum, 0)?;
+
+        // Match the Media Foundation encoder's BT.709 colorimetry explicitly so colors never shift:
+        // Input: full-range sRGB (RGB_Range=0, Nominal_Range=2 [0..255])
+        // Output: limited-range BT.709 YCbCr (YCbCr_Matrix=1 [BT.709], Nominal_Range=1 [16..235])
+        let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+            _bitfield: 2 << 4,
+        };
+        let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+            _bitfield: (1 << 2) | (1 << 4),
+        };
+        video_context.VideoProcessorSetStreamColorSpace(&vp, 0, &in_cs);
+        video_context.VideoProcessorSetOutputColorSpace(&vp, &out_cs);
 
         let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
@@ -210,6 +237,7 @@ pub fn start_wgc_capture(
     paused: Arc<AtomicBool>,
 ) -> Result<CaptureSessionHandle> {
     use windows::core::{IInspectable, Interface};
+    use windows::Foundation::{TimeSpan, TypedEventHandler};
     use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
     use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
     use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -241,10 +269,13 @@ pub fn start_wgc_capture(
         Sender<Sender<Result<CapturedFrameRgba>>>,
         Receiver<Sender<Result<CapturedFrameRgba>>>,
     ) = bounded(4);
+    let telemetry = Arc::new(CaptureTelemetry::default());
+    let telemetry_clone = telemetry.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = stop.clone();
 
     let thread = std::thread::spawn(move || {
+        let (frame_wake_tx, frame_wake_rx) = bounded::<()>(1);
         let init_res = (|| -> Result<(
             ID3D11Device,
             ID3D11DeviceContext,
@@ -261,6 +292,8 @@ pub fn start_wgc_capture(
             MfHardwareEncoder,
             Option<HdrToneMapper>,
             DirectXPixelFormat,
+            windows::Win32::Graphics::Gdi::HMONITOR,
+            bool,
             i32,
             i32,
             u32,
@@ -353,12 +386,22 @@ pub fn start_wgc_capture(
                 let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                     &winrt_device,
                     pixel_format,
-                    2,
+                    3,
                     src_size,
                 )?;
+                let wake_tx = frame_wake_tx.clone();
+                let _ = frame_pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
+                    let _ = wake_tx.try_send(());
+                    Ok(())
+                }));
                 let session = frame_pool.CreateCaptureSession(&item)?;
                 let _ = session.SetIsBorderRequired(false);
                 let _ = session.SetIsCursorCaptureEnabled(settings.capture_cursor);
+                // Cap WGC compositor copies near target capture FPS (Win11 22H2+, best-effort)
+                let min_update_100ns = (10_000_000i64 / settings.fps.max(1) as i64) * 85 / 100;
+                let _ = session.SetMinUpdateInterval(TimeSpan {
+                    Duration: min_update_100ns.max(10_000),
+                });
 
                 let video_device: ID3D11VideoDevice = device.cast()?;
                 let video_context: ID3D11VideoContext = context.cast()?;
@@ -383,8 +426,15 @@ pub fn start_wgc_capture(
                 let nv12_tex =
                     nv12_tex_opt.ok_or_else(|| anyhow!("CreateTexture2D NV12 failed"))?;
 
-                let (vp_enum, vp, out_view) =
-                    create_video_processor(&video_device, &nv12_tex, src_w, src_h, out_w, out_h)?;
+                let (vp_enum, vp, out_view) = create_video_processor(
+                    &video_device,
+                    &video_context,
+                    &nv12_tex,
+                    src_w,
+                    src_h,
+                    out_w,
+                    out_h,
+                )?;
 
                 let encoder = MfHardwareEncoder::new(
                     &device,
@@ -426,6 +476,8 @@ pub fn start_wgc_capture(
                     encoder,
                     tone_mapper,
                     pixel_format,
+                    target_hmon,
+                    hdr_info.is_hdr,
                     src_size.Width,
                     src_size.Height,
                     out_w,
@@ -450,6 +502,8 @@ pub fn start_wgc_capture(
             mut encoder,
             mut tone_mapper,
             pixel_format,
+            target_hmon,
+            initial_hdr,
             mut pool_w,
             mut pool_h,
             out_w,
@@ -460,8 +514,8 @@ pub fn start_wgc_capture(
                     tuple.12.name().to_string(),
                     tuple.12.codec(),
                     tuple.13.is_some(),
-                    tuple.17,
-                    tuple.18,
+                    tuple.19,
+                    tuple.20,
                 )));
                 tuple
             }
@@ -474,13 +528,22 @@ pub fn start_wgc_capture(
         let session_started = Instant::now();
         let frame_interval = Duration::from_secs_f64(1.0 / settings.fps.max(1) as f64);
         let duration_100ns = (10_000_000i64) / (settings.fps.max(1) as i64);
+        // Owned GPU copy of the latest captured frame so closing the WGC frame never exposes a pooled surface race
+        let mut owned_copy_tex: Option<(ID3D11Texture2D, u32, u32, u32)> = None;
         let mut last_tex: Option<(ID3D11Texture2D, i32, i32)> = None;
+        let mut wgc_time_anchor: Option<(i64, i64)> = None; // (first_sys_rel_100ns, epoch_100ns_at_first)
+        let mut last_frame_pts_100ns: Option<i64> = None;
+        let mut ever_received_frame = false;
+        let mut consecutive_errors = 0u32;
+        let mut last_hdr_check = Instant::now();
         let mut next_tick = Instant::now();
 
         while !stop_clone.load(Ordering::Relaxed) {
             let mut resized_this_tick = false;
+            let mut latest_arrived_pts_100ns: Option<i64> = None;
 
             while let Ok(frame) = frame_pool.TryGetNextFrame() {
+                ever_received_frame = true;
                 if let Ok(content_size) = frame.ContentSize() {
                     if content_size.Width >= 64
                         && content_size.Height >= 64
@@ -488,6 +551,21 @@ pub fn start_wgc_capture(
                     {
                         let old_area = (pool_w as i64) * (pool_h as i64);
                         let new_area = (content_size.Width as i64) * (content_size.Height as i64);
+
+                        // If configured for Native resolution and the window changed size (e.g. windowed -> fullscreen),
+                        // ask the daemon to cleanly recreate the encoder at the new native dimensions.
+                        if settings.resolution == Resolution::Native
+                            && ((content_size.Width as u32 & !1) != out_w
+                                || (content_size.Height as u32 & !1) != out_h)
+                        {
+                            info!(
+                                "Native capture window resized {}x{} -> {}x{}, triggering encoder re-init",
+                                out_w, out_h, content_size.Width, content_size.Height
+                            );
+                            let _ = frame.Close();
+                            telemetry_clone.needs_restart.store(true, Ordering::Relaxed);
+                            break;
+                        }
 
                         info!(
                             "WGC window resized {}x{} -> {}x{}, recreating frame pool & scaler",
@@ -498,13 +576,14 @@ pub fn start_wgc_capture(
                             .Recreate(
                                 &winrt_device,
                                 pixel_format,
-                                2,
+                                3,
                                 content_size,
                             )
                             .is_ok()
                         {
                             if let Ok((new_enum, new_vp, new_out)) = create_video_processor(
                                 &video_device,
+                                &video_context,
                                 &nv12_tex,
                                 content_size.Width as u32,
                                 content_size.Height as u32,
@@ -516,12 +595,10 @@ pub fn start_wgc_capture(
                                 out_view = new_out;
                                 pool_w = content_size.Width;
                                 pool_h = content_size.Height;
+                                owned_copy_tex = None;
                                 last_tex = None;
                                 resized_this_tick = true;
 
-                                // If a freshly launched game expanded from windowed startup into
-                                // full resolution within the first 12s, drop the pre-launch frames
-                                // so clips start cleanly in full gameplay.
                                 if session_started.elapsed() < Duration::from_secs(12)
                                     && new_area > old_area * 12 / 10
                                 {
@@ -534,17 +611,115 @@ pub fn start_wgc_capture(
                     }
 
                     if !resized_this_tick {
+                        // Anchor WGC's high-precision SystemRelativeTime to our daemon epoch
+                        if let Ok(sys_ts) = frame.SystemRelativeTime() {
+                            let epoch_now = (epoch.elapsed().as_nanos() / 100) as i64;
+                            let (base_sys, base_epoch) =
+                                *wgc_time_anchor.get_or_insert((sys_ts.Duration, epoch_now));
+                            let mapped = base_epoch + (sys_ts.Duration - base_sys);
+                            if (mapped - epoch_now).abs() < 5_000_000 {
+                                latest_arrived_pts_100ns = Some(mapped);
+                            } else {
+                                wgc_time_anchor = Some((sys_ts.Duration, epoch_now));
+                                latest_arrived_pts_100ns = Some(epoch_now);
+                            }
+                        }
+
                         if let Ok(surface) = frame.Surface() {
                             if let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() {
                                 if let Ok(tex) = unsafe { access.GetInterface::<ID3D11Texture2D>() }
                                 {
-                                    last_tex = Some((tex, content_size.Width, content_size.Height));
+                                    unsafe {
+                                        let mut sdesc = D3D11_TEXTURE2D_DESC::default();
+                                        tex.GetDesc(&mut sdesc);
+                                        let fmt_u32 = sdesc.Format.0 as u32;
+                                        let need_alloc = match &owned_copy_tex {
+                                            Some((_, w, h, f)) => {
+                                                *w != sdesc.Width || *h != sdesc.Height || *f != fmt_u32
+                                            }
+                                            None => true,
+                                        };
+                                        if need_alloc {
+                                            let copy_desc = D3D11_TEXTURE2D_DESC {
+                                                Width: sdesc.Width,
+                                                Height: sdesc.Height,
+                                                MipLevels: 1,
+                                                ArraySize: 1,
+                                                Format: sdesc.Format,
+                                                SampleDesc: DXGI_SAMPLE_DESC {
+                                                    Count: 1,
+                                                    Quality: 0,
+                                                },
+                                                Usage: D3D11_USAGE_DEFAULT,
+                                                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0
+                                                    | D3D11_BIND_RENDER_TARGET.0)
+                                                    as u32,
+                                                CPUAccessFlags: 0,
+                                                MiscFlags: 0,
+                                            };
+                                            let mut cp_opt: Option<ID3D11Texture2D> = None;
+                                            if device
+                                                .CreateTexture2D(&copy_desc, None, Some(&mut cp_opt))
+                                                .is_ok()
+                                            {
+                                                if let Some(cp) = cp_opt {
+                                                    owned_copy_tex =
+                                                        Some((cp, sdesc.Width, sdesc.Height, fmt_u32));
+                                                }
+                                            }
+                                        }
+                                        if let Some((ref cp_tex, _, _, _)) = owned_copy_tex {
+                                            context.CopyResource(cp_tex, &tex);
+                                            last_tex = Some((
+                                                cp_tex.clone(),
+                                                content_size.Width,
+                                                content_size.Height,
+                                            ));
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
                 let _ = frame.Close();
+            }
+
+            if telemetry_clone.needs_restart.load(Ordering::Relaxed) {
+                break;
+            }
+
+            // Detect sustained zero-frame arrival on a Window target (e.g. exclusive fullscreen without FSO)
+            if !ever_received_frame
+                && matches!(target, WgcTarget::Window(_))
+                && session_started.elapsed() >= Duration::from_secs(6)
+            {
+                let mut w = telemetry_clone.warning.lock();
+                if w.is_none() {
+                    *w = Some(
+                        "No frames received from this game window. Switch to Full Screen capture or Borderless Windowed."
+                            .to_string(),
+                    );
+                }
+            } else if ever_received_frame {
+                let mut w = telemetry_clone.warning.lock();
+                if w.is_some() {
+                    *w = None;
+                }
+            }
+
+            // Detect mid-session HDR / Auto HDR toggles every 4s
+            if settings.hdr_tone_mapping && last_hdr_check.elapsed() >= Duration::from_secs(4) {
+                last_hdr_check = Instant::now();
+                let cur_hdr = detect_monitor_hdr(&device, target_hmon).is_hdr;
+                if cur_hdr != initial_hdr {
+                    info!(
+                        "display HDR state changed ({} -> {}), triggering capture restart",
+                        initial_hdr, cur_hdr
+                    );
+                    telemetry_clone.needs_restart.store(true, Ordering::Relaxed);
+                    break;
+                }
             }
 
             if !paused.load(Ordering::Relaxed) && !resized_this_tick {
@@ -718,18 +893,72 @@ pub fn start_wgc_capture(
 
                                 if blt_res.is_ok() {
                                     context.Flush();
-                                    let pts_100ns = (epoch.elapsed().as_nanos() / 100) as i64;
+                                    let wall_100ns = (epoch.elapsed().as_nanos() / 100) as i64;
+                                    let candidate_pts = latest_arrived_pts_100ns.unwrap_or(wall_100ns);
+                                    let pts_100ns = match last_frame_pts_100ns {
+                                        Some(prev) => candidate_pts.max(prev + 1_000),
+                                        None => candidate_pts,
+                                    };
+                                    last_frame_pts_100ns = Some(pts_100ns);
+
+                                    let enc_start = Instant::now();
                                     match encoder.encode_nv12_texture(
                                         &nv12_tex,
                                         pts_100ns,
                                         duration_100ns,
                                     ) {
                                         Ok(packets) => {
+                                            consecutive_errors = 0;
+                                            let enc_us = enc_start.elapsed().as_micros() as u64;
+                                            let prev_avg = telemetry_clone
+                                                .encoder_avg_us
+                                                .load(Ordering::Relaxed);
+                                            let next_avg = if prev_avg == 0 {
+                                                enc_us
+                                            } else {
+                                                (prev_avg * 7 + enc_us) / 8
+                                            };
+                                            telemetry_clone
+                                                .encoder_avg_us
+                                                .store(next_avg, Ordering::Relaxed);
                                             for pkt in packets {
                                                 buffer.push_video(pkt);
                                             }
                                         }
-                                        Err(e) => warn!("encode error: {e}"),
+                                        Err(e) => {
+                                            consecutive_errors += 1;
+                                            telemetry_clone
+                                                .dropped_frames
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            if consecutive_errors == 1 {
+                                                warn!("encode error: {e}");
+                                            }
+                                            if consecutive_errors >= 5
+                                                || device.GetDeviceRemovedReason().is_err()
+                                            {
+                                                warn!("capture device/encoder stalled ({consecutive_errors} errors) — requesting restart");
+                                                *telemetry_clone.warning.lock() = Some(
+                                                    "GPU capture interrupted — restarting automatically..."
+                                                        .to_string(),
+                                                );
+                                                telemetry_clone
+                                                    .needs_restart
+                                                    .store(true, Ordering::Relaxed);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    consecutive_errors += 1;
+                                    telemetry_clone
+                                        .dropped_frames
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    if consecutive_errors >= 5
+                                        || device.GetDeviceRemovedReason().is_err()
+                                    {
+                                        warn!("D3D11 VideoProcessorBlt failed repeatedly — requesting restart");
+                                        telemetry_clone
+                                            .needs_restart
+                                            .store(true, Ordering::Relaxed);
                                     }
                                 }
                             }
@@ -738,11 +967,22 @@ pub fn start_wgc_capture(
                 }
             }
 
+            if telemetry_clone.needs_restart.load(Ordering::Relaxed) {
+                break;
+            }
+
             next_tick += frame_interval;
             let now = Instant::now();
             if next_tick > now {
-                std::thread::sleep(next_tick - now);
+                // Wake promptly on FrameArrived or wait until next target frame interval
+                let wait = next_tick - now;
+                let _ = frame_wake_rx.recv_timeout(wait);
             } else {
+                if now.duration_since(next_tick) > frame_interval {
+                    telemetry_clone
+                        .dropped_frames
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 next_tick = now;
             }
         }
@@ -762,6 +1002,7 @@ pub fn start_wgc_capture(
         hdr_active,
         output_width,
         output_height,
+        telemetry,
         stop,
         screenshot_req_tx,
         thread: Some(thread),

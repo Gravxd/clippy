@@ -6,6 +6,20 @@
 const net = require("node:net");
 const crypto = require("node:crypto");
 const http = require("node:http");
+const fs = require("node:fs");
+const path = require("node:path");
+
+function readClippyToken() {
+  try {
+    const appData = process.env.APPDATA;
+    if (!appData) return null;
+    const tokPath = path.join(appData, "Clippy", "Clippy", "data", "ipc.token");
+    const raw = fs.readFileSync(tokPath, "utf8").trim();
+    return raw.length >= 32 ? raw : null;
+  } catch {
+    return null;
+  }
+}
 
 const CLIPPY_HOST = "127.0.0.1";
 const CLIPPY_PORT = 47821;
@@ -163,22 +177,27 @@ class MiniWebSocket {
   }
 }
 
-function clippyRequest(method, path, bodyObj) {
+function clippyRequest(method, reqPath, bodyObj) {
   return new Promise((resolve, reject) => {
     const payload = bodyObj ? JSON.stringify(bodyObj) : null;
+    const headers = payload
+      ? {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(payload),
+        }
+      : {};
+    const token = readClippyToken();
+    if (token) {
+      headers["X-Clippy-Token"] = token;
+    }
     const req = http.request(
       {
         host: CLIPPY_HOST,
         port: CLIPPY_PORT,
-        path,
+        path: reqPath,
         method,
         timeout: 1800,
-        headers: payload
-          ? {
-              "Content-Type": "application/json",
-              "Content-Length": Buffer.byteLength(payload),
-            }
-          : {},
+        headers,
       },
       (res) => {
         let data = "";

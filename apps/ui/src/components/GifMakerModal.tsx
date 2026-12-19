@@ -2,12 +2,18 @@ import { useEffect, useRef, useState } from "react";
 import { Camera, Copy, Download, Film, Loader2, X } from "lucide-react";
 import type { AspectRatio, ClipEdits, ClipRecord } from "../types";
 import { api, formatBytes, formatDuration } from "../api";
+import { ToggleSwitch } from "./ToggleSwitch";
 
 interface GifMakerModalProps {
   open: boolean;
   clip: ClipRecord;
   edits: ClipEdits;
   aspectRatio: AspectRatio;
+  cropX?: number;
+  splitCamX?: number;
+  splitCamY?: number;
+  watermark: boolean;
+  onToggleWatermark: (enabled: boolean) => void;
   initialStartSecs: number;
   durationSecs: number;
   defaultExportDir: string;
@@ -23,6 +29,11 @@ export function GifMakerModal({
   clip,
   edits,
   aspectRatio,
+  cropX = 0.5,
+  splitCamX = 0.85,
+  splitCamY = 0.82,
+  watermark,
+  onToggleWatermark,
   initialStartSecs,
   durationSecs,
   defaultExportDir,
@@ -74,6 +85,18 @@ export function GifMakerModal({
     };
   }, [open, startSecs, gifLen, maxClipDur]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const maxStart = Math.max(0, maxClipDur - gifLen);
@@ -108,6 +131,10 @@ export function GifMakerModal({
         top_text: topText,
         bottom_text: bottomText,
         aspect_ratio: aspectRatio,
+        crop_x: cropX,
+        split_cam_x: splitCamX,
+        split_cam_y: splitCamY,
+        watermark,
         copy_to_clipboard: copyToClipboard,
         output_path: outputPath,
       });
@@ -133,9 +160,13 @@ export function GifMakerModal({
       await api.grabClipFrame(clip.id, edits, {
         timestamp_secs: ts,
         aspect_ratio: aspectRatio,
+        crop_x: cropX,
+        split_cam_x: splitCamX,
+        split_cam_y: splitCamY,
         subtitles: null,
         top_text: topText,
         bottom_text: bottomText,
+        watermark,
         copy_to_clipboard: true,
       });
       onScreenshotSaved?.();
@@ -151,6 +182,9 @@ export function GifMakerModal({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="GIF Maker"
       onClick={onClose}
       className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
     >
@@ -347,6 +381,20 @@ export function GifMakerModal({
                 HD (640p · 20fps)
               </button>
             </div>
+          </div>
+
+          <div className="flex items-center justify-between pt-2 border-t border-zinc-800/70">
+            <div>
+              <div className="text-xs font-semibold text-zinc-200">Clippy Watermark</div>
+              <div className="text-[11px] text-zinc-500">
+                Subtle corner badge on exported GIFs &amp; frames (raw clips are never modified).
+              </div>
+            </div>
+            <ToggleSwitch
+              checked={watermark}
+              onChange={onToggleWatermark}
+              ariaLabel="Clippy Watermark"
+            />
           </div>
         </div>
 

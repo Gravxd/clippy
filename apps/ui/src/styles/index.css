@@ -12,18 +12,35 @@
   #root {
     height: 100%;
     overflow: hidden;
-    font-family: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
     background-color: #1a1b20;
     color: #f2f3f5;
   }
+
+  /* Clear, accessible keyboard focus indicator across all interactive controls */
+  :is(button, a, input, select, textarea, [tabindex], [role="button"], [role="switch"]):focus-visible {
+    outline: 2px solid #967dff;
+    outline-offset: 2px;
+  }
 }
 
 .font-brand-black {
-  font-family: "Satoshi", "Inter", system-ui, sans-serif;
-  font-weight: 900;
+  font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  font-weight: 800;
   letter-spacing: -0.025em;
+}
+
+/* Make compact micro-labels scale proportionally with the Accessibility UI scale slider */
+.text-\[9px\] {
+  font-size: 0.58rem !important;
+}
+.text-\[10px\] {
+  font-size: 0.64rem !important;
+}
+.text-\[11px\] {
+  font-size: 0.71rem !important;
 }
 
 /* Clean flat charcoal panels & solid primary buttons (zero glow, zero gradient) */
@@ -123,17 +140,40 @@ input[type="range"].clippy-slider:active::-webkit-slider-thumb {
   animation: panel-in 0.15s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
-/* Accessibility overrides */
+/* Accessibility overrides (also respects OS prefers-reduced-motion) */
 html.reduce-motion *,
 html.reduce-motion *::before,
 html.reduce-motion *::after {
-  animation-duration: 0.001ms !important;
-  transition-duration: 0.001ms !important;
+  animation: none !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 html.high-contrast .clippy-surface,
 html.high-contrast .border-zinc-800,
 html.high-contrast .border-zinc-800\/90,
-html.high-contrast .border-zinc-900 {
-  border-color: #52525b !important;
+html.high-contrast .border-zinc-900,
+html.high-contrast .border-white\/\[0\.06\],
+html.high-contrast .border-white\/\[0\.07\],
+html.high-contrast .border-white\/\[0\.08\],
+html.high-contrast .border-white\/\[0\.1\] {
+  border-color: rgba(255, 255, 255, 0.34) !important;
+}
+
+html.high-contrast .text-zinc-500 {
+  color: #b4b7c2 !important;
+}
+
+html.high-contrast .text-zinc-400 {
+  color: #d4d7e0 !important;
 }

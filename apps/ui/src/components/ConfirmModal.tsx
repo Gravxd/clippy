@@ -35,6 +35,9 @@ export function ConfirmModal({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
       onClick={onCancel}
       className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
     >
@@ -64,8 +67,9 @@ export function ConfirmModal({
           </div>
           <button
             type="button"
+            aria-label="Close dialog"
             onClick={onCancel}
-            className="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-200 hover:bg-surface-2"
+            className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-surface-2"
           >
             <X className="w-4 h-4" />
           </button>

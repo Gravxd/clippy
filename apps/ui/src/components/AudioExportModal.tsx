@@ -118,6 +118,9 @@ export function AudioExportModal({
       className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Export audio"
         onClick={(e) => e.stopPropagation()}
         className="animate-panel-in w-full max-w-md rounded-xl bg-surface-2 border border-white/[0.08] shadow-2xl shadow-black/60 overflow-hidden"
       >

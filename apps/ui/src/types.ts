@@ -99,12 +99,40 @@ export interface AppConfig {
   minimize_to_tray: boolean;
   discord_rich_presence?: boolean;
   auto_check_updates?: boolean;
+  export_watermark?: boolean;
   accessibility: AccessibilitySettings;
   capture: CaptureSettings;
   audio: AudioSettings;
   hotkeys: HotkeySettings;
   storage: StorageSettings;
   games: GameSettings;
+  game_events: GameEventSettings;
+}
+
+export type GameEventAction = "off" | "bookmark" | "clip";
+export type ServerFilterMode = "allow_all" | "allow_list" | "block_list";
+
+export interface GameEventSettings {
+  enabled: boolean;
+  rules: Record<string, GameEventAction>;
+  custom_default: GameEventAction;
+  clip_delay_secs: number;
+  max_event_clips_per_hour: number;
+  rename_clips: boolean;
+  add_tags: boolean;
+  store_context_notes: boolean;
+  store_player_names: boolean;
+  toast_on_bookmark: boolean;
+  server_filter: ServerFilterMode;
+  servers: string[];
+}
+
+export interface GameEventSummary {
+  event: string;
+  label: string;
+  server: string | null;
+  action: "none" | "bookmark" | "clip";
+  at: string;
 }
 
 export interface ResourceEstimate {
@@ -214,6 +242,14 @@ export interface PrivacyBox {
   style: PrivacyBoxStyle;
 }
 
+export type BookmarkKind = "highlight" | "kill" | "death" | "mistake" | "event";
+
+export interface BookmarkEntry {
+  time_secs: number;
+  kind: BookmarkKind;
+  note: string;
+}
+
 export interface ClipEdits {
   trim_start: number;
   trim_end: number | null;
@@ -222,6 +258,15 @@ export interface ClipEdits {
   cut_ranges?: CutRange[];
   subtitles?: SubtitleExportPayload | null;
   privacy_boxes?: PrivacyBox[];
+  aspect_ratio?: AspectRatio | null;
+  crop_x?: number | null;
+  split_cam_x?: number | null;
+  split_cam_y?: number | null;
+  speed?: number | null;
+  fade_in_secs?: number | null;
+  fade_out_secs?: number | null;
+  split_points?: number[];
+  bookmark_entries?: BookmarkEntry[];
 }
 
 export interface ClipRecord {
@@ -278,13 +323,21 @@ export interface AudioExportOptions {
   output_path?: string | null;
 }
 
-export type AspectRatio = "original" | "vertical9x16" | "square1x1";
+export type AspectRatio =
+  | "original"
+  | "vertical9x16"
+  | "vertical9x16_blur"
+  | "vertical9x16_split"
+  | "portrait4x5"
+  | "square1x1";
 
 export type ExportTargetSize =
   | "original"
   | "discord10_mb"
+  | "discord20_mb"
   | "discord25_mb"
-  | "discord50_mb";
+  | "discord50_mb"
+  | "discord100_mb";
 
 export interface SubtitleWord {
   text: string;
@@ -326,10 +379,14 @@ export interface StreamDeckStatus {
 export interface ExportOptions {
   target_size: ExportTargetSize;
   aspect_ratio: AspectRatio;
+  crop_x?: number;
+  split_cam_x?: number;
+  split_cam_y?: number;
   speed?: number;
   fade_in_secs?: number;
   fade_out_secs?: number;
   subtitles?: SubtitleExportPayload | null;
+  watermark?: boolean;
   copy_to_clipboard: boolean;
   output_path: string | null;
 }
@@ -348,6 +405,10 @@ export interface GifExportOptions {
   top_text: string;
   bottom_text: string;
   aspect_ratio: AspectRatio;
+  crop_x?: number;
+  split_cam_x?: number;
+  split_cam_y?: number;
+  watermark?: boolean;
   copy_to_clipboard: boolean;
   output_path: string | null;
 }
@@ -355,9 +416,13 @@ export interface GifExportOptions {
 export interface GrabFrameOptions {
   timestamp_secs: number;
   aspect_ratio: AspectRatio;
+  crop_x?: number;
+  split_cam_x?: number;
+  split_cam_y?: number;
   subtitles?: SubtitleExportPayload | null;
   top_text: string;
   bottom_text: string;
+  watermark?: boolean;
   copy_to_clipboard: boolean;
 }
 
@@ -390,8 +455,166 @@ export interface DaemonStatus {
   buffer_ram_mb: number;
   encoder_name: string;
   hdr_active?: boolean;
+  dropped_frames?: number;
+  encoder_avg_ms?: number;
+  capture_warning?: string | null;
   last_clip_id: string | null;
   last_clip_at: string | null;
   last_screenshot_id: string | null;
   last_error: string | null;
+  last_game_event?: GameEventSummary | null;
+  recent_game_events?: string[];
+  recent_game_servers?: string[];
+}
+
+export type ProjectAspect =
+  | "landscape16x9"
+  | "vertical9x16"
+  | "portrait4x5"
+  | "square1x1";
+
+export type ClipFrameMode = "crop" | "blur_fit" | "split_cam";
+
+export type TransitionKind =
+  | "none"
+  | "fade"
+  | "fade_black"
+  | "fade_white"
+  | "wipe_left"
+  | "wipe_right"
+  | "wipe_up"
+  | "wipe_down"
+  | "slide_left"
+  | "slide_right"
+  | "slide_up"
+  | "slide_down"
+  | "smooth_left"
+  | "smooth_right"
+  | "zoom_in"
+  | "circle_open"
+  | "circle_close"
+  | "radial"
+  | "pixelize"
+  | "diag_tl";
+
+export interface CropKeyframe {
+  time_secs: number;
+  crop_x: number;
+  zoom: number;
+  source_time_based?: boolean;
+}
+
+export interface ClipTrackMix {
+  track_id: string;
+  stream_index: number;
+  kind: AudioTrackKind;
+  label: string;
+  volume: number;
+  muted: boolean;
+}
+
+export interface TimelineClip {
+  id: string;
+  source_clip_id?: string | null;
+  file_path: string;
+  label: string;
+  source_duration: number;
+  trim_start: number;
+  trim_end: number;
+  speed: number;
+  volume: number;
+  muted: boolean;
+  audio_fade_in?: number;
+  audio_fade_out?: number;
+  audio_tracks?: ClipTrackMix[];
+  subtitles?: SubtitleExportPayload | null;
+  frame_mode: ClipFrameMode;
+  crop_x: number;
+  zoom: number;
+  split_cam_x: number;
+  split_cam_y: number;
+  keyframes: CropKeyframe[];
+  transition_in: TransitionKind;
+  transition_duration: number;
+  has_audio?: boolean | null;
+}
+
+export type OverlayKind = "text" | "image";
+
+export interface TimelineOverlay {
+  id: string;
+  kind: OverlayKind;
+  lane?: number;
+  start_secs: number;
+  duration_secs: number;
+  x: number;
+  y: number;
+  scale: number;
+  text: string;
+  color: string;
+  font_size: number;
+  background_pill: boolean;
+  image_path?: string | null;
+}
+
+export interface TimelineAudioClip {
+  id: string;
+  lane?: number;
+  file_path: string;
+  label: string;
+  source_duration: number;
+  start_secs: number;
+  trim_start: number;
+  duration_secs: number;
+  volume: number;
+  muted: boolean;
+  fade_in_secs: number;
+  fade_out_secs: number;
+  auto_duck: boolean;
+}
+
+export interface AudioMasteringSettings {
+  normalize_loudness: boolean;
+  target_lufs: number;
+  voice_cleanup: boolean;
+  auto_duck_db: number;
+}
+
+export interface ProjectDocument {
+  version: number;
+  aspect: ProjectAspect;
+  fps: number;
+  clips: TimelineClip[];
+  overlays: TimelineOverlay[];
+  audio_clips: TimelineAudioClip[];
+  beat_markers?: number[];
+  safe_zone?: "none" | "tiktok" | "shorts" | "reels" | "threads";
+  mastering: AudioMasteringSettings;
+  watermark: boolean;
+}
+
+export interface ProjectRecord {
+  id: string;
+  name: string;
+  created_at: string;
+  updated_at: string;
+  document: ProjectDocument;
+}
+
+export interface ProjectExportOptions {
+  target_size: ExportTargetSize;
+  copy_to_clipboard: boolean;
+  output_path?: string | null;
+}
+
+export interface LocalMediaProbe {
+  file_path: string;
+  label: string;
+  duration_secs: number;
+  width: number;
+  height: number;
+  fps: number;
+  has_audio: boolean;
+  audio_streams?: number;
+  media_kind: "video" | "audio" | "image";
 }

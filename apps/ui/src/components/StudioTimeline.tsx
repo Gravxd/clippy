@@ -42,6 +42,7 @@ interface StudioTimelineProps {
   trackVolumes: Record<string, number>;
   trackMutes: Record<string, boolean>;
   bookmarks: number[];
+  bookmarkNotes?: string[];
   videoSpec: string;
   onTogglePlay: () => void;
   onPreviewTrim: () => void;
@@ -124,6 +125,7 @@ export function StudioTimeline({
   trackVolumes,
   trackMutes,
   bookmarks,
+  bookmarkNotes,
   videoSpec,
   onTogglePlay,
   onPreviewTrim,
@@ -621,7 +623,7 @@ export function StudioTimeline({
                       e.stopPropagation();
                       onRemoveBookmark(i);
                     }}
-                    title={`Bookmark at ${fmtPrecise(bm)} (click to jump, right-click to remove)`}
+                    title={`${bookmarkNotes?.[i] ? `${bookmarkNotes[i]} · ` : ""}Bookmark at ${fmtPrecise(bm)} (click to jump, right-click to remove)`}
                     className="absolute bottom-0.5 -translate-x-1/2 z-20 w-2.5 h-2.5 rounded-full bg-amber-400 hover:scale-125 ring-2 ring-black/80 transition-transform"
                   />
                 );

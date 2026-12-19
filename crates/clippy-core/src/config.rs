@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -151,11 +151,11 @@ fn default_voice_clip_phrase() -> String {
 impl Default for CaptureSettings {
     fn default() -> Self {
         Self {
-            preset: QualityPreset::Compact,
-            resolution: Resolution::P720,
+            preset: QualityPreset::Balanced,
+            resolution: Resolution::P1080,
             fps: 60,
             replay_duration_secs: 30,
-            bitrate_kbps: 10_000,
+            bitrate_kbps: 16_000,
             codec: Codec::H264,
             capture_cursor: true,
             auto_record_games: true,
@@ -393,6 +393,8 @@ pub struct AppConfig {
     pub discord_rich_presence: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default = "default_true")]
+    pub export_watermark: bool,
     #[serde(default)]
     pub accessibility: AccessibilitySettings,
     pub capture: CaptureSettings,
@@ -400,6 +402,87 @@ pub struct AppConfig {
     pub hotkeys: HotkeySettings,
     pub storage: StorageSettings,
     pub games: GameSettings,
+    #[serde(default)]
+    pub game_events: GameEventSettings,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GameEventAction {
+    Off,
+    Bookmark,
+    Clip,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerFilterMode {
+    #[default]
+    AllowAll,
+    AllowList,
+    BlockList,
+}
+
+/// Rules for events posted by in-game integrations (e.g. the clippy_fivem resource).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct GameEventSettings {
+    pub enabled: bool,
+    pub rules: BTreeMap<String, GameEventAction>,
+    pub custom_default: GameEventAction,
+    pub clip_delay_secs: u32,
+    pub max_event_clips_per_hour: u32,
+    pub rename_clips: bool,
+    pub add_tags: bool,
+    pub store_context_notes: bool,
+    pub store_player_names: bool,
+    pub toast_on_bookmark: bool,
+    pub server_filter: ServerFilterMode,
+    pub servers: Vec<String>,
+}
+
+impl Default for GameEventSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            rules: BTreeMap::from([
+                ("kill".to_string(), GameEventAction::Bookmark),
+                ("headshot".to_string(), GameEventAction::Clip),
+                ("death".to_string(), GameEventAction::Bookmark),
+                ("downed".to_string(), GameEventAction::Off),
+            ]),
+            custom_default: GameEventAction::Bookmark,
+            clip_delay_secs: 4,
+            max_event_clips_per_hour: 20,
+            rename_clips: true,
+            add_tags: true,
+            store_context_notes: true,
+            store_player_names: true,
+            toast_on_bookmark: false,
+            server_filter: ServerFilterMode::AllowAll,
+            servers: Vec::new(),
+        }
+    }
+}
+
+impl GameEventSettings {
+    pub fn action_for(&self, event: &str) -> GameEventAction {
+        self.rules.get(event).copied().unwrap_or(self.custom_default)
+    }
+
+    /// Matches a server by endpoint first, then by name (case-insensitive).
+    pub fn server_allowed(&self, name: &str, endpoint: &str) -> bool {
+        let listed = self.servers.iter().map(|s| s.trim()).any(|s| {
+            !s.is_empty()
+                && ((!endpoint.is_empty() && s.eq_ignore_ascii_case(endpoint))
+                    || (!name.is_empty() && s.eq_ignore_ascii_case(name)))
+        });
+        match self.server_filter {
+            ServerFilterMode::AllowAll => true,
+            ServerFilterMode::AllowList => listed,
+            ServerFilterMode::BlockList => !listed,
+        }
+    }
 }
 
 impl Default for AppConfig {
@@ -411,12 +494,14 @@ impl Default for AppConfig {
             minimize_to_tray: true,
             discord_rich_presence: true,
             auto_check_updates: true,
+            export_watermark: true,
             accessibility: AccessibilitySettings::default(),
             capture: CaptureSettings::default(),
             audio: AudioSettings::default(),
             hotkeys: HotkeySettings::default(),
             storage: StorageSettings::default(),
             games: GameSettings::default(),
+            game_events: GameEventSettings::default(),
         }
     }
 }
@@ -438,6 +523,38 @@ impl AppConfig {
 
     pub fn cache_dir() -> PathBuf {
         Self::app_data_dir().join("cache")
+    }
+
+    pub fn ipc_token_path() -> PathBuf {
+        Self::app_data_dir().join("ipc.token")
+    }
+
+    /// Reads the per-user local IPC auth token from AppData, or generates a fresh 256-bit token.
+    pub fn read_or_create_ipc_token() -> String {
+        let path = Self::ipc_token_path();
+        if let Ok(raw) = fs::read_to_string(&path) {
+            let trimmed = raw.trim();
+            if trimmed.len() >= 32 {
+                return trimmed.to_string();
+            }
+        }
+        let token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&path, &token);
+        token
+    }
+
+    pub fn read_ipc_token() -> Option<String> {
+        fs::read_to_string(Self::ipc_token_path())
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.len() >= 32)
     }
 
     pub fn load_or_default() -> Result<Self> {
@@ -725,5 +842,49 @@ mod tests {
         ];
         let eff = cfg.effective_capture_for_running_apps(&["a.exe", "b.exe"], &[] as &[&str]);
         assert_eq!(eff.replay_duration_secs, 120);
+    }
+
+    #[test]
+    fn legacy_config_without_game_events_loads_disabled() {
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        value.as_object_mut().unwrap().remove("game_events");
+        let cfg: AppConfig = serde_json::from_value(value).unwrap();
+        assert!(!cfg.game_events.enabled);
+        assert_eq!(cfg.game_events, GameEventSettings::default());
+
+        let partial: GameEventSettings =
+            serde_json::from_str(r#"{"enabled":true,"server_filter":"block_list"}"#).unwrap();
+        assert!(partial.enabled);
+        assert_eq!(partial.server_filter, ServerFilterMode::BlockList);
+        assert_eq!(partial.action_for("headshot"), GameEventAction::Clip);
+    }
+
+    #[test]
+    fn game_event_settings_roundtrip_and_resolve() {
+        let mut ev = GameEventSettings::default();
+        ev.rules.insert("heist:complete".into(), GameEventAction::Clip);
+        ev.custom_default = GameEventAction::Off;
+        let back: GameEventSettings =
+            serde_json::from_str(&serde_json::to_string(&ev).unwrap()).unwrap();
+        assert_eq!(back, ev);
+        assert_eq!(back.action_for("heist:complete"), GameEventAction::Clip);
+        assert_eq!(back.action_for("downed"), GameEventAction::Off);
+        assert_eq!(back.action_for("unknown"), GameEventAction::Off);
+    }
+
+    #[test]
+    fn server_filter_matches_endpoint_then_name() {
+        let mut ev = GameEventSettings {
+            servers: vec!["1.2.3.4:30120".into(), "Example RP".into()],
+            ..Default::default()
+        };
+        assert!(ev.server_allowed("Other", "9.9.9.9:30120"));
+        ev.server_filter = ServerFilterMode::AllowList;
+        assert!(ev.server_allowed("", "1.2.3.4:30120"));
+        assert!(ev.server_allowed("example rp", ""));
+        assert!(!ev.server_allowed("Other", "9.9.9.9:30120"));
+        ev.server_filter = ServerFilterMode::BlockList;
+        assert!(!ev.server_allowed("EXAMPLE RP", "5.5.5.5:1"));
+        assert!(ev.server_allowed("Other", ""));
     }
 }
