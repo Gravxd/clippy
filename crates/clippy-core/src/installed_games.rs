@@ -114,6 +114,8 @@ fn is_non_game_app_name(name: &str) -> bool {
         || lower.ends_with(" soundtrack")
         || lower.ends_with(" sdk")
         || lower.ends_with(" launcher")
+        || lower.ends_with(" utils")
+        || lower.ends_with(" utilities")
         || lower == "steamvr"
         || lower == "wallpaper engine"
         || lower == "ubisoft connect"
@@ -852,7 +854,14 @@ fn scan_registry_uninstall_games(out: &mut Vec<InstalledGame>) {
 
             let launcher: Option<&str> = if sub_lower.starts_with("epicgames-") {
                 Some("Epic")
-            } else if sub_lower.starts_with("fivem") || sub_lower.contains("citizenfx_fivem") {
+            } else if sub_lower.contains("citizenfx_fivem")
+                || sub_lower == "fivem"
+                || sub_lower == "fivem-for-gtav-enhanced"
+                || (sub_lower.starts_with("fivem")
+                    && (pub_lower.contains("cfx.re")
+                        || pub_lower.contains("citizenfx")
+                        || pub_lower.contains("rockstar")))
+            {
                 Some("FiveM")
             } else if pub_lower.contains("rockstar games") {
                 Some("Rockstar")

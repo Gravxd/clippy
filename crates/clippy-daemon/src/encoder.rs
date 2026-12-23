@@ -223,6 +223,18 @@ pub mod mf_hardware {
                     bail!("no hardware Media Foundation video encoder found");
                 }
 
+                struct ActivateArrayGuard(*mut Option<IMFActivate>, usize);
+                impl Drop for ActivateArrayGuard {
+                    fn drop(&mut self) {
+                        unsafe {
+                            for i in 0..self.1 {
+                                std::ptr::drop_in_place(self.0.add(i));
+                            }
+                            CoTaskMemFree(Some(self.0 as *const _));
+                        }
+                    }
+                }
+                let _activates_guard = ActivateArrayGuard(activate_ptr, count as usize);
                 let activates = std::slice::from_raw_parts(activate_ptr, count as usize);
                 // Match hardware encoder vendor to the active D3D11 capture adapter (avoids hybrid-GPU mismatch)
                 let adapter_vendor: Option<&'static str> = device
@@ -293,11 +305,7 @@ pub mod mf_hardware {
                     .as_ref()
                     .ok_or_else(|| anyhow!("chosen hardware MFT activate was null"))?;
                 let mft: IMFTransform = activate.ActivateObject()?;
-
-                for act_opt in activates {
-                    let _ = act_opt;
-                }
-                CoTaskMemFree(Some(activate_ptr as *const _));
+                drop(_activates_guard);
 
                 // Unlock async hardware MFT (required for NVIDIA NVENC / AMD AMF / Intel QSV MFTs)
                 let mut is_async = false;

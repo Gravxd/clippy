@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { AlertTriangle, X } from "lucide-react";
 
 interface ConfirmModalProps {
@@ -22,13 +22,23 @@ export function ConfirmModal({
   onConfirm,
   onCancel,
 }: ConfirmModalProps) {
+  const cancelBtnRef = useRef<HTMLButtonElement>(null);
+
   useEffect(() => {
     if (!open) return;
+    cancelBtnRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCancel();
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        e.preventDefault();
+        onCancel();
+      } else if (e.key !== "Tab" && e.key !== "Enter") {
+        // Prevent background editor shortcuts (Delete, Space, etc.) from firing behind the dialog.
+        e.stopPropagation();
+      }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [open, onCancel]);
 
   if (!open) return null;
@@ -77,6 +87,7 @@ export function ConfirmModal({
 
         <div className="flex items-center justify-end gap-2 pt-2">
           <button
+            ref={cancelBtnRef}
             type="button"
             onClick={onCancel}
             className="px-4 py-2 rounded-xl bg-surface-2 hover:bg-surface-3 border border-zinc-800 text-xs font-semibold text-zinc-200 transition-colors"

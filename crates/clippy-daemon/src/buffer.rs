@@ -258,6 +258,8 @@ struct BufferedBookmark {
 #[derive(Debug, Clone, Default)]
 pub struct ClipExtras {
     pub title_override: Option<String>,
+    pub clip_type_override: Option<String>,
+    pub play_sound: Option<bool>,
     pub tags: Vec<String>,
 }
 
@@ -919,7 +921,7 @@ impl ReplayBuffer {
                 .enumerate()
                 .filter(|(_, p)| p.is_keyframe && p.pts_us <= desired_start)
                 .map(|(i, _)| i)
-                .last()
+                .next_back()
                 .or_else(|| inner.video.iter().position(|p| p.is_keyframe))?;
 
             // Clones Arc<[u8]> pointers only (zero payload byte copies)
@@ -1076,7 +1078,8 @@ pub fn save_snapshot_to_clip(
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .collect();
-    let out_mp4 = out_dir.join(format!("{safe_prefix}_{stamp}.mp4"));
+    let short_id = clip_id.split('-').next().unwrap_or("clip");
+    let out_mp4 = out_dir.join(format!("{safe_prefix}_{stamp}_{short_id}.mp4"));
 
     let tmp_dir = AppConfig::cache_dir().join("mux").join(&clip_id);
     fs::create_dir_all(&tmp_dir)?;
@@ -1233,14 +1236,16 @@ pub fn save_snapshot_to_clip(
         .output()
         .context("failed spawning ffmpeg to mux clip")?;
 
-    let _ = fs::remove_dir_all(&tmp_dir);
-
     if !output.status.success() {
+        let _ = fs::remove_file(&out_mp4);
+        let _ = fs::remove_dir_all(&tmp_dir);
         bail!(
             "ffmpeg mux failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
 
     let file_size_bytes = fs::metadata(&out_mp4)?.len();
     let thumb_path = AppConfig::cache_dir()
@@ -1303,7 +1308,8 @@ pub fn save_snapshot_to_clip(
     db.insert_clip(&record)?;
 
     if let Some(max_gb) = config.storage.max_storage_gb {
-        let pruned = db.prune_to_limit(max_gb * 1024 * 1024 * 1024)?;
+        let pruned =
+            db.prune_to_limit_excluding(max_gb * 1024 * 1024 * 1024, Some(&record.id))?;
         if pruned > 0 {
             info!("auto-pruned {pruned} old clip(s) to stay under {max_gb} GB cap");
         }
@@ -1419,7 +1425,8 @@ pub fn mux_disk_session_to_clip(
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .collect();
-    let out_mp4 = out_dir.join(format!("{safe_prefix}_{stamp}.mp4"));
+    let short_id = clip_id.split('-').next().unwrap_or("rec");
+    let out_mp4 = out_dir.join(format!("{safe_prefix}_{stamp}_{short_id}.mp4"));
 
     let (legacy_ext, legacy_fmt, codec_str) = match meta.codec {
         Codec::H264 => ("h264", "h264", "h264"),
@@ -1537,9 +1544,9 @@ pub fn mux_disk_session_to_clip(
         .output()
         .context("failed spawning ffmpeg to mux disk session")?;
 
-    let _ = fs::remove_dir_all(&session.dir);
-
     if !output.status.success() {
+        let _ = fs::remove_file(&out_mp4);
+        // Keep session.dir on disk so crash recovery can retry once storage is freed.
         bail!(
             "ffmpeg disk session mux failed: {}",
             String::from_utf8_lossy(&output.stderr)
@@ -1617,9 +1624,11 @@ pub fn mux_disk_session_to_clip(
 
     let db = ClippyDb::open(&AppConfig::db_path())?;
     db.insert_clip(&record)?;
+    let _ = fs::remove_dir_all(&session.dir);
 
     if let Some(max_gb) = config.storage.max_storage_gb {
-        let pruned = db.prune_to_limit(max_gb * 1024 * 1024 * 1024)?;
+        let pruned =
+            db.prune_to_limit_excluding(max_gb * 1024 * 1024 * 1024, Some(&record.id))?;
         if pruned > 0 {
             info!("auto-pruned {pruned} old clip(s) to stay under {max_gb} GB cap");
         }

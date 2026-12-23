@@ -492,6 +492,48 @@ pub fn detect_best_game_target(
     }
 }
 
+/// Returns `true` when `game_hwnd` is visible (not minimized) and not covered by another
+/// focused window on the same monitor. On multi-monitor setups, focusing Discord/Clippy on a
+/// second monitor still returns `true` because the game remains unobstructed on its own monitor.
+#[cfg(windows)]
+pub fn is_window_visible_on_monitor(game_hwnd: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    };
+
+    if game_hwnd == 0 {
+        return false;
+    }
+    unsafe {
+        let hwnd = HWND(game_hwnd as *mut _);
+        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool()
+        {
+            return false;
+        }
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || fg == hwnd {
+            return true;
+        }
+        let mut game_pid = 0u32;
+        let mut fg_pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut game_pid));
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        if game_pid != 0 && game_pid == fg_pid {
+            return true;
+        }
+        let game_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        fg_mon != game_mon
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_window_visible_on_monitor(_game_hwnd: isize) -> bool {
+    true
+}
+
 /// Lists all currently running process executable names (lowercase, deduplicated) so
 /// per-application overrides apply whenever an override app is running regardless of focus.
 #[cfg(windows)]
@@ -567,6 +609,11 @@ pub fn list_running_game_names(config: &AppConfig) -> Vec<String> {
         let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut _ as isize));
         ctx.names
     }
+}
+
+#[cfg(not(windows))]
+pub fn foreground_process_name() -> Option<String> {
+    None
 }
 
 #[cfg(not(windows))]

@@ -159,7 +159,7 @@ impl Default for CaptureSettings {
             codec: Codec::H264,
             capture_cursor: true,
             auto_record_games: true,
-            capture_mode: CaptureMode::PrimaryMonitor,
+            capture_mode: CaptureMode::ActiveGame,
             capture_mode_migrated: true,
             save_sound: true,
             save_sound_volume: 0.8,
@@ -267,7 +267,7 @@ pub struct HotkeySettings {
 impl Default for HotkeySettings {
     fn default() -> Self {
         Self {
-            save_clip: "F8".to_string(),
+            save_clip: "F12".to_string(),
             save_clip_extra: Vec::new(),
             toggle_mic_mute: String::new(),
             bookmark_moment: String::new(),
@@ -431,9 +431,11 @@ pub struct GameEventSettings {
     pub rules: BTreeMap<String, GameEventAction>,
     pub custom_default: GameEventAction,
     pub clip_delay_secs: u32,
+    pub clip_cooldown_secs: u32,
     pub max_event_clips_per_hour: u32,
     pub rename_clips: bool,
     pub add_tags: bool,
+    pub play_sound: bool,
     pub store_context_notes: bool,
     pub store_player_names: bool,
     pub toast_on_bookmark: bool,
@@ -446,18 +448,18 @@ impl Default for GameEventSettings {
         Self {
             enabled: false,
             rules: BTreeMap::from([
-                ("kill".to_string(), GameEventAction::Bookmark),
-                ("headshot".to_string(), GameEventAction::Clip),
-                ("death".to_string(), GameEventAction::Bookmark),
-                ("downed".to_string(), GameEventAction::Off),
+                ("kill".to_string(), GameEventAction::Clip),
+                ("death".to_string(), GameEventAction::Clip),
             ]),
             custom_default: GameEventAction::Bookmark,
             clip_delay_secs: 4,
-            max_event_clips_per_hour: 20,
+            clip_cooldown_secs: 20,
+            max_event_clips_per_hour: 120,
             rename_clips: true,
-            add_tags: true,
+            add_tags: false,
+            play_sound: true,
             store_context_notes: true,
-            store_player_names: true,
+            store_player_names: false,
             toast_on_bookmark: false,
             server_filter: ServerFilterMode::AllowAll,
             servers: Vec::new(),
@@ -467,15 +469,42 @@ impl Default for GameEventSettings {
 
 impl GameEventSettings {
     pub fn action_for(&self, event: &str) -> GameEventAction {
-        self.rules.get(event).copied().unwrap_or(self.custom_default)
+        let key = match event {
+            "downed" => "death",
+            "headshot" => "kill",
+            other => other,
+        };
+        self.rules
+            .get(key)
+            .copied()
+            .unwrap_or(self.custom_default)
     }
 
-    /// Matches a server by endpoint first, then by name (case-insensitive).
+    /// Matches a server by endpoint first, then by name (case-insensitive),
+    /// including combined `"Name (endpoint)"` entries stored by the UI.
     pub fn server_allowed(&self, name: &str, endpoint: &str) -> bool {
         let listed = self.servers.iter().map(|s| s.trim()).any(|s| {
-            !s.is_empty()
-                && ((!endpoint.is_empty() && s.eq_ignore_ascii_case(endpoint))
-                    || (!name.is_empty() && s.eq_ignore_ascii_case(name)))
+            if s.is_empty() {
+                return false;
+            }
+            if (!endpoint.is_empty() && s.eq_ignore_ascii_case(endpoint))
+                || (!name.is_empty() && s.eq_ignore_ascii_case(name))
+            {
+                return true;
+            }
+            if let Some(open) = s.rfind('(') {
+                if s.ends_with(')') {
+                    let stored_name = s[..open].trim();
+                    let stored_end = s[open + 1..s.len() - 1].trim();
+                    return (!endpoint.is_empty()
+                        && !stored_end.is_empty()
+                        && stored_end.eq_ignore_ascii_case(endpoint))
+                        || (!name.is_empty()
+                            && !stored_name.is_empty()
+                            && stored_name.eq_ignore_ascii_case(name));
+                }
+            }
+            false
         });
         match self.server_filter {
             ServerFilterMode::AllowAll => true,
@@ -564,10 +593,27 @@ impl AppConfig {
         }
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("failed reading config at {}", path.display()))?;
-        let mut cfg: Self = serde_json::from_str(&raw)
-            .with_context(|| format!("failed parsing config at {}", path.display()))?;
+        let mut cfg: Self = match serde_json::from_str(&raw) {
+            Ok(c) => c,
+            Err(e) => {
+                // Back up the corrupted config and recover with defaults instead of locking the user out.
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let backup = path.with_file_name(format!("config.json.corrupt-{stamp}"));
+                let _ = fs::rename(&path, &backup);
+                eprintln!(
+                    "Clippy config at {} was unreadable ({e}); backed up to {} and reset to defaults",
+                    path.display(),
+                    backup.display()
+                );
+                let fallback = Self::default();
+                let _ = fallback.save();
+                return Ok(fallback);
+            }
+        };
         if !cfg.capture.capture_mode_migrated {
-            cfg.capture.capture_mode = CaptureMode::PrimaryMonitor;
             cfg.capture.capture_mode_migrated = true;
             let _ = cfg.save();
         }
@@ -580,8 +626,20 @@ impl AppConfig {
             fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(&path, json)
-            .with_context(|| format!("failed writing config to {}", path.display()))?;
+        let tmp = path.with_file_name(format!("config.json.tmp-{}", std::process::id()));
+        {
+            use std::io::Write;
+            let mut f = fs::File::create(&tmp)
+                .with_context(|| format!("failed creating temp config at {}", tmp.display()))?;
+            f.write_all(json.as_bytes())?;
+            let _ = f.sync_all();
+        }
+        if fs::rename(&tmp, &path).is_err() {
+            // Fallback on Windows if target exists and MoveFileEx semantics block rename.
+            let _ = fs::copy(&tmp, &path)
+                .with_context(|| format!("failed writing config to {}", path.display()))?;
+            let _ = fs::remove_file(&tmp);
+        }
         Ok(())
     }
 
@@ -868,7 +926,7 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&ev).unwrap()).unwrap();
         assert_eq!(back, ev);
         assert_eq!(back.action_for("heist:complete"), GameEventAction::Clip);
-        assert_eq!(back.action_for("downed"), GameEventAction::Off);
+        assert_eq!(back.action_for("downed"), GameEventAction::Clip);
         assert_eq!(back.action_for("unknown"), GameEventAction::Off);
     }
 

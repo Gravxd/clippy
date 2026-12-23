@@ -14,8 +14,39 @@ export interface ReleaseNotes {
 
 export const CHANGELOG: ReleaseNotes[] = [
   {
-    version: "0.1.13",
+    version: "0.1.14",
     date: "Latest",
+    headline: "FiveM Game Events (Beta), Native Rust Voice Engine, Updater & Reliability Hardening",
+    changes: [
+      {
+        kind: "added",
+        text: "FiveM Game Events (Beta): opt-in automatic clipping (or timeline bookmarks during Full Session Recording) for kills and deaths on servers running Clippy's open-source clippy_fivem resource. Includes violet Game Event cards & Library filter, searchable event metadata (weapon, server ID, location, job/org), toggleable event sound, configurable clip cooldown, 1-click Blocked Servers, Setup Wizard opt-in, and downloadable clippy_fivem.zip for server owners.",
+      },
+      {
+        kind: "improved",
+        text: "Replaced the hidden PowerShell speech helper with a direct native Rust Win32 SAPI 5 engine (zero background PowerShell child processes, lower idle RAM, and cleaner antivirus compatibility) and replaced PowerShell in Whisper downloads with System32 curl/tar.",
+      },
+      {
+        kind: "improved",
+        text: "Fresh installs now default Capture Source to Game Window (keeping Discord, desktop, and notifications private when Alt+Tabbed) and default the Save Clip keybind to F12. Existing users keep their chosen settings.",
+      },
+      {
+        kind: "improved",
+        text: "Installed Games now caches across Settings visits for instant 0 ms reopening, remembers failed cover lookups for the session, and tightens FiveM registry detection so third-party utilities aren't listed as games.",
+      },
+      {
+        kind: "fixed",
+        text: "Auto-updater reliability fixes: removed the 12 s whole-download timeout that broke updates on connections under ~43 Mbps, wrote a UTF-8 BOM + try/finally relaunch so non-ASCII Windows usernames update cleanly, and authenticated daemon shutdown so recordings finish flushing before replacing binaries.",
+      },
+      {
+        kind: "fixed",
+        text: "Data-loss and crash-safety fixes across exports, disk session muxing, config saves, Video Editor autosave races, and GPU/COM resource cleanup, plus FiveM Discord Rich Presence now displays the official FiveM icon instead of GTA V.",
+      },
+    ],
+  },
+  {
+    version: "0.1.13",
+    date: "Previous",
     headline: "Video Editor Studio, Instant Saving-to-Saved Notification, Single-File Full Sessions & Whisper Voice Verification",
     changes: [
       {

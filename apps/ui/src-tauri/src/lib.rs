@@ -133,7 +133,18 @@ fn sync_windows_startup(_enabled: bool) {}
 #[tauri::command]
 async fn save_config(mut config: AppConfig) -> Result<AppConfig, String> {
     config.capture.capture_mode_migrated = true;
-    config.ensure_dirs().map_err(|e| e.to_string())?;
+    let prev_dir = AppConfig::load_or_default()
+        .ok()
+        .map(|c| c.storage.clips_dir);
+    let _ = std::fs::create_dir_all(AppConfig::app_data_dir());
+    let _ = std::fs::create_dir_all(AppConfig::cache_dir());
+    // Only fail the whole save on clips_dir creation if the user actually changed the folder.
+    if prev_dir.as_ref() != Some(&config.storage.clips_dir) {
+        std::fs::create_dir_all(&config.storage.clips_dir)
+            .map_err(|e| format!("Could not access clip folder: {e}"))?;
+    } else {
+        let _ = std::fs::create_dir_all(&config.storage.clips_dir);
+    }
     config.save().map_err(|e| e.to_string())?;
     sync_windows_startup(config.launch_on_startup);
     // Notify running daemon to hot-reload settings & keybinds
@@ -280,11 +291,16 @@ fn normalize_cover_slug(name: &str) -> String {
         .collect()
 }
 
+static FAILED_COVER_SLUGS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
 async fn hydrate_missing_game_covers(games: &mut [InstalledGame]) {
     let cache_dir = AppConfig::cache_dir().join("game-covers");
     let _ = std::fs::create_dir_all(&cache_dir);
+    let failed_cache = FAILED_COVER_SLUGS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-    let mut to_fetch: Vec<(usize, PathBuf, String)> = Vec::new();
+    let mut to_fetch: Vec<(usize, String, PathBuf, String)> = Vec::new();
     for (idx, g) in games.iter_mut().enumerate() {
         if g.cover_path.is_some() {
             continue;
@@ -298,11 +314,18 @@ async fn hydrate_missing_game_covers(games: &mut [InstalledGame]) {
             g.cover_path = Some(cached.to_string_lossy().to_string());
             continue;
         }
+        if failed_cache
+            .lock()
+            .map(|set| set.contains(&slug))
+            .unwrap_or(false)
+        {
+            continue;
+        }
         if let Some((_, appid)) = KNOWN_STEAM_COVER_IDS.iter().find(|(k, _)| *k == slug) {
             let url = format!(
                 "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{appid}/header.jpg"
             );
-            to_fetch.push((idx, cached, url));
+            to_fetch.push((idx, slug, cached, url));
         }
     }
 
@@ -312,18 +335,20 @@ async fn hydrate_missing_game_covers(games: &mut [InstalledGame]) {
 
     let Ok(client) = reqwest::Client::builder()
         .user_agent("Clippy")
-        .timeout(std::time::Duration::from_secs(4))
+        .timeout(std::time::Duration::from_secs(2))
         .build()
     else {
         return;
     };
 
-    let futs = to_fetch.into_iter().map(|(idx, dest, url)| {
+    let futs = to_fetch.into_iter().map(|(idx, slug, dest, url)| {
         let client = client.clone();
         async move {
-            let resp = client.get(&url).send().await.ok()?;
+            let Some(resp) = client.get(&url).send().await.ok() else {
+                return (idx, slug, None);
+            };
             if !resp.status().is_success() {
-                return None;
+                return (idx, slug, None);
             }
             let is_image = resp
                 .headers()
@@ -332,19 +357,27 @@ async fn hydrate_missing_game_covers(games: &mut [InstalledGame]) {
                 .map(|ct| ct.starts_with("image/"))
                 .unwrap_or(false);
             if !is_image {
-                return None;
+                return (idx, slug, None);
             }
-            let bytes = resp.bytes().await.ok()?;
+            let Some(bytes) = resp.bytes().await.ok() else {
+                return (idx, slug, None);
+            };
             if bytes.is_empty() || bytes.len() > 4 * 1024 * 1024 {
-                return None;
+                return (idx, slug, None);
             }
-            std::fs::write(&dest, &bytes).ok()?;
-            Some((idx, dest.to_string_lossy().to_string()))
+            if std::fs::write(&dest, &bytes).is_err() {
+                return (idx, slug, None);
+            }
+            (idx, slug, Some(dest.to_string_lossy().to_string()))
         }
     });
 
-    for res in futures_util::future::join_all(futs).await.into_iter().flatten() {
-        games[res.0].cover_path = Some(res.1);
+    for (idx, slug, path) in futures_util::future::join_all(futs).await {
+        if let Some(p) = path {
+            games[idx].cover_path = Some(p);
+        } else if let Ok(mut set) = failed_cache.lock() {
+            set.insert(slug);
+        }
     }
 }
 
@@ -870,9 +903,16 @@ fn export_project_edl(
     project: clippy_core::ProjectRecord,
     output_path: String,
 ) -> Result<String, String> {
-    let p = PathBuf::from(&output_path);
+    let mut p = PathBuf::from(&output_path);
+    if !p
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("edl"))
+    {
+        p.set_extension("edl");
+    }
     clippy_core::project::export_project_edl(&project, &p).map_err(|e| e.to_string())?;
-    Ok(output_path)
+    Ok(p.to_string_lossy().to_string())
 }
 
 #[tauri::command]

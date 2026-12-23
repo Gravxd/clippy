@@ -33,6 +33,7 @@ pub struct CaptureSessionHandle {
     pub output_height: u32,
     pub telemetry: Arc<CaptureTelemetry>,
     stop: Arc<AtomicBool>,
+    frame_wake_tx: Sender<()>,
     screenshot_req_tx: Sender<Sender<Result<CapturedFrameRgba>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -41,8 +42,9 @@ impl CaptureSessionHandle {
     pub fn grab_screenshot(&self) -> Result<CapturedFrameRgba> {
         let (reply_tx, reply_rx) = bounded(1);
         self.screenshot_req_tx
-            .send(reply_tx)
-            .map_err(|_| anyhow!("capture thread not accepting screenshot requests"))?;
+            .try_send(reply_tx)
+            .map_err(|_| anyhow!("capture thread busy or not accepting screenshot requests"))?;
+        let _ = self.frame_wake_tx.try_send(());
         reply_rx
             .recv_timeout(Duration::from_secs(2))
             .map_err(|_| anyhow!("timed out capturing screenshot frame"))?
@@ -54,6 +56,7 @@ impl CaptureSessionHandle {
 
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        let _ = self.frame_wake_tx.try_send(());
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -273,9 +276,10 @@ pub fn start_wgc_capture(
     let telemetry_clone = telemetry.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = stop.clone();
+    let (frame_wake_tx, frame_wake_rx) = bounded::<()>(1);
+    let frame_wake_tx_handle = frame_wake_tx.clone();
 
     let thread = std::thread::spawn(move || {
-        let (frame_wake_tx, frame_wake_rx) = bounded::<()>(1);
         let init_res = (|| -> Result<(
             ID3D11Device,
             ID3D11DeviceContext,
@@ -510,13 +514,21 @@ pub fn start_wgc_capture(
             out_h,
         ) = match init_res {
             Ok(tuple) => {
-                let _ = ready_tx.send(Ok((
-                    tuple.12.name().to_string(),
-                    tuple.12.codec(),
-                    tuple.13.is_some(),
-                    tuple.19,
-                    tuple.20,
-                )));
+                if stop_clone.load(Ordering::Relaxed)
+                    || ready_tx
+                        .send(Ok((
+                            tuple.12.name().to_string(),
+                            tuple.12.codec(),
+                            tuple.13.is_some(),
+                            tuple.19,
+                            tuple.20,
+                        )))
+                        .is_err()
+                {
+                    let _ = tuple.4.Close();
+                    let _ = tuple.3.Close();
+                    return;
+                }
                 tuple
             }
             Err(e) => {
@@ -722,7 +734,20 @@ pub fn start_wgc_capture(
                 }
             }
 
-            if !paused.load(Ordering::Relaxed) && !resized_this_tick {
+            if paused.load(Ordering::Relaxed) || resized_this_tick || last_tex.is_none() {
+                while let Ok(reply_tx) = screenshot_req_rx.try_recv() {
+                    let _ = reply_tx.send(Err(anyhow!(
+                        "capture is paused or no frame is ready yet"
+                    )));
+                }
+            }
+
+            let now_tick = Instant::now();
+            let due_for_encode = now_tick >= next_tick;
+            if !paused.load(Ordering::Relaxed)
+                && !resized_this_tick
+                && (due_for_encode || !screenshot_req_rx.is_empty())
+            {
                 if let Some((raw_tex, cw, ch)) = &last_tex {
                     // When capturing an HDR display (FP16 scRGB), run GPU HLSL tone-mapping into BGRA8 first
                     let src_tex: ID3D11Texture2D = if let Some(ref mut tm) = tone_mapper {
@@ -817,6 +842,10 @@ pub fn start_wgc_capture(
                         let _ = reply_tx.send(shot_res);
                     }
 
+                    if !due_for_encode {
+                        continue;
+                    }
+
                     unsafe {
                         let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                             FourCC: 0,
@@ -874,7 +903,7 @@ pub fn start_wgc_capture(
                                     Some(&dst_rect),
                                 );
 
-                                let streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+                                let [mut stream] = [D3D11_VIDEO_PROCESSOR_STREAM {
                                     Enable: true.into(),
                                     pInputSurface: std::mem::ManuallyDrop::new(Some(in_view)),
                                     ..Default::default()
@@ -884,12 +913,9 @@ pub fn start_wgc_capture(
                                     &vp,
                                     &out_view,
                                     0,
-                                    &streams,
+                                    std::slice::from_ref(&stream),
                                 );
-                                let _ = std::mem::ManuallyDrop::into_inner(
-                                    std::ptr::read(&streams[0].pInputSurface),
-                                );
-                                std::mem::forget(streams);
+                                std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
 
                                 if blt_res.is_ok() {
                                     context.Flush();
@@ -962,6 +988,15 @@ pub fn start_wgc_capture(
                                     }
                                 }
                             }
+                        } else {
+                            consecutive_errors += 1;
+                            telemetry_clone
+                                .dropped_frames
+                                .fetch_add(1, Ordering::Relaxed);
+                            if consecutive_errors >= 5 || device.GetDeviceRemovedReason().is_err() {
+                                warn!("CreateVideoProcessorInputView failed repeatedly — requesting restart");
+                                telemetry_clone.needs_restart.store(true, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
@@ -971,30 +1006,44 @@ pub fn start_wgc_capture(
                 break;
             }
 
-            next_tick += frame_interval;
             let now = Instant::now();
-            if next_tick > now {
-                // Wake promptly on FrameArrived or wait until next target frame interval
-                let wait = next_tick - now;
-                let _ = frame_wake_rx.recv_timeout(wait);
-            } else {
+            if due_for_encode {
                 if now.duration_since(next_tick) > frame_interval {
                     telemetry_clone
                         .dropped_frames
                         .fetch_add(1, Ordering::Relaxed);
+                    next_tick = now + frame_interval;
+                } else {
+                    next_tick = (next_tick + frame_interval).min(now + frame_interval);
                 }
-                next_tick = now;
+            }
+            if next_tick > now {
+                // Cap wait so stop() and pause state transitions stay responsive even if frames stop.
+                let wait = (next_tick - now).min(Duration::from_millis(100));
+                let _ = frame_wake_rx.recv_timeout(wait);
             }
         }
 
+        while let Ok(reply_tx) = screenshot_req_rx.try_recv() {
+            let _ = reply_tx.send(Err(anyhow!("capture stopped")));
+        }
         let _ = session.Close();
         let _ = frame_pool.Close();
         info!("WGC capture stopped cleanly");
     });
 
-    let (encoder_name, actual_codec, hdr_active, output_width, output_height) = ready_rx
+    let init_ok = ready_rx
         .recv_timeout(Duration::from_secs(5))
-        .map_err(|_| anyhow!("WGC capture initialization timed out"))??;
+        .map_err(|_| anyhow!("WGC capture initialization timed out"))
+        .and_then(|res| res);
+    let (encoder_name, actual_codec, hdr_active, output_width, output_height) = match init_ok {
+        Ok(v) => v,
+        Err(e) => {
+            stop.store(true, Ordering::Relaxed);
+            let _ = frame_wake_tx_handle.try_send(());
+            return Err(e);
+        }
+    };
 
     Ok(CaptureSessionHandle {
         encoder_name,
@@ -1004,6 +1053,7 @@ pub fn start_wgc_capture(
         output_height,
         telemetry,
         stop,
+        frame_wake_tx: frame_wake_tx_handle,
         screenshot_req_tx,
         thread: Some(thread),
     })

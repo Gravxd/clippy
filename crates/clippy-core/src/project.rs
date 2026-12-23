@@ -1135,11 +1135,43 @@ pub fn render_project_with_progress(
         if let Some(parent) = custom.parent() {
             fs::create_dir_all(parent)?;
         }
+        let norm = |p: &Path| -> String {
+            fs::canonicalize(p)
+                .unwrap_or_else(|_| p.to_path_buf())
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase()
+        };
+        let out_norm = norm(custom);
+        let collides_input = doc
+            .clips
+            .iter()
+            .map(|c| Path::new(&c.file_path))
+            .chain(doc.audio_clips.iter().map(|a| Path::new(&a.file_path)))
+            .chain(
+                doc.overlays
+                    .iter()
+                    .filter_map(|o| o.image_path.as_deref().map(Path::new)),
+            )
+            .any(|p| norm(p) == out_norm);
+        if collides_input {
+            bail!("Choose a different filename or folder so a source clip isn't overwritten.");
+        }
         custom.clone()
     } else {
         fs::create_dir_all(output_dir)?;
         unique_export_path(output_dir, stem, "edit", "mp4")
     };
+
+    // Render into a sibling temp file first so failed or cancelled renders never clobber an existing file.
+    let tmp_out_path = out_path.with_file_name(format!(
+        ".{}.clippy-tmp-{}.mp4",
+        out_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("export"),
+        uuid::Uuid::new_v4().simple()
+    ));
 
     let primary = preferred_video_encoder();
     let encoders = if primary == VideoEncoder::X264 {
@@ -1166,29 +1198,45 @@ pub fn render_project_with_progress(
             .map(String::from),
         );
 
-        match run_ffmpeg_monitored(&ffmpeg, &args, &out_path, total_dur, cancel, &mut on_progress) {
+        match run_ffmpeg_monitored(
+            &ffmpeg,
+            &args,
+            &tmp_out_path,
+            total_dur,
+            cancel,
+            &mut on_progress,
+        ) {
             Ok((true, false, _)) => {
                 rendered = true;
                 break;
             }
             Ok((_, true, _)) => {
-                let _ = fs::remove_file(&out_path);
+                let _ = fs::remove_file(&tmp_out_path);
                 bail!("Export cancelled");
             }
             Ok((false, false, stderr)) => {
-                let _ = fs::remove_file(&out_path);
+                let _ = fs::remove_file(&tmp_out_path);
                 last_err = stderr.trim().to_string();
             }
             Err(e) => {
-                let _ = fs::remove_file(&out_path);
+                let _ = fs::remove_file(&tmp_out_path);
                 last_err = format!("{e:#}");
             }
         }
     }
 
     if !rendered {
+        let _ = fs::remove_file(&tmp_out_path);
         bail!("Video export failed: {last_err}");
     }
+
+    if out_path.exists() {
+        let _ = fs::remove_file(&out_path);
+    }
+    fs::rename(&tmp_out_path, &out_path).with_context(|| {
+        let _ = fs::remove_file(&tmp_out_path);
+        format!("failed finalizing export at {}", out_path.display())
+    })?;
 
     let size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
     let copied = if options.copy_to_clipboard {

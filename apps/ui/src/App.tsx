@@ -595,7 +595,15 @@ export function App() {
           />
         )}
         {!selectedClip && activeTab === "plugins" && (
-          <PluginsView onNotify={notify} />
+          <PluginsView
+            gameEventsEnabled={config.game_events?.enabled ?? false}
+            onOpenGameEventsSettings={() => {
+              setSettingsSection("games");
+              setSettingsTab("events");
+              setActiveTab("settings");
+            }}
+            onNotify={notify}
+          />
         )}
         {!selectedClip && activeTab === "settings" && (
           <SettingsView
@@ -806,15 +814,23 @@ export function App() {
           if (!pendingDelete) return;
           const target = pendingDelete;
           setPendingDelete(null);
-          if (selectedClip?.id === target.id) {
-            const fallbackNext = nextEditorClip ?? prevEditorClip ?? null;
-            setEditorDirty(false);
-            setSelectedClip(fallbackNext);
-            if (!fallbackNext) setEditorMode(false);
+          try {
+            const deleted = await api.deleteClip(target.id);
+            if (!deleted) {
+              notify("Could not delete clip file (it may be open in another app)");
+              return;
+            }
+            if (selectedClip?.id === target.id) {
+              const fallbackNext = nextEditorClip ?? prevEditorClip ?? null;
+              setEditorDirty(false);
+              setSelectedClip(fallbackNext);
+              if (!fallbackNext) setEditorMode(false);
+            }
+            refreshClips();
+            notify("Clip deleted");
+          } catch (e) {
+            notify(`Delete failed: ${String(e)}`);
           }
-          await api.deleteClip(target.id);
-          refreshClips();
-          notify("Clip deleted");
         }}
       />
 
@@ -832,9 +848,13 @@ export function App() {
           if (!pendingDeleteShot) return;
           const target = pendingDeleteShot;
           setPendingDeleteShot(null);
-          await api.deleteScreenshot(target.id);
-          refreshClips();
-          notify("Screenshot deleted");
+          try {
+            await api.deleteScreenshot(target.id);
+            refreshClips();
+            notify("Screenshot deleted");
+          } catch (e) {
+            notify(`Delete failed: ${String(e)}`);
+          }
         }}
       />
 
@@ -945,7 +965,7 @@ export function App() {
 
       <ChangelogModal
         open={changelogOpen && !showWizard}
-        currentVersion={appVersion || "0.1.12"}
+        currentVersion={appVersion || "0.1.14"}
         previousVersion={previousVersion}
         onClose={() => setChangelogOpen(false)}
       />
@@ -956,7 +976,7 @@ export function App() {
         onClose={() => setHelpOpen(false)}
         onNotify={notify}
         onOpenSettings={(section, tab) => {
-          if (selectedClip && editorDirty) {
+          if ((selectedClip || activeTab === "clippycut") && editorDirty) {
             setPendingNav({ type: "tab", tab: "settings" });
             return;
           }

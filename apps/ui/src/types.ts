@@ -117,9 +117,11 @@ export interface GameEventSettings {
   rules: Record<string, GameEventAction>;
   custom_default: GameEventAction;
   clip_delay_secs: number;
+  clip_cooldown_secs?: number;
   max_event_clips_per_hour: number;
   rename_clips: boolean;
   add_tags: boolean;
+  play_sound?: boolean;
   store_context_notes: boolean;
   store_player_names: boolean;
   toast_on_bookmark: boolean;
@@ -284,7 +286,7 @@ export interface ClipRecord {
   fps: number;
   codec: string;
   favorite: boolean;
-  clip_type?: "clip" | "recording" | "montage";
+  clip_type?: "clip" | "recording" | "montage" | "event";
   tags: string[];
   tracks: AudioTrackMeta[];
   edits: ClipEdits;

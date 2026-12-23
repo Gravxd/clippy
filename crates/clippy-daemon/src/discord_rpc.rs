@@ -24,8 +24,8 @@ const KNOWN_DISCORD_GAMES: &[(&str, &str)] = &[
     ("cs2.exe", "1158877933042143272"),
     ("gta5.exe", "1402418714716143646"),
     ("gta5_enhanced.exe", "1402418714716143646"),
-    ("fivem.exe", "1402418714716143646"),
-    ("fivem_gtaprocess.exe", "1402418714716143646"),
+    ("fivem.exe", "382624125287399424"),
+    ("fivem_gtaprocess.exe", "382624125287399424"),
     ("fortniteclient-win64-shipping.exe", "1402418703554842694"),
     ("leagueclientux.exe", "1402418696126992445"),
     ("league of legends.exe", "1402418696126992445"),
@@ -159,8 +159,14 @@ fn cache_path(name: &str) -> PathBuf {
     dir.join(name)
 }
 
+fn system32_curl() -> PathBuf {
+    std::env::var("SYSTEMROOT")
+        .map(|r| PathBuf::from(r).join("System32").join("curl.exe"))
+        .unwrap_or_else(|_| PathBuf::from("curl.exe"))
+}
+
 fn curl_get_json(url: &str, timeout_secs: u32) -> Option<String> {
-    let out = new_hidden_cmd("curl.exe")
+    let out = new_hidden_cmd(system32_curl())
         .args([
             "-fsSL",
             "--max-time",
@@ -279,15 +285,20 @@ impl ArtResolver {
     /// overwrites Discord's activity with a broken or generic placeholder).
     fn resolve_icon(&mut self, process_name: &str, game_name: &str) -> Option<String> {
         let exe_key = normalize_exe_key(process_name);
-        if let Some(entry) = self.cache.get(&exe_key) {
-            return entry.icon_url.clone();
-        }
 
         // 1. Instant built-in table check (zero bulk download needed)
-        let mut app_id = KNOWN_DISCORD_GAMES
+        let known_id = KNOWN_DISCORD_GAMES
             .iter()
             .find(|(k, _)| *k == exe_key)
             .map(|(_, id)| (*id).to_string());
+
+        if let Some(entry) = self.cache.get(&exe_key) {
+            if known_id.as_deref().is_none_or(|id| entry.app_id == id) {
+                return entry.icon_url.clone();
+            }
+        }
+
+        let mut app_id = known_id;
 
         // 2. Fallback to cached Discord detectable-games index (25,000+ games)
         if app_id.is_none() {
@@ -306,14 +317,16 @@ impl ArtResolver {
         };
 
         let icon_url = fetch_discord_icon_url(&found_id);
-        self.cache.insert(
-            exe_key,
-            CachedGameArt {
-                app_id: found_id,
-                icon_url: icon_url.clone(),
-            },
-        );
-        self.save();
+        if icon_url.is_some() {
+            self.cache.insert(
+                exe_key,
+                CachedGameArt {
+                    app_id: found_id,
+                    icon_url: icon_url.clone(),
+                },
+            );
+            self.save();
+        }
         icon_url
     }
 }
@@ -407,6 +420,7 @@ fn rpc_worker(rx: Receiver<RpcMsg>) {
     let mut session_start_unix: u64 = now_unix();
     let mut last_pid: u32 = std::process::id();
     let mut active_sent = false;
+    let mut last_heartbeat = std::time::Instant::now();
 
     loop {
         let mut is_heartbeat = false;
@@ -420,11 +434,21 @@ fn rpc_worker(rx: Receiver<RpcMsg>) {
             Ok(RpcMsg::Update(next)) => {
                 let changed = next != desired;
                 desired = next;
-                changed
+                if changed {
+                    true
+                } else if last_heartbeat.elapsed() >= Duration::from_secs(5) {
+                    is_heartbeat = true;
+                    desired.enabled
+                        && !desired.paused
+                        && is_real_game(
+                            desired.game_name.as_deref(),
+                            desired.process_name.as_deref(),
+                        )
+                } else {
+                    false
+                }
             }
             Err(RecvTimeoutError::Timeout) => {
-                // Periodically probe the pipe (detects Discord restarts!) or reconnect
-                // if Discord was launched after the game started.
                 is_heartbeat = true;
                 desired.enabled
                     && !desired.paused
@@ -435,6 +459,7 @@ fn rpc_worker(rx: Receiver<RpcMsg>) {
         if !should_apply {
             continue;
         }
+        last_heartbeat = std::time::Instant::now();
 
         let want_active = desired.enabled
             && !desired.paused
@@ -453,6 +478,14 @@ fn rpc_worker(rx: Receiver<RpcMsg>) {
             continue;
         }
 
+        // Only connect & query discord.com once a local Discord IPC pipe actually exists.
+        if pipe.is_none() {
+            pipe = DiscordPipe::connect(DISCORD_APP_ID);
+        }
+        let Some(p) = pipe.as_mut() else {
+            continue;
+        };
+
         let game_name = desired.game_name.as_deref().unwrap_or("");
         let proc_name = desired.process_name.as_deref().unwrap_or("");
         let game_key = normalize_exe_key(proc_name);
@@ -463,8 +496,8 @@ fn rpc_worker(rx: Receiver<RpcMsg>) {
         let Some(game_icon_url) = resolver.resolve_icon(proc_name, game_name) else {
             debug!("skipping Discord Rich Presence for {game_name} ({proc_name}) — no verified game art");
             if active_sent {
-                if let Some(p) = pipe.as_mut() {
-                    let _ = p.set_activity(last_pid, None);
+                if p.set_activity(last_pid, None).is_err() {
+                    pipe = None;
                 }
                 active_sent = false;
             }
@@ -475,13 +508,6 @@ fn rpc_worker(rx: Receiver<RpcMsg>) {
             session_game_key = Some(game_key);
             session_start_unix = now_unix();
         }
-
-        if pipe.is_none() {
-            pipe = DiscordPipe::connect(DISCORD_APP_ID);
-        }
-        let Some(p) = pipe.as_mut() else {
-            continue;
-        };
 
         // status_display_type = 2 displays `details` (the actual game name) in Discord's
         // member list instead of "Clippy", while the profile card shows official game art,
@@ -546,5 +572,9 @@ mod tests {
         assert_eq!(normalize_exe_key("C:\\Games\\RocketLeague.exe"), "rocketleague.exe");
         assert!(!is_real_game(Some("Desktop"), Some("desktop")));
         assert!(is_real_game(Some("Rocket League"), Some("RocketLeague.exe")));
+        let fivem_id = KNOWN_DISCORD_GAMES.iter().find(|(k, _)| *k == "fivem_gtaprocess.exe").map(|(_, id)| *id);
+        let gta_id = KNOWN_DISCORD_GAMES.iter().find(|(k, _)| *k == "gta5.exe").map(|(_, id)| *id);
+        assert_eq!(fivem_id, Some("382624125287399424"));
+        assert_ne!(fivem_id, gta_id);
     }
 }

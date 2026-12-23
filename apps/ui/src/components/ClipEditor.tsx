@@ -35,6 +35,7 @@ import {
   Volume2,
   VolumeX,
   X,
+  Zap,
 } from "lucide-react";
 import type {
   AspectRatio,
@@ -51,7 +52,7 @@ import type {
   SubtitleStyle,
   SubtitleWord,
 } from "../types";
-import { api, formatBytes, formatDuration } from "../api";
+import { api, formatBytes, formatDuration, formatEventSummary } from "../api";
 import { Select } from "./Select";
 import { ConfirmModal } from "./ConfirmModal";
 import { TimelineTrimmer } from "./TimelineTrimmer";
@@ -1104,7 +1105,6 @@ export function ClipEditor({
             : null,
       };
       await api.saveClipEdits(clip.id, payload);
-      setEdits(payload);
       setSavedSnapshot(
         serializeEditsState(
           payload,
@@ -1454,6 +1454,28 @@ export function ClipEditor({
               Recording
             </span>
           )}
+          {clip.clip_type === "event" && (
+            <span className="px-2.5 py-1 rounded-lg bg-violet-500/15 border border-violet-500/35 text-xs font-semibold text-violet-300 shrink-0 flex items-center gap-1.5">
+              <Zap className="w-3 h-3 fill-violet-400 text-violet-400 shrink-0" />
+              Game Event
+            </span>
+          )}
+          {clip.clip_type === "event" &&
+            (() => {
+              const summary = formatEventSummary(clip);
+              if (!summary) return null;
+              const allNotes = (clip.edits?.bookmark_entries ?? [])
+                .map((b) => b.note?.trim())
+                .filter((n): n is string => Boolean(n));
+              return (
+                <span
+                  title={allNotes.length > 1 ? allNotes.join("\n") : summary}
+                  className="px-2.5 py-1 rounded-lg bg-surface-2 border border-white/[0.08] text-xs text-zinc-300 truncate max-w-[26rem]"
+                >
+                  {summary}
+                </span>
+              );
+            })()}
         </div>
 
         <div className="flex items-center gap-2 shrink-0">

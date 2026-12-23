@@ -55,7 +55,7 @@ const TROUBLESHOOTING_FAQ: {
   {
     id: "hotkey",
     q: "Save Clip hotkey doesn't trigger in-game",
-    a: "Make sure a Save Clip key (like F8) is bound and the top bar says Clipping. If your game runs as Administrator, try running Clippy as Administrator too.",
+    a: "Make sure a Save Clip key (like F12) is bound and the top bar says Clipping. If your game runs as Administrator, try running Clippy as Administrator too.",
     actionLabel: "Open Keybinds",
     section: "hotkeys",
     tab: "shortcuts",

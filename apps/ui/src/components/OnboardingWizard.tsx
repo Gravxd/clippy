@@ -123,6 +123,7 @@ export function OnboardingWizard({
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [audioLevels, setAudioLevels] = useState<Record<string, number>>({});
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   // Live WASAPI mic & output meters during Step 3 so users can verify their mic before finishing
   useEffect(() => {
@@ -257,6 +258,7 @@ export function OnboardingWizard({
 
   const finishWizard = async () => {
     setSaving(true);
+    setSaveError(null);
     try {
       const next: AppConfig = { ...config, wizard_completed: true };
       const saved = await api.saveConfig(next);
@@ -273,6 +275,8 @@ export function OnboardingWizard({
         await new Promise((r) => setTimeout(r, 90));
       }
       onComplete(saved, readyStatus);
+    } catch (e) {
+      setSaveError(`Could not save setup settings: ${String(e)}`);
     } finally {
       setSaving(false);
     }
@@ -395,11 +399,14 @@ export function OnboardingWizard({
                   <Zap className="w-3.5 h-3.5" />
                   {saving
                     ? "Starting Clippy..."
-                    : "Quick Start (1080p · 60fps · F8)"}
+                    : "Quick Start (1080p · 60fps · F12)"}
                 </button>
                 <span className="text-[11px] text-zinc-400">
                   Uses Windows default audio and recommended settings — or click Continue below to customize.
                 </span>
+                {saveError && (
+                  <p className="text-xs text-rose-400 mt-1">{saveError}</p>
+                )}
               </div>
             </div>
           )}
@@ -719,6 +726,35 @@ export function OnboardingWizard({
                       },
                     }))
                   }
+                />
+              </div>
+
+              <div className="rounded-xl bg-surface-1 border border-zinc-800 px-4 py-3.5 flex items-center justify-between gap-4">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-semibold text-white">
+                      Allow FiveM Game Events (Optional)
+                    </span>
+                    <span className="px-1.5 py-0.2 rounded bg-amber-500/15 text-[9px] font-bold uppercase tracking-wide text-amber-300">
+                      Beta
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-zinc-400 mt-0.5">
+                    Currently FiveM only — lets servers running Clippy&apos;s resource auto-clip or bookmark kills &amp; deaths. Customize per-lobby preferences in-game with <span className="font-mono text-zinc-200">/clippy</span>.
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={config.game_events?.enabled ?? false}
+                  onChange={(enabled) =>
+                    setConfig((prev) => ({
+                      ...prev,
+                      game_events: {
+                        ...prev.game_events,
+                        enabled,
+                      },
+                    }))
+                  }
+                  ariaLabel="Allow FiveM Game Events"
                 />
               </div>
             </div>

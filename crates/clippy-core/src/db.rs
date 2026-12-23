@@ -153,7 +153,7 @@ pub struct ClippyDb {
     conn: Connection,
 }
 
-fn safe_remove_media_file(raw: &str, allowed_exts: &[&str]) {
+fn safe_remove_media_file(raw: &str, allowed_exts: &[&str]) -> bool {
     let p = Path::new(raw);
     let ext_ok = p
         .extension()
@@ -161,12 +161,13 @@ fn safe_remove_media_file(raw: &str, allowed_exts: &[&str]) {
         .map(|e| allowed_exts.iter().any(|a| e.eq_ignore_ascii_case(a)))
         .unwrap_or(false);
     if !ext_ok {
-        return;
+        return false;
     }
-    if let Ok(meta) = fs::symlink_metadata(p) {
-        if meta.file_type().is_file() {
-            let _ = fs::remove_file(p);
-        }
+    match fs::symlink_metadata(p) {
+        Ok(meta) if meta.file_type().is_file() => fs::remove_file(p).is_ok(),
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
     }
 }
 
@@ -342,12 +343,14 @@ impl ClippyDb {
         let Some(clip) = self.get_clip(id)? else {
             return Ok(false);
         };
+        if delete_file && !safe_remove_media_file(&clip.file_path, &["mp4", "mkv", "webm"]) {
+            return Ok(false);
+        }
         self.conn
             .execute("DELETE FROM clips WHERE id = ?1", params![id])?;
         if delete_file {
-            safe_remove_media_file(&clip.file_path, &["mp4", "mkv", "webm"]);
             if let Some(thumb) = clip.thumbnail_path {
-                safe_remove_media_file(&thumb, &["jpg", "jpeg", "png"]);
+                let _ = safe_remove_media_file(&thumb, &["jpg", "jpeg", "png"]);
             }
         }
         Ok(true)
@@ -355,6 +358,15 @@ impl ClippyDb {
 
     /// Removes oldest non-favorite clips until total clip size is under `max_bytes`.
     pub fn prune_to_limit(&self, max_bytes: u64) -> Result<usize> {
+        self.prune_to_limit_excluding(max_bytes, None)
+    }
+
+    /// Removes oldest non-favorite clips (never deleting `keep_id`) until total size is under `max_bytes`.
+    pub fn prune_to_limit_excluding(
+        &self,
+        max_bytes: u64,
+        keep_id: Option<&str>,
+    ) -> Result<usize> {
         let clips = self.list_clips()?;
         let mut total: u64 = clips.iter().map(|c| c.file_size_bytes).sum();
         if total <= max_bytes {
@@ -367,7 +379,7 @@ impl ClippyDb {
             if total <= max_bytes {
                 break;
             }
-            if clip.favorite {
+            if clip.favorite || keep_id == Some(clip.id.as_str()) {
                 continue;
             }
             if self.delete_clip(&clip.id, true)? {
@@ -609,19 +621,31 @@ impl ClippyDb {
                  FROM projects WHERE id = ?1",
                 params![id],
                 |row| {
-                    let doc_json: String = row.get(4)?;
-                    let document = serde_json::from_str(&doc_json).unwrap_or_default();
-                    Ok(crate::project::ProjectRecord {
-                        id: row.get(0)?,
-                        name: row.get(1)?,
-                        created_at: row.get(2)?,
-                        updated_at: row.get(3)?,
-                        document,
-                    })
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
                 },
             )
             .optional()?;
-        Ok(row)
+        match row {
+            Some((id, name, created_at, updated_at, doc_json)) => {
+                let document = serde_json::from_str(&doc_json).with_context(|| {
+                    format!("project '{name}' ({id}) contains corrupted document JSON")
+                })?;
+                Ok(Some(crate::project::ProjectRecord {
+                    id,
+                    name,
+                    created_at,
+                    updated_at,
+                    document,
+                }))
+            }
+            None => Ok(None),
+        }
     }
 
     pub fn save_project(&self, project: &crate::project::ProjectRecord) -> Result<()> {

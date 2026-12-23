@@ -26,10 +26,14 @@ jobs:
       - name: Resolve Release Version
         id: meta
         shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          $tag = "${{ inputs.tag }}"
-          if (-not $tag -and "${{ github.ref_type }}" -eq "tag") {
-            $tag = "${{ github.ref_name }}"
+          $tag = $env:INPUT_TAG
+          if (-not $tag -and $env:REF_TYPE -eq "tag") {
+            $tag = $env:REF_NAME
           }
           if (-not $tag) {
             $toml = Get-Content "Cargo.toml" -Raw
@@ -149,6 +153,9 @@ jobs:
           Compress-Archive -Path "release-stage\*" -DestinationPath $zipName -CompressionLevel Fastest -Force
           $hash = (Get-FileHash $zipName -Algorithm SHA256).Hash.ToLower()
 
+          # Package FiveM server resource zip (extracts directly to clippy_fivem/)
+          Compress-Archive -Path "plugins\fivem\clippy_fivem" -DestinationPath "clippy_fivem.zip" -CompressionLevel Optimal -Force
+
           $manifest = @{
             version = $ver
             notes   = "Clippy $tag"
@@ -166,11 +173,12 @@ jobs:
           $zip = "clippy-win64-$tag.zip"
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag "release-out/Clippy-Setup.exe" "$zip" "latest.json" --clobber
+            gh release upload $tag "release-out/Clippy-Setup.exe" "$zip" "clippy_fivem.zip" "latest.json" --clobber
           } else {
             gh release create $tag `
               "release-out/Clippy-Setup.exe" `
               "$zip" `
+              "clippy_fivem.zip" `
               "latest.json" `
               --target "${{ github.sha }}" `
               --title "$tag" `

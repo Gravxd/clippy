@@ -363,7 +363,7 @@ float4 ps_main(VSOut i) : SV_Target {
                     MaxDepth: 1.0,
                 };
                 context.RSSetViewports(Some(&[vp]));
-                context.OMSetRenderTargets(Some(&[self.out_rtv.clone()]), None);
+                context.OMSetRenderTargets(Some(std::slice::from_ref(&self.out_rtv)), None);
                 context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 context.VSSetShader(&self.vs, None);
                 context.PSSetShader(&self.ps, None);

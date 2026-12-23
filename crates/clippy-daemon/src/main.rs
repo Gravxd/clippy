@@ -35,12 +35,12 @@ use clippy_core::media::save_bgra_png;
 use crossbeam_channel::unbounded;
 use game_detect::{
     detect_best_game_target, find_comms_root_pid, find_root_pids_for_apps,
-    list_running_game_names, list_running_process_names,
+    is_window_visible_on_monitor, list_running_game_names, list_running_process_names,
 };
 use game_events::{
-    action_label, bookmark_note, clip_delay, clip_extras, is_cfx_nui_origin, is_fivem_game_process,
-    parse_event, record_status, status_shows_fivem, AcceptedGameEvent, EventLimiter,
-    PendingEventClip, MAX_BODY_BYTES,
+    action_label, bookmark_note, clip_cooldown, clip_delay, clip_extras, is_cfx_nui_origin,
+    is_fivem_game_process, parse_event, record_status, resolve_action, status_shows_fivem,
+    AcceptedGameEvent, EventLimiter, PendingEventClip, MAX_BODY_BYTES,
 };
 use gamepad::spawn_gamepad_thread;
 use hotkeys::{spawn_hotkey_thread, HotkeyAction};
@@ -62,6 +62,7 @@ struct SharedState {
     config: AppConfig,
     status: DaemonStatus,
     capture_telemetry: Option<Arc<CaptureTelemetry>>,
+    active_hwnd: Option<isize>,
     output_width: u32,
     output_height: u32,
     active_codec: Codec,
@@ -207,11 +208,33 @@ fn host_is_local(headers: &[Header]) -> bool {
         .all(|h| is_local_host(h.value.as_str()))
 }
 
-fn origin_header(headers: &[Header]) -> Option<&str> {
+fn header_value<'a>(headers: &'a [Header], name: &'static str) -> Option<&'a str> {
     headers
         .iter()
-        .find(|h| h.field.equiv("Origin"))
+        .find(|h| h.field.equiv(name))
         .map(|h| h.value.as_str().trim())
+}
+
+fn origin_header(headers: &[Header]) -> Option<&str> {
+    header_value(headers, "Origin")
+}
+
+/// FiveM's CEF NUI frames sometimes serialize cross-scheme POSTs to loopback as `Origin: null`.
+/// Only accept `Origin: null` when browser-protected headers prove the caller is FiveM CEF
+/// (regular websites in Chrome/Edge/Firefox cannot spoof `User-Agent` or `Referer`).
+fn is_fivem_cef_null_origin(headers: &[Header]) -> bool {
+    if let Some(referer) = header_value(headers, "Referer") {
+        let base = referer.split(['/', '?', '#']).take(3).collect::<Vec<_>>().join("/");
+        if is_cfx_nui_origin(&base) {
+            return true;
+        }
+    }
+    if let Some(ua) = header_value(headers, "User-Agent") {
+        if ua.contains("CitizenFX") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Browser content may only reach `/events/game`, and only from a FiveM NUI page.
@@ -222,7 +245,11 @@ fn ipc_gate(path: &str, headers: &[Header]) -> IpcGate {
     }
     let has_host = headers.iter().any(|h| h.field.equiv("Host"));
     match (path == GAME_EVENTS_PATH, origin_header(headers)) {
-        (true, Some(origin)) if has_host && is_cfx_nui_origin(origin) => {
+        (true, Some(origin))
+            if has_host
+                && (is_cfx_nui_origin(origin)
+                    || (origin == "null" && is_fivem_cef_null_origin(headers))) =>
+        {
             IpcGate::GameEvents(origin.to_string())
         }
         (false, None) => IpcGate::Local,
@@ -309,6 +336,7 @@ fn handle_game_event(
     origin: &str,
     gate: &mut GameEventGate,
     state: &Mutex<SharedState>,
+    buffer: &ReplayBuffer,
     ev_tx: &crossbeam_channel::Sender<AcceptedGameEvent>,
 ) {
     match req.method() {
@@ -317,12 +345,20 @@ fn handle_game_event(
         _ => return respond_game_event(req, origin, 405, r#"{"error":"method"}"#),
     }
 
-    let (settings, fivem_in_status, recording) = {
+    let long_recording = buffer.is_long_recording().is_some();
+    let (settings, fivem_in_status, recording, capture, capturing_window, active_hwnd) = {
         let s = state.lock();
+        let capturing_window =
+            matches!(s.status.capture_override, CaptureTargetOverride::Window { .. })
+                || (matches!(s.status.capture_override, CaptureTargetOverride::Auto)
+                    && s.config.capture.capture_mode == CaptureMode::ActiveGame);
         (
             s.config.game_events.clone(),
             status_shows_fivem(&s.status),
             s.status.capturing && !s.status.paused,
+            s.config.capture.clone(),
+            capturing_window,
+            s.active_hwnd,
         )
     };
     if !settings.enabled {
@@ -337,8 +373,14 @@ fn handle_game_event(
     if body.len() > MAX_BODY_BYTES {
         return respond_game_event(req, origin, 413, r#"{"error":"too_large"}"#);
     }
+    // An empty event doubles as the integration's connection check, so it learns what it can offer.
     let Some(ev) = parse_event(&body) else {
-        return respond_game_event(req, origin, 400, r#"{"error":"invalid"}"#);
+        let body = format!(
+            r#"{{"error":"invalid","actions":true,"full_session":{},"replay_secs":{}}}"#,
+            capture.full_session_recording || long_recording,
+            capture.replay_duration_secs
+        );
+        return respond_game_event(req, origin, 400, &body);
     };
 
     let now = Instant::now();
@@ -353,16 +395,30 @@ fn handle_game_event(
     }
 
     let mut action = if recording {
-        settings.action_for(&ev.event)
+        resolve_action(&ev, &settings, long_recording)
     } else {
         GameEventAction::Off
     };
+    // When capturing the full monitor (not directly the game window), skip auto-clips if the game
+    // window is minimized or covered by another app on the same monitor so desktop/Discord isn't
+    // clipped. Focusing another window on a second monitor still clips normally.
+    if action == GameEventAction::Clip
+        && !capturing_window
+        && !active_hwnd.is_some_and(is_window_visible_on_monitor)
+    {
+        info!(
+            "skipping game event '{}' clip: game window is minimized or covered on the captured monitor",
+            ev.event
+        );
+        action = GameEventAction::Off;
+    }
     let mut new_clip = false;
     if action == GameEventAction::Clip {
         match gate.limiter.clip(
             now,
             clip_delay(&settings),
-            settings.max_event_clips_per_hour,
+            clip_cooldown(&settings),
+            settings.max_event_clips_per_hour.clamp(1, 120),
         ) {
             Some(is_new) => new_clip = is_new,
             None => action = GameEventAction::Bookmark,
@@ -418,10 +474,20 @@ fn spawn_ipc_server(
             match ipc_gate(path, req.headers()) {
                 IpcGate::Local => {}
                 IpcGate::GameEvents(origin) => {
-                    handle_game_event(req, &origin, &mut game_gate, &state, &ev_tx);
+                    handle_game_event(req, &origin, &mut game_gate, &state, &buffer, &ev_tx);
                     continue;
                 }
                 IpcGate::Forbidden => {
+                    if path == GAME_EVENTS_PATH {
+                        let host = header_value(req.headers(), "Host");
+                        let origin = origin_header(req.headers());
+                        let referer = header_value(req.headers(), "Referer");
+                        let ua = header_value(req.headers(), "User-Agent");
+                        warn!(
+                            "rejected {GAME_EVENTS_PATH} request (method={}, host={host:?}, origin={origin:?}, referer={referer:?}, ua={ua:?})",
+                            req.method()
+                        );
+                    }
                     let _ = req.respond(Response::from_string("forbidden").with_status_code(403));
                     continue;
                 }
@@ -496,7 +562,13 @@ fn spawn_ipc_server(
 }
 
 /// Saves the replay buffer as a clip on a worker thread, with the usual chime and toast.
-fn save_replay_clip(shared: &Arc<Mutex<SharedState>>, buffer: &ReplayBuffer, extras: ClipExtras) {
+/// `max_secs` shortens it below the configured replay length.
+fn save_replay_clip(
+    shared: &Arc<Mutex<SharedState>>,
+    buffer: &ReplayBuffer,
+    extras: ClipExtras,
+    max_secs: Option<u32>,
+) {
     let (cfg, game, proc_name, w, h, active_codec) = {
         let s = shared.lock();
         (
@@ -515,6 +587,9 @@ fn save_replay_clip(shared: &Arc<Mutex<SharedState>>, buffer: &ReplayBuffer, ext
         )
     };
     let eff_cap = cfg.effective_capture_for_target(&proc_name, &game);
+    let target_dur = max_secs.map_or(eff_cap.replay_duration_secs, |s| {
+        s.min(eff_cap.replay_duration_secs)
+    });
     if !buffer.has_ready_clip() {
         warn!("SaveClip requested, but replay buffer has no keyframe yet");
         if cfg.capture.show_clip_notification {
@@ -529,7 +604,6 @@ fn save_replay_clip(shared: &Arc<Mutex<SharedState>>, buffer: &ReplayBuffer, ext
 
     // Launch the live-morphing toast immediately (~10ms from keypress) before PCM snapshot + FFmpeg muxing
     let toast = if cfg.capture.show_clip_notification {
-        let target_dur = eff_cap.replay_duration_secs;
         let initial_dur = if target_dur >= 60 && target_dur % 60 == 0 {
             format!("{}m", target_dur / 60)
         } else {
@@ -547,7 +621,7 @@ fn save_replay_clip(shared: &Arc<Mutex<SharedState>>, buffer: &ReplayBuffer, ext
     let buf_c = buffer.clone();
     let shared_c = shared.clone();
     std::thread::spawn(move || {
-        let Some(snapshot) = buf_c.snapshot(eff_cap.replay_duration_secs) else {
+        let Some(snapshot) = buf_c.snapshot(target_dur) else {
             if let Some(t) = toast {
                 t.finish_error(
                     "Replay Buffer Starting".to_string(),
@@ -576,7 +650,7 @@ fn save_replay_clip(shared: &Arc<Mutex<SharedState>>, buffer: &ReplayBuffer, ext
             h,
             eff_cap.fps,
             active_codec,
-            "clip",
+            extras.clip_type_override.as_deref().unwrap_or("clip"),
             &extras,
         ) {
             Ok(rec) => {
@@ -586,7 +660,7 @@ fn save_replay_clip(shared: &Arc<Mutex<SharedState>>, buffer: &ReplayBuffer, ext
                     s.status.last_clip_at = Some(rec.created_at);
                     s.status.last_error = None;
                 }
-                if cfg.capture.save_sound {
+                if extras.play_sound.unwrap_or(true) && cfg.capture.save_sound {
                     play_clip_saved_chime(
                         cfg.capture.save_sound_volume,
                         cfg.capture.save_sound_custom_path.as_deref(),
@@ -672,6 +746,7 @@ fn main() -> Result<()> {
             ..Default::default()
         },
         capture_telemetry: None,
+        active_hwnd: None,
         output_width: config.capture.resolution.dimensions().map(|d| d.0).unwrap_or(1920),
         output_height: config.capture.resolution.dimensions().map(|d| d.1).unwrap_or(1080),
         active_codec: config.capture.codec,
@@ -785,7 +860,7 @@ fn main() -> Result<()> {
                         continue;
                     }
                     last_save_clip = Instant::now();
-                    save_replay_clip(&shared, &buffer, ClipExtras::default());
+                    save_replay_clip(&shared, &buffer, ClipExtras::default(), None);
                 }
                 DaemonCommand::TakeScreenshot => {
                     if let Some(cap) = active_capture.as_ref() {
@@ -826,8 +901,10 @@ fn main() -> Result<()> {
                                         .chars()
                                         .map(|c| if c.is_alphanumeric() { c } else { '_' })
                                         .collect();
+                                    let shot_id = Uuid::new_v4().to_string();
+                                    let short_id = shot_id.split('-').next().unwrap_or("shot");
                                     let out_dir = cfg.screenshots_output_dir(&game);
-                                    let out_png = out_dir.join(format!("{safe}_{stamp}.png"));
+                                    let out_png = out_dir.join(format!("{safe}_{stamp}_{short_id}.png"));
                                     if let Err(e) =
                                         save_bgra_png(&out_png, frame.width, frame.height, &frame.bgra)
                                     {
@@ -837,7 +914,6 @@ fn main() -> Result<()> {
                                     let size = std::fs::metadata(&out_png)
                                         .map(|m| m.len())
                                         .unwrap_or(0);
-                                    let shot_id = Uuid::new_v4().to_string();
                                     let record = ScreenshotRecord {
                                         id: shot_id.clone(),
                                         title: format!("{game} — {}", now.format("%b %d %H:%M")),
@@ -1106,6 +1182,7 @@ fn main() -> Result<()> {
                                     &shared,
                                     &buffer,
                                     clip_extras(&prev.events, &settings.game_events),
+                                    prev.clip_secs(),
                                 );
                             }
                             pending_event_clip =
@@ -1129,7 +1206,12 @@ fn main() -> Result<()> {
         {
             if let Some(p) = pending_event_clip.take() {
                 let settings = shared.lock().config.game_events.clone();
-                save_replay_clip(&shared, &buffer, clip_extras(&p.events, &settings));
+                save_replay_clip(
+                    &shared,
+                    &buffer,
+                    clip_extras(&p.events, &settings),
+                    p.clip_secs(),
+                );
             }
         }
 
@@ -1170,6 +1252,7 @@ fn main() -> Result<()> {
             let excluded_pids = find_root_pids_for_apps(&cfg.audio.excluded_apps);
             let detected_game = detect_best_game_target(&cfg, current_sticky_game_hwnd);
             current_sticky_game_hwnd = detected_game.as_ref().map(|g| g.hwnd);
+            shared.lock().active_hwnd = current_sticky_game_hwnd;
 
             // Auto-revert Window override if the pinned window was closed
             #[cfg(windows)]
@@ -1699,7 +1782,7 @@ mod ipc_tests {
     #[test]
     fn blocks_browser_csrf_and_dns_rebinding_headers() {
         let local_host = header("Host", "127.0.0.1:47821");
-        assert_eq!(ipc_gate("/command", &[local_host.clone()]), IpcGate::Local);
+        assert_eq!(ipc_gate("/command", std::slice::from_ref(&local_host)), IpcGate::Local);
 
         let origin = header("Origin", "https://evil.example");
         assert_eq!(ipc_gate("/command", &[local_host, origin]), IpcGate::Forbidden);
@@ -1720,8 +1803,8 @@ mod ipc_tests {
             IpcGate::GameEvents("https://cfx-nui-clippy_fivem".into())
         );
 
-        assert_eq!(ipc_gate(GAME_EVENTS_PATH, &[host.clone()]), IpcGate::Forbidden);
-        assert_eq!(ipc_gate(GAME_EVENTS_PATH, &[cfx.clone()]), IpcGate::Forbidden);
+        assert_eq!(ipc_gate(GAME_EVENTS_PATH, std::slice::from_ref(&host)), IpcGate::Forbidden);
+        assert_eq!(ipc_gate(GAME_EVENTS_PATH, std::slice::from_ref(&cfx)), IpcGate::Forbidden);
         for bad in ["https://evil.example", "http://cfx-nui-x", "https://cfx-nui-x.evil.com", "null"] {
             assert_eq!(
                 ipc_gate(GAME_EVENTS_PATH, &[host.clone(), header("Origin", bad)]),
@@ -1729,6 +1812,21 @@ mod ipc_tests {
                 "{bad}"
             );
         }
+        let null_origin = header("Origin", "null");
+        let cfx_ua = header("User-Agent", "Mozilla/5.0 Chrome/103.0 CitizenFX/1");
+        let chrome_ua = header("User-Agent", "Mozilla/5.0 Chrome/130.0 Safari/537.36");
+        assert_eq!(
+            ipc_gate(GAME_EVENTS_PATH, &[host.clone(), null_origin.clone(), cfx_ua.clone()]),
+            IpcGate::GameEvents("null".into())
+        );
+        assert_eq!(
+            ipc_gate("/command", &[host.clone(), null_origin.clone(), cfx_ua]),
+            IpcGate::Forbidden
+        );
+        assert_eq!(
+            ipc_gate(GAME_EVENTS_PATH, &[host.clone(), null_origin, chrome_ua]),
+            IpcGate::Forbidden
+        );
         let rebind = header("Host", "evil.example:47821");
         assert_eq!(ipc_gate(GAME_EVENTS_PATH, &[rebind, cfx]), IpcGate::Forbidden);
     }

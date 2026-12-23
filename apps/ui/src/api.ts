@@ -348,3 +348,29 @@ export function clipHasSavedEdits(clip: ClipRecord): boolean {
   }
   return false;
 }
+
+/**
+ * Formats the subtitle metadata for a Game Event clip, dropping any leading segments
+ * already shown in the clip title (e.g. "Died" or "Kill · Pistol").
+ */
+export function formatEventSummary(clip: ClipRecord): string | null {
+  const firstNote = (clip.edits?.bookmark_entries ?? [])
+    .map((b) => b.note?.trim())
+    .find((n): n is string => Boolean(n));
+  if (!firstNote) return null;
+
+  const titleParts = new Set(
+    clip.title
+      .split(" · ")
+      .map((p) => p.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const parts = firstNote
+    .split(" · ")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  while (parts.length > 0 && titleParts.has(parts[0].toLowerCase())) {
+    parts.shift();
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
+}

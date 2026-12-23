@@ -47,6 +47,7 @@ import { AudioDevicePicker } from "./AudioDevicePicker";
 import { ConfirmModal } from "./ConfirmModal";
 import { Select } from "./Select";
 import { ToggleSwitch } from "./ToggleSwitch";
+import { GameEventsSettings } from "./GameEventsSettings";
 import { formatLengthLabel } from "./OnboardingWizard";
 
 interface SettingsViewProps {
@@ -90,6 +91,7 @@ const SECTION_TABS: Record<SettingsSection, { id: string; label: string }[]> = {
   ],
   games: [
     { id: "installed", label: "Installed Games" },
+    { id: "events", label: "Game Events" },
     { id: "overrides", label: "Quality Overrides" },
     { id: "detection", label: "Detection & Exclusions" },
   ],
@@ -213,6 +215,10 @@ const SETTINGS_INDEX: SettingSearchItem[] = [
   { id: "storage-cleanup", section: "storage", tab: "cleanup", title: "Manual Cleanup", description: "Delete clips by game and timeframe while keeping favorites", keywords: "cleanup delete old months days free space" },
   // Games
   { id: "games-installed", section: "games", tab: "installed", title: "Installed Games (Auto-Detected)", description: "Auto-detected Steam, Epic, Riot, Xbox, and FiveM game cards with 1-click quality overrides", keywords: "installed games steam epic riot xbox fivem cards auto detect scan nvidia" },
+  { id: "games-events-enabled", section: "games", tab: "events", title: "Game Events (Beta · FiveM Only)", description: "Allow FiveM servers running Clippy's resource to auto-clip or bookmark kills and deaths", keywords: "game events beta fivem kill death auto clip bookmark server resource" },
+  { id: "games-events-rules", section: "games", tab: "events", title: "Game Event Triggers", description: "Toggle automatic clipping or bookmarking for kills and deaths", keywords: "rules kill death downed fivem events" },
+  { id: "games-events-clips", section: "games", tab: "events", title: "Game Event Cooldown, Sound & Delay", description: "Post-event recording delay, cooldown between clips, auto-naming, and sound toggle", keywords: "event clip cooldown rate limit delay aftermath sound chime rename" },
+  { id: "games-events-servers", section: "games", tab: "events", title: "Blocked Game Servers", description: "Block specific FiveM servers you've clipped on from sending events", keywords: "server block deny list fivem filter" },
   { id: "games-custom", section: "games", tab: "detection", title: "Custom Games", description: "Manually add game executables for auto-detection", keywords: "custom exe add game detect" },
   { id: "games-overrides", section: "games", tab: "overrides", title: "Per-Game Quality Overrides", description: "Custom resolution, fps, quality tier, and length per game", keywords: "override per game resolution fps bitrate ultra high" },
   { id: "games-ignored", section: "games", tab: "detection", title: "Ignored Apps", description: "Apps never treated as games (launchers, wallpapers)", keywords: "ignore exclude apps launcher wallpaper" },
@@ -305,9 +311,11 @@ function describeBitrate(
   return { tag: "Ultra sharp · larger files", color: "text-sky-400" };
 }
 
+let cachedInstalledGames: InstalledGame[] | null = null;
+
 export function SettingsView({
   config: initial,
-  daemon: _daemon,
+  daemon,
   clips,
   updateState,
   initialSection,
@@ -346,8 +354,10 @@ export function SettingsView({
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [audioLevels, setAudioLevels] = useState<Record<string, number>>({});
   const [runningApps, setRunningApps] = useState<RunningApp[]>([]);
-  const [installedGames, setInstalledGames] = useState<InstalledGame[]>([]);
-  const [gamesScanned, setGamesScanned] = useState(false);
+  const [installedGames, setInstalledGames] = useState<InstalledGame[]>(
+    () => cachedInstalledGames ?? []
+  );
+  const [gamesScanned, setGamesScanned] = useState(() => cachedInstalledGames !== null);
   const [scanningGames, setScanningGames] = useState(false);
   const [gameCardFilter, setGameCardFilter] = useState("");
   const [editingGame, setEditingGame] = useState<InstalledGame | null>(null);
@@ -432,6 +442,7 @@ export function SettingsView({
     setScanningGames(true);
     try {
       const list = await api.discoverInstalledGames();
+      cachedInstalledGames = list;
       setInstalledGames(list);
       setGamesScanned(true);
     } catch {
@@ -610,12 +621,18 @@ export function SettingsView({
   const persist = async (next: AppConfig) => {
     const seq = ++saveSeqRef.current;
     setDraft(next);
-    const saved = await api.saveConfig(next);
-    if (seq !== saveSeqRef.current) return;
-    onConfigSaved(saved);
-    setSavedVisible(true);
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = setTimeout(() => setSavedVisible(false), 1600);
+    try {
+      const saved = await api.saveConfig(next);
+      if (seq !== saveSeqRef.current) return;
+      onConfigSaved(saved);
+      setSavedVisible(true);
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = setTimeout(() => setSavedVisible(false), 1600);
+    } catch (e) {
+      if (seq !== saveSeqRef.current) return;
+      setDraft(initial);
+      onNotify(`Could not save setting: ${String(e)}`);
+    }
   };
 
   const outputs = devices.filter((d) => d.kind === "output");
@@ -1454,8 +1471,8 @@ export function SettingsView({
                     <div className="inline-flex p-0.5 rounded-md bg-surface-0 shrink-0">
                       {(
                         [
-                          { value: "primary_monitor", label: "Full Screen" },
                           { value: "active_game", label: "Game Window" },
+                          { value: "primary_monitor", label: "Full Screen" },
                         ] as const
                       ).map((opt) => {
                         const active = draft.capture.capture_mode === opt.value;
@@ -3458,6 +3475,16 @@ export function SettingsView({
                   </div>
                 </div>
                   </>
+                )}
+
+                {subTab === "events" && (
+                  <GameEventsSettings
+                    draft={draft}
+                    daemon={daemon}
+                    clips={clips}
+                    persist={persist}
+                    highlightRing={highlightRing}
+                  />
                 )}
               </section>
             )}

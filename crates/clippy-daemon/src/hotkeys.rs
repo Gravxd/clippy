@@ -302,17 +302,19 @@ pub fn spawn_hotkey_thread(
                         &mut size,
                         header_size,
                     );
-                    if size as usize >= std::mem::size_of::<RAWINPUTHEADER>() && size <= 1024 {
-                        let mut buf = vec![0u8; size as usize];
+                    if size as usize >= std::mem::size_of::<RAWINPUTHEADER>()
+                        && (size as usize) <= std::mem::size_of::<RAWINPUT>()
+                    {
+                        let mut raw_buf = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
                         let read = GetRawInputData(
                             HRAWINPUT(lparam.0 as *mut _),
                             RID_INPUT,
-                            Some(buf.as_mut_ptr() as *mut _),
+                            Some(raw_buf.as_mut_ptr() as *mut _),
                             &mut size,
                             header_size,
                         );
                         if read != u32::MAX {
-                            let raw = &*(buf.as_ptr() as *const RAWINPUT);
+                            let raw = raw_buf.assume_init();
                             if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
                                 let kb = raw.data.keyboard;
                                 let vk = kb.VKey;

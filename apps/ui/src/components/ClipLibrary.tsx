@@ -23,9 +23,10 @@ import {
   Tag,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import type { ClipRecord } from "../types";
-import { api, clipHasSavedEdits, formatBytes, formatDuration } from "../api";
+import { api, clipHasSavedEdits, formatBytes, formatDuration, formatEventSummary } from "../api";
 import { ContextMenu, type ContextMenuEntry } from "./ContextMenu";
 import { Select } from "./Select";
 import { ConfirmModal } from "./ConfirmModal";
@@ -144,7 +145,7 @@ export function ClipLibrary({
     setInternalGame(next);
     onSelectedGameChange?.(next);
   };
-  const [selectedType, setSelectedType] = useState<"all" | "clip" | "recording">(
+  const [selectedType, setSelectedType] = useState<"all" | "clip" | "event" | "recording">(
     onlyRecordings ? "recording" : "all"
   );
   useEffect(() => {
@@ -219,22 +220,43 @@ export function ClipLibrary({
     [baseClips]
   );
 
+  const eventCount = useMemo(
+    () => baseClips.filter((c) => c.clip_type === "event").length,
+    [baseClips]
+  );
+
+  useEffect(() => {
+    if (selectedType === "event" && eventCount === 0) {
+      setSelectedType("all");
+    }
+  }, [selectedType, eventCount]);
+
   const filtered = useMemo(() => {
     const list = baseClips.filter((c) => {
       const game = c.game_name || "Desktop";
       if (selectedGame !== "All" && game !== selectedGame) return false;
       if (selectedType === "recording" && c.clip_type !== "recording") return false;
-      if (selectedType === "clip" && c.clip_type === "recording") return false;
+      if (selectedType === "event" && c.clip_type !== "event") return false;
+      if (
+        selectedType === "clip" &&
+        (c.clip_type === "recording" || c.clip_type === "event")
+      ) {
+        return false;
+      }
       if (selectedTag && !(c.tags ?? []).includes(selectedTag)) return false;
       if (query.trim()) {
         const q = query.toLowerCase();
         const tagMatch = (c.tags ?? []).some((t) =>
           t.toLowerCase().includes(q)
         );
+        const noteMatch = (c.edits?.bookmark_entries ?? []).some((b) =>
+          (b.note ?? "").toLowerCase().includes(q)
+        );
         return (
           c.title.toLowerCase().includes(q) ||
           game.toLowerCase().includes(q) ||
-          tagMatch
+          tagMatch ||
+          noteMatch
         );
       }
       return true;
@@ -689,6 +711,7 @@ export function ClipLibrary({
                 [
                   { id: "all", label: "All" },
                   { id: "clip", label: "Clips" },
+                  ...(eventCount > 0 ? [{ id: "event" as const, label: "Events" }] : []),
                   { id: "recording", label: "Recordings" },
                 ] as const
               ).map((opt) => {
@@ -702,14 +725,24 @@ export function ClipLibrary({
                       active
                         ? opt.id === "recording"
                           ? "bg-rose-500/20 text-rose-300"
-                          : "bg-surface-2 text-white"
+                          : opt.id === "event"
+                            ? "bg-violet-500/20 text-violet-300"
+                            : "bg-surface-2 text-white"
                         : "text-zinc-400 hover:text-zinc-100"
                     }`}
                   >
                     {opt.id === "recording" && (
                       <span className="w-1.5 h-1.5 rounded-full bg-rose-400 shrink-0" />
                     )}
+                    {opt.id === "event" && (
+                      <Zap className="w-3 h-3 text-violet-400 fill-violet-400 shrink-0" />
+                    )}
                     {opt.label}
+                    {opt.id === "event" && eventCount > 0 && (
+                      <span className="text-[10px] opacity-80 tabular-nums">
+                        {eventCount}
+                      </span>
+                    )}
                     {opt.id === "recording" && recordingCount > 0 && (
                       <span className="text-[10px] opacity-80 tabular-nums">
                         {recordingCount}
@@ -1128,6 +1161,12 @@ export function ClipLibrary({
                           Recording
                         </span>
                       )}
+                      {clip.clip_type === "event" && (
+                        <span className="px-2 py-0.5 rounded-md bg-violet-600/90 backdrop-blur text-[11px] font-bold text-white flex items-center gap-1 shadow-sm">
+                          <Zap className="w-3 h-3 fill-white shrink-0" />
+                          Game Event
+                        </span>
+                      )}
                       {clip.clip_type === "montage" && (
                         <span className="px-2 py-0.5 rounded-md bg-sky-500/85 backdrop-blur text-[11px] font-bold text-white shadow-sm">
                           Montage
@@ -1220,6 +1259,23 @@ export function ClipLibrary({
                         {clip.title}
                       </div>
                     )}
+
+                    {clip.clip_type === "event" &&
+                      (() => {
+                        const summary = formatEventSummary(clip);
+                        if (!summary) return null;
+                        const allNotes = (clip.edits?.bookmark_entries ?? [])
+                          .map((b) => b.note?.trim())
+                          .filter((n): n is string => Boolean(n));
+                        return (
+                          <div
+                            title={allNotes.length > 1 ? allNotes.join("\n") : summary}
+                            className="text-[11px] text-violet-300/85 truncate"
+                          >
+                            {summary}
+                          </div>
+                        );
+                      })()}
 
                     <div className="flex items-center justify-between gap-2">
                       <div

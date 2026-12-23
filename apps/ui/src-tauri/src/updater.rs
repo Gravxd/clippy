@@ -222,12 +222,9 @@ impl UpdaterManager {
                 return;
             }
 
-            // Safety guard: only download updates from the official GitHub Releases host
-            // with a valid semver version string and SHA-256 hash
+            // Safety guard: parse URL strictly (rejects `..` traversal) and require SHA-256 hash.
             if !is_safe_version_string(&manifest.version)
-                || !manifest
-                    .url
-                    .starts_with("https://github.com/Gravxd/clippy/releases/download/")
+                || !is_safe_release_url(&manifest.url)
                 || manifest.sha256.as_deref().unwrap_or("").trim().len() != 64
             {
                 mgr.set_state(
@@ -239,7 +236,26 @@ impl UpdaterManager {
                 return;
             }
 
-            // Stream download into cache/updates/clippy-<version>.zip with SHA-256 verification
+            // Stream download into cache/updates/clippy-<version>.zip with SHA-256 verification.
+            // Use connect + per-read timeouts (no total timeout) so slower connections never fail.
+            let download_client = match reqwest::Client::builder()
+                .user_agent(format!("Clippy/{CURRENT_VERSION}"))
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .read_timeout(std::time::Duration::from_secs(30))
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    mgr.set_state(
+                        &app,
+                        UpdateState::Error {
+                            message: e.to_string(),
+                        },
+                    );
+                    return;
+                }
+            };
+
             let updates_dir = AppConfig::cache_dir().join("updates");
             if let Err(e) = fs::create_dir_all(&updates_dir) {
                 mgr.set_state(
@@ -252,7 +268,7 @@ impl UpdaterManager {
             }
 
             let dl_path = updates_dir.join(format!("clippy-{}.zip", manifest.version));
-            let dl_resp = match client.get(&manifest.url).send().await {
+            let dl_resp = match download_client.get(&manifest.url).send().await {
                 Ok(r) if r.status().is_success() => r,
                 Ok(r) => {
                     mgr.set_state(
@@ -304,17 +320,22 @@ impl UpdaterManager {
                     );
                     return;
                 };
-                if file.write_all(&chunk).is_err() {
+                if let Err(e) = file.write_all(&chunk) {
                     let _ = fs::remove_file(&dl_path);
+                    mgr.set_state(
+                        &app,
+                        UpdateState::Error {
+                            message: format!("Could not write update file: {e}"),
+                        },
+                    );
                     return;
                 }
                 hasher.update(&chunk);
                 transferred += chunk.len() as u64;
-                let pct = if total > 0 {
-                    ((transferred * 100) / total).min(100) as u8
-                } else {
-                    0
-                };
+                let pct = (transferred * 100)
+                    .checked_div(total)
+                    .unwrap_or(0)
+                    .min(100) as u8;
                 if pct != last_pct {
                     last_pct = pct;
                     mgr.set_state(
@@ -378,79 +399,84 @@ impl UpdaterManager {
             .ok_or_else(|| "Could not determine install directory".to_string())?
             .to_path_buf();
 
-        // Ask background recorder to shut down gracefully
+        // Ask background recorder to shut down gracefully (with IPC auth token).
         if let Ok(client) = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_millis(800))
+            .timeout(std::time::Duration::from_millis(1500))
             .build()
         {
-            let _ = client
+            let mut req = client
                 .post(format!("http://{DAEMON_IPC_ADDR}/command"))
-                .json(&DaemonCommand::Shutdown)
-                .send()
-                .await;
+                .json(&DaemonCommand::Shutdown);
+            if let Some(tok) = AppConfig::read_ipc_token() {
+                req = req.header("X-Clippy-Token", tok);
+            }
+            let _ = req.send().await;
         }
 
         let updates_dir = AppConfig::cache_dir().join("updates");
         let stage_dir = updates_dir.join("stage");
         let helper_ps1 = updates_dir.join("apply-update.ps1");
+        // Write with UTF-8 BOM so Windows PowerShell 5.1 handles non-ASCII usernames safely,
+        // and wrap extract/copy in try/finally so Clippy always relaunches even on failure.
         let script = format!(
-            r#"
-$ErrorActionPreference = 'Stop'
+            "\u{FEFF}$ErrorActionPreference = 'Stop'
 $zip = '{}'
 $stage = '{}'
 $dest = '{}'
 $bgExe = '{}'
 $uiExe = '{}'
 
-for ($i = 0; $i -lt 35; $i++) {{
-    $p = Get-Process -Name 'clippy-ui','clippy-background','clippy-daemon' -ErrorAction SilentlyContinue
-    if (-not $p) {{ break }}
-    if ($i -ge 8) {{ $p | Stop-Process -Force -ErrorAction SilentlyContinue }}
-    Start-Sleep -Milliseconds 200
-}}
-# Let Windows / Defender release executable file handles before swapping binaries
-Start-Sleep -Milliseconds 450
-
-if (Test-Path $stage) {{ Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue }}
-New-Item -ItemType Directory -Force -Path $stage | Out-Null
-Expand-Archive -Path $zip -DestinationPath $stage -Force
-
-$allCopied = $true
-Get-ChildItem -Path $stage -File | ForEach-Object {{
-    $target = Join-Path $dest $_.Name
-    $copied = $false
-    for ($try = 0; $try -lt 15; $try++) {{
-        try {{
-            Copy-Item -Path $_.FullName -Destination $target -Force -ErrorAction Stop
-            $copied = $true
-            break
-        }} catch {{
-            # On Windows, renaming a locked exe lets us place the new binary cleanly
-            if ($try -ge 4 -and (Test-Path $target)) {{
-                try {{
-                    $oldPath = "$target.old"
-                    if (Test-Path $oldPath) {{ Remove-Item $oldPath -Force -ErrorAction SilentlyContinue }}
-                    Move-Item -Path $target -Destination $oldPath -Force -ErrorAction Stop
-                    Copy-Item -Path $_.FullName -Destination $target -Force -ErrorAction Stop
-                    $copied = $true
-                    break
-                }} catch {{}}
-            }}
-            Start-Sleep -Milliseconds 250
-        }}
+try {{
+    for ($i = 0; $i -lt 50; $i++) {{
+        $p = Get-Process -Name 'clippy-ui','clippy-background','clippy-daemon' -ErrorAction SilentlyContinue
+        if (-not $p) {{ break }}
+        if ($i -ge 25) {{ $p | Stop-Process -Force -ErrorAction SilentlyContinue }}
+        Start-Sleep -Milliseconds 200
     }}
-    if (-not $copied) {{ $allCopied = $false }}
-}}
+    # Let Windows / Defender release executable file handles before swapping binaries
+    Start-Sleep -Milliseconds 450
 
-Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
-if ($allCopied) {{
-    Remove-Item $zip -Force -ErrorAction SilentlyContinue
-}}
+    if (Test-Path -LiteralPath $stage) {{ Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }}
+    New-Item -ItemType Directory -Force -Path $stage | Out-Null
+    Expand-Archive -LiteralPath $zip -DestinationPath $stage -Force
 
-Start-Process $bgExe
-Start-Sleep -Milliseconds 400
-Start-Process $uiExe
-"#,
+    $allCopied = $true
+    Get-ChildItem -LiteralPath $stage -File | ForEach-Object {{
+        $target = Join-Path $dest $_.Name
+        $copied = $false
+        for ($try = 0; $try -lt 15; $try++) {{
+            try {{
+                Copy-Item -LiteralPath $_.FullName -Destination $target -Force -ErrorAction Stop
+                $copied = $true
+                break
+            }} catch {{
+                # On Windows, renaming a locked exe lets us place the new binary cleanly
+                if ($try -ge 4 -and (Test-Path -LiteralPath $target)) {{
+                    try {{
+                        $oldPath = \"$target.old\"
+                        if (Test-Path -LiteralPath $oldPath) {{ Remove-Item -LiteralPath $oldPath -Force -ErrorAction SilentlyContinue }}
+                        Move-Item -LiteralPath $target -Destination $oldPath -Force -ErrorAction Stop
+                        Copy-Item -LiteralPath $_.FullName -Destination $target -Force -ErrorAction Stop
+                        $copied = $true
+                        break
+                    }} catch {{}}
+                }}
+                Start-Sleep -Milliseconds 250
+            }}
+        }}
+        if (-not $copied) {{ $allCopied = $false }}
+    }}
+
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+    if ($allCopied) {{
+        Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+    }}
+}} finally {{
+    if (Test-Path -LiteralPath $bgExe) {{ Start-Process -FilePath $bgExe }}
+    Start-Sleep -Milliseconds 400
+    if (Test-Path -LiteralPath $uiExe) {{ Start-Process -FilePath $uiExe }}
+}}
+",
             zip_path.to_string_lossy().replace('\'', "''"),
             stage_dir.to_string_lossy().replace('\'', "''"),
             install_dir.to_string_lossy().replace('\'', "''"),
@@ -464,13 +490,22 @@ Start-Process $uiExe
                 .replace('\'', "''"),
         );
 
-        fs::write(&helper_ps1, script).map_err(|e| e.to_string())?;
+        fs::write(&helper_ps1, script.as_bytes()).map_err(|e| e.to_string())?;
 
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            Command::new("powershell.exe")
+            let ps_exe = std::env::var("SYSTEMROOT")
+                .map(|r| {
+                    PathBuf::from(r)
+                        .join("System32")
+                        .join("WindowsPowerShell")
+                        .join("v1.0")
+                        .join("powershell.exe")
+                })
+                .unwrap_or_else(|_| PathBuf::from("powershell.exe"));
+            Command::new(ps_exe)
                 .args([
                     "-NoProfile",
                     "-ExecutionPolicy",
@@ -532,6 +567,18 @@ fn is_safe_version_string(v: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
 }
 
+fn is_safe_release_url(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.host_str() == Some("github.com")
+        && !raw.contains("..")
+        && parsed
+            .path()
+            .starts_with("/Gravxd/clippy/releases/download/")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,6 +591,16 @@ mod tests {
         assert!(!is_safe_version_string("0.1.10\\..\\bad"));
         assert!(!is_safe_version_string("0.1.10/bad"));
         assert!(!is_safe_version_string(""));
+
+        assert!(is_safe_release_url(
+            "https://github.com/Gravxd/clippy/releases/download/v0.1.14/Clippy-0.1.14-win64.zip"
+        ));
+        assert!(!is_safe_release_url(
+            "https://github.com/Gravxd/clippy/releases/download/../../evil/repo/pwn.zip"
+        ));
+        assert!(!is_safe_release_url(
+            "http://github.com/Gravxd/clippy/releases/download/v0.1.14/x.zip"
+        ));
     }
 
     #[test]

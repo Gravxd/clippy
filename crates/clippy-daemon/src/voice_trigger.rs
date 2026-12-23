@@ -1,6 +1,5 @@
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -179,7 +178,6 @@ fn verify_candidate_with_whisper(
     whisper_model: &Path,
     phrase: &str,
 ) -> (bool, String) {
-    // Always remove the temp WAV when verification finishes
     struct TempCleanup<'a>(&'a Path);
     impl Drop for TempCleanup<'_> {
         fn drop(&mut self) {
@@ -214,19 +212,46 @@ fn verify_candidate_with_whisper(
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
 
-    let output = match cmd.output() {
-        Ok(o) => o,
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
         Err(e) => {
             warn!("voice trigger Whisper verification failed to spawn: {e}");
             return (false, String::new());
         }
     };
 
-    if !output.status.success() {
+    // Wait up to 10s for Whisper; kill and reap on timeout so a stuck child never freezes voice clipping.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let exited_ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    warn!("voice trigger Whisper verification timed out after 10s — killing");
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return (false, String::new());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return (false, String::new());
+            }
+        }
+    };
+
+    if !exited_ok {
         return (false, String::new());
     }
 
-    let transcript = String::from_utf8_lossy(&output.stdout)
+    let mut raw_out = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut raw_out);
+    }
+
+    let transcript = String::from_utf8_lossy(&raw_out)
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
@@ -239,7 +264,6 @@ fn verify_candidate_with_whisper(
 
 pub struct VoiceTriggerHandle {
     stop: Arc<AtomicBool>,
-    child: Arc<parking_lot::Mutex<Option<Child>>>,
     thread: Option<std::thread::JoinHandle<()>>,
     phrase: String,
 }
@@ -251,10 +275,6 @@ impl VoiceTriggerHandle {
 
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(mut child) = self.child.lock().take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -264,9 +284,662 @@ impl VoiceTriggerHandle {
 impl Drop for VoiceTriggerHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(mut child) = self.child.lock().take() {
-            let _ = child.kill();
-            let _ = child.wait();
+    }
+}
+
+#[cfg(windows)]
+mod native_sapi {
+    use super::*;
+    use std::collections::HashSet;
+    use std::io::Write;
+    use uuid::Uuid;
+    use windows::Win32::Media::Speech::{
+        ISpObjectTokenCategory, ISpRecoContext, ISpRecoGrammar, ISpRecoResult, ISpRecognizer,
+        SpInprocRecognizer, SpMMAudioIn, SpObjectTokenCategory, SPAO_RETAIN_AUDIO,
+        SPCAT_RECOGNIZERS, SPEI_END_SR_STREAM, SPEI_RECOGNITION, SPEI_RESERVED1, SPEI_RESERVED2,
+        SPET_LPARAM_IS_OBJECT, SPET_LPARAM_IS_POINTER, SPET_LPARAM_IS_STRING,
+        SPET_LPARAM_IS_TOKEN, SPEVENT, SPGS_DISABLED, SPGS_ENABLED, SPPHRASE, SPRAF_Active,
+        SPRAF_TopLevel, SPRECOGNIZERSTATUS, SPRST_ACTIVE, SPRST_INACTIVE, SPRS_ACTIVE,
+        SPSTATEHANDLE, SPWT_LEXICAL,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_MULTITHREADED,
+    };
+    use windows_core::{w, GUID, IUnknown, Interface, PCWSTR};
+
+    const RULE_EXACT: u32 = 1;
+    const RULE_WILD_BEFORE: u32 = 2;
+    const RULE_WILD_AFTER: u32 = 3;
+    const RULE_WILD_BOTH: u32 = 4;
+    const RULE_DECOY: u32 = 5;
+    const RULE_GARBAGE: u32 = 6;
+    const RULE_CHOICES: u32 = 10;
+
+    /// SAPI `SPFEI_FLAGCHECK` required on all event interest masks.
+    const SPFEI_FLAGCHECK: u64 =
+        (1u64 << SPEI_RESERVED1.0 as u32) | (1u64 << SPEI_RESERVED2.0 as u32);
+
+    /// SAPI `SPRULETRANS_WILDCARD` sentinel handle (`(SPSTATEHANDLE)-1`).
+    fn wildcard_handle() -> SPSTATEHANDLE {
+        SPSTATEHANDLE((-1isize) as *mut core::ffi::c_void)
+    }
+
+    fn terminal_handle() -> SPSTATEHANDLE {
+        SPSTATEHANDLE(std::ptr::null_mut())
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn pcwstr_to_string(ptr: PCWSTR) -> String {
+        if ptr.0.is_null() {
+            return String::new();
+        }
+        ptr.to_string().unwrap_or_default()
+    }
+
+    pub struct ComGuard(bool);
+
+    impl ComGuard {
+        pub fn init() -> Self {
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            Self(hr.is_ok())
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    pub struct SapiSession {
+        pub recognizer: ISpRecognizer,
+        pub context: ISpRecoContext,
+        pub grammar: ISpRecoGrammar,
+        pub lang_id: u16,
+    }
+
+    impl Drop for SapiSession {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = self.grammar.SetGrammarState(SPGS_DISABLED);
+                let _ = self.recognizer.SetRecoState(SPRST_INACTIVE);
+            }
+        }
+    }
+
+    fn pick_fallback_recognizer() -> Option<windows::Win32::Media::Speech::ISpObjectToken> {
+        unsafe {
+            let cat: ISpObjectTokenCategory =
+                CoCreateInstance(&SpObjectTokenCategory, None, CLSCTX_ALL).ok()?;
+            cat.SetId(SPCAT_RECOGNIZERS, false).ok()?;
+
+            // Prefer an English recognizer first, then any installed recognizer
+            for req in [w!("Language=409"), w!("Language=809"), PCWSTR::null()] {
+                if let Ok(en) = cat.EnumTokens(req, PCWSTR::null()) {
+                    let mut token = None;
+                    let mut fetched = 0u32;
+                    if en.Next(1, &mut token, Some(&mut fetched)).is_ok() && fetched == 1 {
+                        if let Some(tok) = token {
+                            return Some(tok);
+                        }
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    fn build_decoy_phrases(phrase: &str) -> Vec<String> {
+        let phrase_words: Vec<&str> = phrase.split_whitespace().collect();
+        let mut seen = HashSet::<String>::new();
+        let mut out = Vec::new();
+        let mut add = |candidate: String| {
+            let lower = candidate.to_ascii_lowercase();
+            if !lower.eq_ignore_ascii_case(phrase) && seen.insert(lower) {
+                out.push(candidate);
+            }
+        };
+
+        if phrase_words.len() >= 2 {
+            for i in 1..phrase_words.len() {
+                let suffix = phrase_words[i..].join(" ");
+                add(suffix.clone());
+                add(format!("bro {suffix}"));
+                add(format!("yo {suffix}"));
+                add(format!("please {suffix}"));
+            }
+        }
+        for common in [
+            "clip that",
+            "clip it",
+            "clipped that",
+            "save that",
+            "click that",
+        ] {
+            add(common.to_string());
+        }
+        out
+    }
+
+    fn build_grammar(
+        context: &ISpRecoContext,
+        lang_id: u16,
+        phrase: &str,
+        ai_verify: bool,
+    ) -> windows_core::Result<ISpRecoGrammar> {
+        unsafe {
+            let grammar = context.CreateGrammar(1)?;
+            grammar.ResetGrammar(lang_id)?;
+
+            let mut choices_state = SPSTATEHANDLE::default();
+            grammar.GetRule(w!("choices"), RULE_CHOICES, 0, true, &mut choices_state)?;
+
+            let mut variants = vec![phrase.to_string(), format!("hey {phrase}")];
+            if phrase == "clippy clip that" {
+                variants.push("clippy clipped that".to_string());
+                variants.push("hey clippy clipped that".to_string());
+            }
+            for v in &variants {
+                let wide = to_wide_null(v);
+                grammar.AddWordTransition(
+                    choices_state,
+                    terminal_handle(),
+                    PCWSTR(wide.as_ptr()),
+                    w!(" "),
+                    SPWT_LEXICAL,
+                    1.0,
+                    std::ptr::null(),
+                )?;
+            }
+
+            let top_attrs = (SPRAF_TopLevel.0 | SPRAF_Active.0) as u32;
+
+            // 1. Exact phrase
+            let mut exact_state = SPSTATEHANDLE::default();
+            grammar.GetRule(w!("exact"), RULE_EXACT, top_attrs, true, &mut exact_state)?;
+            grammar.AddRuleTransition(
+                exact_state,
+                terminal_handle(),
+                choices_state,
+                1.0,
+                std::ptr::null(),
+            )?;
+
+            // 2. Wildcard before phrase
+            let mut before_state = SPSTATEHANDLE::default();
+            grammar.GetRule(
+                w!("wild_before"),
+                RULE_WILD_BEFORE,
+                top_attrs,
+                true,
+                &mut before_state,
+            )?;
+            let mut before_mid = SPSTATEHANDLE::default();
+            grammar.CreateNewState(before_state, &mut before_mid)?;
+            grammar.AddRuleTransition(
+                before_state,
+                before_mid,
+                wildcard_handle(),
+                0.65,
+                std::ptr::null(),
+            )?;
+            grammar.AddRuleTransition(
+                before_mid,
+                terminal_handle(),
+                choices_state,
+                1.0,
+                std::ptr::null(),
+            )?;
+
+            // 3. Wildcard after phrase
+            let mut after_state = SPSTATEHANDLE::default();
+            grammar.GetRule(
+                w!("wild_after"),
+                RULE_WILD_AFTER,
+                top_attrs,
+                true,
+                &mut after_state,
+            )?;
+            let mut after_mid = SPSTATEHANDLE::default();
+            grammar.CreateNewState(after_state, &mut after_mid)?;
+            grammar.AddRuleTransition(
+                after_state,
+                after_mid,
+                choices_state,
+                0.65,
+                std::ptr::null(),
+            )?;
+            grammar.AddRuleTransition(
+                after_mid,
+                terminal_handle(),
+                wildcard_handle(),
+                1.0,
+                std::ptr::null(),
+            )?;
+
+            // 4. Mid-sentence (wildcard before and after) — only when Stage-2 Whisper verifies
+            if ai_verify {
+                let mut both_state = SPSTATEHANDLE::default();
+                grammar.GetRule(
+                    w!("wild_both"),
+                    RULE_WILD_BOTH,
+                    top_attrs,
+                    true,
+                    &mut both_state,
+                )?;
+                let mut mid1 = SPSTATEHANDLE::default();
+                let mut mid2 = SPSTATEHANDLE::default();
+                grammar.CreateNewState(both_state, &mut mid1)?;
+                grammar.CreateNewState(both_state, &mut mid2)?;
+                grammar.AddRuleTransition(
+                    both_state,
+                    mid1,
+                    wildcard_handle(),
+                    0.55,
+                    std::ptr::null(),
+                )?;
+                grammar.AddRuleTransition(mid1, mid2, choices_state, 1.0, std::ptr::null())?;
+                grammar.AddRuleTransition(
+                    mid2,
+                    terminal_handle(),
+                    wildcard_handle(),
+                    1.0,
+                    std::ptr::null(),
+                )?;
+            }
+
+            // 5. Competing suffix decoys to absorb partial phrases like "clip that"
+            let decoys = build_decoy_phrases(phrase);
+            if !decoys.is_empty() {
+                let mut decoy_state = SPSTATEHANDLE::default();
+                grammar.GetRule(w!("decoy"), RULE_DECOY, top_attrs, true, &mut decoy_state)?;
+                for d in &decoys {
+                    let wide = to_wide_null(d);
+                    grammar.AddWordTransition(
+                        decoy_state,
+                        terminal_handle(),
+                        PCWSTR(wide.as_ptr()),
+                        w!(" "),
+                        SPWT_LEXICAL,
+                        0.9,
+                        std::ptr::null(),
+                    )?;
+                }
+            }
+
+            // 6. Catch-all garbage rule to absorb unrelated speech
+            let mut garbage_state = SPSTATEHANDLE::default();
+            grammar.GetRule(
+                w!("garbage"),
+                RULE_GARBAGE,
+                top_attrs,
+                true,
+                &mut garbage_state,
+            )?;
+            grammar.AddRuleTransition(
+                garbage_state,
+                terminal_handle(),
+                wildcard_handle(),
+                0.85,
+                std::ptr::null(),
+            )?;
+
+            grammar.Commit(0)?;
+            grammar.SetGrammarState(SPGS_ENABLED)?;
+            grammar.SetRuleState(PCWSTR::null(), std::ptr::null_mut(), SPRS_ACTIVE)?;
+            Ok(grammar)
+        }
+    }
+
+    pub fn init_session(
+        phrase: &str,
+        ai_verify: bool,
+        attach_audio: bool,
+    ) -> windows_core::Result<SapiSession> {
+        unsafe {
+            let recognizer: ISpRecognizer =
+                CoCreateInstance(&SpInprocRecognizer, None, CLSCTX_ALL)?;
+
+            if recognizer.GetRecognizer().is_err() {
+                if let Some(tok) = pick_fallback_recognizer() {
+                    let _ = recognizer.SetRecognizer(&tok);
+                }
+            }
+
+            if attach_audio {
+                let audio_in: IUnknown = CoCreateInstance(&SpMMAudioIn, None, CLSCTX_ALL)?;
+                recognizer.SetInput(&audio_in, true)?;
+            }
+
+            let mut status = SPRECOGNIZERSTATUS::default();
+            let lang_id = if recognizer.GetStatus(&mut status).is_ok() && status.cLangIDs > 0 {
+                status.aLangID[0]
+            } else {
+                0x0409
+            };
+
+            // Best-effort tuning — ignore if a specific engine doesn't support a property
+            let _ = recognizer.SetPropertyNum(
+                w!("CFGConfidenceRejectionThreshold"),
+                if ai_verify { 30 } else { 45 },
+            );
+            let _ = recognizer.SetPropertyNum(w!("AdaptationOn"), 0);
+            let _ = recognizer.SetPropertyNum(w!("ResponseSpeed"), 450);
+            let _ = recognizer.SetPropertyNum(w!("ComplexResponseSpeed"), 600);
+
+            let context = recognizer.CreateRecoContext()?;
+            let interest = (1u64 << SPEI_RECOGNITION.0 as u32)
+                | (1u64 << SPEI_END_SR_STREAM.0 as u32)
+                | SPFEI_FLAGCHECK;
+            context.SetInterest(interest, interest)?;
+
+            if ai_verify {
+                let _ = context.SetAudioOptions(
+                    SPAO_RETAIN_AUDIO,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                );
+            }
+
+            context.SetNotifyWin32Event()?;
+            let grammar = build_grammar(&context, lang_id, phrase, ai_verify)?;
+
+            if attach_audio {
+                recognizer.SetRecoState(SPRST_ACTIVE)?;
+            }
+
+            Ok(SapiSession {
+                recognizer,
+                context,
+                grammar,
+                lang_id,
+            })
+        }
+    }
+
+    /// Writes the retained audio for a recognition result to a standard PCM WAV file.
+    fn write_result_wav(
+        result: &ISpRecoResult,
+        elem_count: u32,
+        temp_dir: &Path,
+    ) -> Option<PathBuf> {
+        unsafe {
+            let stream = result.GetAudio(0, elem_count).ok()?;
+            let mut fmt_guid = GUID::zeroed();
+            let wfex_ptr = stream
+                .GetFormat(std::ptr::addr_of_mut!(fmt_guid) as *const GUID)
+                .ok()?;
+            if wfex_ptr.is_null() {
+                return None;
+            }
+            let wfex = std::ptr::read_unaligned(wfex_ptr);
+            CoTaskMemFree(Some(wfex_ptr as *const core::ffi::c_void));
+
+            // Only emit standard PCM WAV (format tag 1)
+            if wfex.wFormatTag != 1 || wfex.nChannels == 0 || wfex.nSamplesPerSec == 0 {
+                return None;
+            }
+
+            let mut pcm = Vec::with_capacity(64 * 1024);
+            let mut chunk = [0u8; 8192];
+            const MAX_PCM_BYTES: usize = 2 * 1024 * 1024;
+            loop {
+                let mut read = 0u32;
+                let hr = stream.Read(
+                    chunk.as_mut_ptr() as *mut core::ffi::c_void,
+                    chunk.len() as u32,
+                    Some(&mut read),
+                );
+                if read == 0 {
+                    break;
+                }
+                let take = (read as usize).min(MAX_PCM_BYTES.saturating_sub(pcm.len()));
+                pcm.extend_from_slice(&chunk[..take]);
+                if pcm.len() >= MAX_PCM_BYTES || hr.is_err() {
+                    break;
+                }
+            }
+            if pcm.is_empty() {
+                return None;
+            }
+
+            let wav_path = temp_dir.join(format!("clippy-vt-{}.wav", Uuid::new_v4().simple()));
+            let mut file = std::fs::File::create(&wav_path).ok()?;
+            let data_size = pcm.len() as u32;
+            let riff_size = 36u32.saturating_add(data_size);
+
+            let mut header = [0u8; 44];
+            header[0..4].copy_from_slice(b"RIFF");
+            header[4..8].copy_from_slice(&riff_size.to_le_bytes());
+            header[8..12].copy_from_slice(b"WAVE");
+            header[12..16].copy_from_slice(b"fmt ");
+            header[16..20].copy_from_slice(&16u32.to_le_bytes());
+            header[20..22].copy_from_slice(&wfex.wFormatTag.to_le_bytes());
+            header[22..24].copy_from_slice(&wfex.nChannels.to_le_bytes());
+            header[24..28].copy_from_slice(&wfex.nSamplesPerSec.to_le_bytes());
+            header[28..32].copy_from_slice(&wfex.nAvgBytesPerSec.to_le_bytes());
+            header[32..34].copy_from_slice(&wfex.nBlockAlign.to_le_bytes());
+            header[34..36].copy_from_slice(&wfex.wBitsPerSample.to_le_bytes());
+            header[36..40].copy_from_slice(b"data");
+            header[40..44].copy_from_slice(&data_size.to_le_bytes());
+
+            file.write_all(&header).ok()?;
+            file.write_all(&pcm).ok()?;
+            Some(wav_path)
+        }
+    }
+
+    pub enum SapiMatch {
+        Ignored,
+        Low(String),
+        Trigger(String),
+        Candidate { wav_path: PathBuf, meta: String },
+    }
+
+    fn evaluate_result(
+        result: &ISpRecoResult,
+        phrase_words: &[String],
+        ai_verify: bool,
+        muted: bool,
+        temp_dir: &Path,
+    ) -> SapiMatch {
+        unsafe {
+            let Ok(phrase_ptr) = result.GetPhrase() else {
+                return SapiMatch::Ignored;
+            };
+            if phrase_ptr.is_null() {
+                return SapiMatch::Ignored;
+            }
+            struct PhraseGuard(*mut SPPHRASE);
+            impl Drop for PhraseGuard {
+                fn drop(&mut self) {
+                    unsafe { CoTaskMemFree(Some(self.0 as *const core::ffi::c_void)) };
+                }
+            }
+            let _guard = PhraseGuard(phrase_ptr);
+            let phrase = &(*phrase_ptr).Base;
+            let rule_id = phrase.Rule.ulId;
+
+            if rule_id == RULE_DECOY || rule_id == RULE_GARBAGE {
+                return SapiMatch::Ignored;
+            }
+
+            let elem_count = phrase.Rule.ulCountOfElements;
+            let conf = phrase.Rule.SREngineConfidence as f64;
+            let mut wildcard_count = 0usize;
+            let mut real_words: Vec<(String, f64)> = Vec::new();
+            let mut full_text = Vec::new();
+
+            if elem_count > 0 && !phrase.pElements.is_null() {
+                let elems = std::slice::from_raw_parts(phrase.pElements, elem_count as usize);
+                for el in elems {
+                    let mut text = pcwstr_to_string(el.pszDisplayText);
+                    if text.is_empty() {
+                        text = pcwstr_to_string(el.pszLexicalForm);
+                    }
+                    let t = text.trim().to_string();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    full_text.push(t.clone());
+                    if t == "..." {
+                        wildcard_count += 1;
+                    } else {
+                        real_words.push((t, el.SREngineConfidence as f64));
+                    }
+                }
+            }
+
+            let mut start_idx = 0usize;
+            if real_words.len() > phrase_words.len() {
+                if let Some((w0, _)) = real_words.first() {
+                    if w0.eq_ignore_ascii_case("hey")
+                        && phrase_words
+                            .first()
+                            .is_some_and(|pw| !pw.eq_ignore_ascii_case(w0))
+                    {
+                        start_idx = 1;
+                    }
+                }
+            }
+
+            let mut first_word_conf = 1.0f64;
+            let mut min_word_conf = 1.0f64;
+            let mut word_sum = 0.0f64;
+            let mut matched_words = 0usize;
+            for (_, wc) in real_words.iter().skip(start_idx) {
+                if matched_words == 0 {
+                    first_word_conf = *wc;
+                }
+                if *wc < min_word_conf {
+                    min_word_conf = *wc;
+                }
+                word_sum += *wc;
+                matched_words += 1;
+            }
+
+            let avg_word_conf = if matched_words > 0 {
+                word_sum / matched_words as f64
+            } else {
+                conf
+            };
+
+            // Keep spoken words out of disk logs for privacy; log numeric confidence metrics only.
+            let meta = format!(
+                "{:.2}:avg={:.2}:w0={:.2}:wmin={:.2}:wild={}",
+                conf, avg_word_conf, first_word_conf, min_word_conf, wildcard_count
+            );
+
+            if muted {
+                return SapiMatch::Ignored;
+            }
+
+            if ai_verify {
+                let stage1_pass = (conf >= 0.42 && avg_word_conf >= 0.36)
+                    || (first_word_conf >= 0.55 && avg_word_conf >= 0.32);
+                if stage1_pass {
+                    if let Some(wav_path) = write_result_wav(result, elem_count, temp_dir) {
+                        return SapiMatch::Candidate { wav_path, meta };
+                    }
+                }
+                return SapiMatch::Low(meta);
+            }
+
+            let req_conf = if wildcard_count == 0 { 0.76 } else { 0.80 };
+            let req_avg = if wildcard_count == 0 { 0.78 } else { 0.80 };
+            let req_first = if wildcard_count == 0 { 0.62 } else { 0.66 };
+            let req_min = if wildcard_count == 0 { 0.52 } else { 0.55 };
+
+            let words_valid = wildcard_count <= 1
+                && if phrase_words.len() < 2 {
+                    avg_word_conf >= req_avg
+                } else {
+                    matched_words >= phrase_words.len()
+                        && avg_word_conf >= req_avg
+                        && first_word_conf >= req_first
+                        && min_word_conf >= req_min
+                };
+
+            if conf >= req_conf && words_valid {
+                SapiMatch::Trigger(meta)
+            } else {
+                SapiMatch::Low(meta)
+            }
+        }
+    }
+
+    /// Returns `true` if the SAPI audio stream ended (e.g. mic unplug / sleep-wake) and needs rebuild.
+    pub fn poll_events(
+        context: &ISpRecoContext,
+        phrase_words: &[String],
+        ai_verify: bool,
+        muted: bool,
+        temp_dir: &Path,
+        mut on_match: impl FnMut(SapiMatch),
+    ) -> bool {
+        let mut events = [SPEVENT::default(); 8];
+        let mut stream_ended = false;
+        loop {
+            let mut fetched = 0u32;
+            let ok = unsafe {
+                context
+                    .GetEvents(events.len() as u32, events.as_mut_ptr(), &mut fetched)
+                    .is_ok()
+            };
+            if !ok {
+                return true;
+            }
+            if fetched == 0 {
+                break;
+            }
+            for ev in &events[..fetched as usize] {
+                let event_id = (ev._bitfield as u32) & 0xFFFF;
+                let lparam_type = ((ev._bitfield as u32) >> 16) & 0xFFFF;
+                let lparam = ev.lParam.0;
+
+                if event_id == SPEI_END_SR_STREAM.0 as u32 {
+                    stream_ended = true;
+                }
+
+                if lparam_type == SPET_LPARAM_IS_OBJECT.0 as u32 && lparam != 0 {
+                    if event_id == SPEI_RECOGNITION.0 as u32 {
+                        let result = unsafe { ISpRecoResult::from_raw(lparam as *mut _) };
+                        let m = evaluate_result(&result, phrase_words, ai_verify, muted, temp_dir);
+                        on_match(m);
+                    } else {
+                        let _drop_obj = unsafe { IUnknown::from_raw(lparam as *mut _) };
+                    }
+                } else if lparam_type == SPET_LPARAM_IS_TOKEN.0 as u32 && lparam != 0 {
+                    let _drop_tok = unsafe { IUnknown::from_raw(lparam as *mut _) };
+                } else if (lparam_type == SPET_LPARAM_IS_POINTER.0 as u32
+                    || lparam_type == SPET_LPARAM_IS_STRING.0 as u32)
+                    && lparam != 0
+                {
+                    unsafe { CoTaskMemFree(Some(lparam as *const core::ffi::c_void)) };
+                }
+            }
+            if (fetched as usize) < events.len() {
+                break;
+            }
+        }
+        stream_ended
+    }
+
+    pub fn sweep_stale_temp_wavs(temp_dir: &Path) {
+        if let Ok(entries) = std::fs::read_dir(temp_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                if s.starts_with("clippy-vt-") && s.ends_with(".wav") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
         }
     }
 }
@@ -279,409 +952,163 @@ pub fn start_voice_trigger(
 ) -> VoiceTriggerHandle {
     let phrase = sanitize_voice_phrase(raw_phrase);
     let stop = Arc::new(AtomicBool::new(false));
-    let child_slot: Arc<parking_lot::Mutex<Option<Child>>> = Arc::new(parking_lot::Mutex::new(None));
     let on_trigger = Arc::new(on_trigger);
 
     let stop_c = stop.clone();
-    let child_c = child_slot.clone();
     let phrase_c = phrase.clone();
 
     let thread = std::thread::spawn(move || {
-        // Two-stage offline voice trigger:
-        // - Stage 1 (always-on, ~0.1% CPU): Windows SAPI 5 continuous recognizer
+        // Two-stage offline voice trigger (100% native Win32 SAPI COM, zero PowerShell):
+        // - Stage 1 (always-on, ~0.1% CPU): Windows SAPI 5 in-proc continuous recognizer
         // - Stage 2 (on-demand ~0.6s, 0% idle CPU): when local Whisper is installed, SAPI
-        //   runs in high-recall candidate mode (catching fast/casual/mid-sentence speech) and
-        //   hands the exact utterance WAV to whisper-cli.exe for near-zero false positives.
+        //   runs in high-recall candidate mode and hands the utterance WAV to whisper-cli.exe
+        //   for near-zero false positives.
         // - Fallback (no Whisper installed): tightened standalone SAPI word-confidence gates.
-        let parent_pid = std::process::id();
-        let cs_phrase = phrase_c.replace('\\', "").replace('"', "");
+        let _com = native_sapi::ComGuard::init();
         let whisper_pair = clippy_core::subtitles::find_fastest_whisper_pair();
-        let ai_verify = if whisper_pair.is_some() { 1 } else { 0 };
-        let temp_dir_cs = std::env::temp_dir()
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "");
-
-        let script = format!(
-            r#"
-$ErrorActionPreference = 'Stop'
-$code = @'
-using System;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.Globalization;
-using System.IO;
-using System.Speech.Recognition;
-using System.Threading;
-
-public class ClippyVoiceListener {{
-    private static SpeechRecognitionEngine CreateEngine() {{
-        try {{
-            return new SpeechRecognitionEngine();
-        }} catch {{
-            var installed = SpeechRecognitionEngine.InstalledRecognizers();
-            RecognizerInfo pick = null;
-            foreach (var r in installed) {{
-                if (r.Culture.TwoLetterISOLanguageName.Equals("en", StringComparison.OrdinalIgnoreCase)) {{
-                    pick = r;
-                    break;
-                }}
-            }}
-            if (pick == null && installed.Count > 0) pick = installed[0];
-            if (pick == null) throw new InvalidOperationException("No Windows Speech recognizer installed");
-            return new SpeechRecognitionEngine(pick);
-        }}
-    }}
-
-    public static void Run(int parentPid, string phrase, int aiVerify, string tempDir) {{
-        var exitEvent = new ManualResetEventSlim(false);
-        var watcher = new Thread(() => {{
-            try {{
-                var p = Process.GetProcessById(parentPid);
-                p.WaitForExit();
-            }} catch {{}}
-            exitEvent.Set();
-        }});
-        watcher.IsBackground = true;
-        watcher.Start();
-
-        var phraseWords = phrase.Split(new[] {{ ' ' }}, StringSplitOptions.RemoveEmptyEntries);
-
-        using (var rec = CreateEngine()) {{
-            rec.SetInputToDefaultAudioDevice();
-            rec.InitialSilenceTimeout = TimeSpan.Zero;
-            rec.BabbleTimeout = TimeSpan.Zero;
-            rec.EndSilenceTimeout = TimeSpan.FromMilliseconds(450);
-            rec.EndSilenceTimeoutAmbiguous = TimeSpan.FromMilliseconds(600);
-            try {{ rec.UpdateRecognizerSetting("CFGConfidenceRejectionThreshold", aiVerify == 1 ? 30 : 45); }} catch {{}}
-            try {{ rec.UpdateRecognizerSetting("AdaptationOn", 0); }} catch {{}}
-
-            var choices = new Choices();
-            choices.Add(phrase);
-            choices.Add("hey " + phrase);
-            if (phrase == "clippy clip that") {{
-                choices.Add("clippy clipped that");
-                choices.Add("hey clippy clipped that");
-            }}
-
-            var gbExact = new GrammarBuilder();
-            gbExact.Append(choices);
-            rec.LoadGrammar(new Grammar(gbExact) {{ Name = "exact", Weight = 1.0f }});
-
-            var gbBefore = new GrammarBuilder();
-            gbBefore.AppendWildcard();
-            gbBefore.Append(choices);
-            rec.LoadGrammar(new Grammar(gbBefore) {{ Name = "wild_before", Weight = 0.65f }});
-
-            var gbAfter = new GrammarBuilder();
-            gbAfter.Append(choices);
-            gbAfter.AppendWildcard();
-            rec.LoadGrammar(new Grammar(gbAfter) {{ Name = "wild_after", Weight = 0.65f }});
-
-            if (aiVerify == 1) {{
-                // Mid-sentence triggers are safe when Stage-2 Whisper verifies the exact audio
-                var gbBoth = new GrammarBuilder();
-                gbBoth.AppendWildcard();
-                gbBoth.Append(choices);
-                gbBoth.AppendWildcard();
-                rec.LoadGrammar(new Grammar(gbBoth) {{ Name = "wild_both", Weight = 0.55f }});
-            }}
-
-            // Competing suffix decoys prevent "clip that" alone from triggering multi-word wake phrases
-            var decoySet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (phraseWords.Length >= 2) {{
-                for (int i = 1; i < phraseWords.Length; i++) {{
-                    string suffix = string.Join(" ", phraseWords, i, phraseWords.Length - i);
-                    if (!suffix.Equals(phrase, StringComparison.OrdinalIgnoreCase)) {{
-                        decoySet.Add(suffix);
-                        decoySet.Add("bro " + suffix);
-                        decoySet.Add("yo " + suffix);
-                        decoySet.Add("please " + suffix);
-                    }}
-                }}
-            }}
-            string[] commonDecoys = new[] {{
-                "clip that", "clip it", "clipped that", "save that", "click that"
-            }};
-            foreach (var d in commonDecoys) {{
-                if (!d.Equals(phrase, StringComparison.OrdinalIgnoreCase)) {{
-                    decoySet.Add(d);
-                }}
-            }}
-            if (decoySet.Count > 0) {{
-                var decoyChoices = new Choices();
-                foreach (var d in decoySet) decoyChoices.Add(d);
-                var gbDecoy = new GrammarBuilder();
-                gbDecoy.Append(decoyChoices);
-                rec.LoadGrammar(new Grammar(gbDecoy) {{ Name = "decoy", Weight = 0.9f }});
-            }}
-
-            var gbGarbage = new GrammarBuilder();
-            gbGarbage.AppendWildcard();
-            rec.LoadGrammar(new Grammar(gbGarbage) {{ Name = "garbage", Weight = 0.85f }});
-
-            rec.SpeechRecognized += (s, e) => {{
-                if (e.Result == null || e.Result.Grammar == null) return;
-                string gName = e.Result.Grammar.Name ?? "";
-                if (gName == "garbage" || gName == "decoy") {{
-                    return;
-                }}
-
-                double conf = Math.Round(e.Result.Confidence, 2);
-                int wildcardCount = 0;
-                double minWordConf = 1.0;
-                double firstWordConf = 1.0;
-                double wordSum = 0.0;
-                int matchedWords = 0;
-                if (e.Result.Words != null) {{
-                    var realWords = new List<RecognizedWordUnit>();
-                    foreach (var wu in e.Result.Words) {{
-                        string wt = (wu.Text ?? "").Trim();
-                        if (wt == "...") {{
-                            wildcardCount++;
-                        }} else if (wt.Length > 0) {{
-                            realWords.Add(wu);
-                        }}
-                    }}
-                    int startIdx = 0;
-                    if (realWords.Count > phraseWords.Length) {{
-                        string w0 = (realWords[0].Text ?? "").Trim();
-                        if (w0.Equals("hey", StringComparison.OrdinalIgnoreCase)
-                            && !phraseWords[0].Equals(w0, StringComparison.OrdinalIgnoreCase)) {{
-                            startIdx = 1;
-                        }}
-                    }}
-                    for (int i = startIdx; i < realWords.Count; i++) {{
-                        double wc = realWords[i].Confidence;
-                        if (matchedWords == 0) firstWordConf = wc;
-                        if (wc < minWordConf) minWordConf = wc;
-                        wordSum += wc;
-                        matchedWords++;
-                    }}
-                }}
-
-                double avgWordConf = matchedWords > 0 ? (wordSum / matchedWords) : e.Result.Confidence;
-                string meta = conf.ToString("0.00", CultureInfo.InvariantCulture)
-                    + ":avg=" + Math.Round(avgWordConf, 2).ToString("0.00", CultureInfo.InvariantCulture)
-                    + ":w0=" + Math.Round(firstWordConf, 2).ToString("0.00", CultureInfo.InvariantCulture)
-                    + ":wmin=" + Math.Round(minWordConf, 2).ToString("0.00", CultureInfo.InvariantCulture)
-                    + ":wild=" + wildcardCount
-                    + ":" + e.Result.Text;
-
-                if (aiVerify == 1 && e.Result.Audio != null) {{
-                    // High-recall Stage-1 gate: let fast/casual speech through to Whisper verification
-                    bool stage1Pass = (e.Result.Confidence >= 0.42 && avgWordConf >= 0.36)
-                        || (firstWordConf >= 0.55 && avgWordConf >= 0.32);
-                    if (stage1Pass) {{
-                        try {{
-                            string wavPath = Path.Combine(tempDir, "clippy-vt-" + Guid.NewGuid().ToString("N") + ".wav");
-                            using (var fs = File.Create(wavPath)) {{
-                                e.Result.Audio.WriteToWaveStream(fs);
-                            }}
-                            Console.Out.WriteLine("CANDIDATE|" + wavPath + "|" + meta);
-                            Console.Out.Flush();
-                        }} catch {{}}
-                    }} else {{
-                        Console.Out.WriteLine("LOW:" + meta);
-                        Console.Out.Flush();
-                    }}
-                    return;
-                }}
-
-                // Tightened standalone SAPI fallback (when Whisper isn't installed)
-                double reqConf = wildcardCount == 0 ? 0.76 : 0.80;
-                double reqAvg = wildcardCount == 0 ? 0.78 : 0.80;
-                double reqFirst = wildcardCount == 0 ? 0.62 : 0.66;
-                double reqMin = wildcardCount == 0 ? 0.52 : 0.55;
-
-                bool wordsValid = wildcardCount <= 1 && (phraseWords.Length < 2
-                    ? (avgWordConf >= reqAvg)
-                    : (matchedWords >= phraseWords.Length
-                        && avgWordConf >= reqAvg
-                        && firstWordConf >= reqFirst
-                        && minWordConf >= reqMin));
-
-                if (e.Result.Confidence >= reqConf && wordsValid) {{
-                    Console.Out.WriteLine("TRIGGER:" + meta);
-                    Console.Out.Flush();
-                }} else {{
-                    Console.Out.WriteLine("LOW:" + meta);
-                    Console.Out.Flush();
-                }}
-            }};
-
-            rec.RecognizeAsync(RecognizeMode.Multiple);
-            Console.Out.WriteLine("READY:" + rec.RecognizerInfo.Culture.Name + (aiVerify == 1 ? "+whisper" : "+sapi"));
-            Console.Out.Flush();
-
-            exitEvent.Wait();
-            try {{ rec.RecognizeAsyncCancel(); }} catch {{}}
-        }}
-    }}
-}}
-'@
-Add-Type -TypeDefinition $code -ReferencedAssemblies System.Speech
-[ClippyVoiceListener]::Run({parent_pid}, "{cs_phrase}", {ai_verify}, "{temp_dir_cs}")
-"#
-        );
+        let ai_verify = whisper_pair.is_some();
+        let temp_dir = std::env::temp_dir();
+        native_sapi::sweep_stale_temp_wavs(&temp_dir);
+        let phrase_words: Vec<String> = phrase_c.split_whitespace().map(String::from).collect();
 
         let last_fired = Arc::new(parking_lot::Mutex::new(
             Instant::now() - Duration::from_secs(30),
         ));
         let verifying = Arc::new(AtomicBool::new(false));
         const COOLDOWN: Duration = Duration::from_secs(3);
+        let mut warned_unavailable = false;
 
         while !stop_c.load(Ordering::Relaxed) {
-            let mut cmd = Command::new("powershell.exe");
-            cmd.args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                &script,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW);
-
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
+            let session = match native_sapi::init_session(&phrase_c, ai_verify, true) {
+                Ok(s) => {
+                    warned_unavailable = false;
+                    s
+                }
                 Err(e) => {
-                    warn!("could not start offline voice trigger: {e}");
-                    break;
+                    if !warned_unavailable {
+                        warn!("native Windows Speech recognizer unavailable: {e}");
+                        warned_unavailable = true;
+                    }
+                    // Back off before retrying in case an audio device wasn't ready yet
+                    for _ in 0..50 {
+                        if stop_c.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    continue;
                 }
             };
 
-            let Some(stdout) = child.stdout.take() else {
-                let _ = child.kill();
-                break;
-            };
-            if let Some(stderr) = child.stderr.take() {
-                std::thread::spawn(move || {
-                    let err_reader = BufReader::new(stderr);
-                    for line in err_reader.lines().map_while(Result::ok) {
-                        let t = line.trim();
-                        if !t.is_empty() {
-                            warn!("voice trigger stderr: {t}");
-                        }
-                    }
-                });
-            }
-            *child_c.lock() = Some(child);
+            info!(
+                "offline voice trigger active (native-sapi:0x{:04x}+{}) for phrase: \"{}\"",
+                session.lang_id,
+                if ai_verify { "whisper" } else { "sapi" },
+                phrase_c
+            );
 
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
+            while !stop_c.load(Ordering::Relaxed) {
+                let _ = unsafe { session.context.WaitForNotifyEvent(250) };
                 if stop_c.load(Ordering::Relaxed) {
                     break;
                 }
-                let Ok(text) = line else {
-                    break;
-                };
-                let trimmed = text.trim();
-                if trimmed == "READY" || trimmed.starts_with("READY:") {
-                    info!("offline voice trigger active ({trimmed}) for phrase: \"{phrase_c}\"");
-                } else if let Some(rest) = trimmed.strip_prefix("CANDIDATE|") {
-                    let mut parts = rest.splitn(2, '|');
-                    let wav_str = parts.next().unwrap_or("");
-                    let meta = parts.next().unwrap_or("").to_string();
-                    let wav_path = PathBuf::from(wav_str);
 
-                    if mic_muted.load(Ordering::Relaxed) {
-                        let _ = std::fs::remove_file(&wav_path);
-                        continue;
-                    }
-                    if last_fired.lock().elapsed() < COOLDOWN {
-                        let _ = std::fs::remove_file(&wav_path);
-                        continue;
-                    }
-                    let Some((cli, model)) = whisper_pair.clone() else {
-                        let _ = std::fs::remove_file(&wav_path);
-                        continue;
-                    };
-                    if verifying
-                        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                        .is_err()
-                    {
-                        let _ = std::fs::remove_file(&wav_path);
-                        continue;
-                    }
-
-                    let verifying_c = verifying.clone();
-                    let last_fired_c = last_fired.clone();
-                    let phrase_v = phrase_c.clone();
-                    let on_trigger_c = on_trigger.clone();
-                    let mic_muted_c = mic_muted.clone();
-                    let stop_v = stop_c.clone();
-
-                    std::thread::spawn(move || {
-                        struct Guard(Arc<AtomicBool>);
-                        impl Drop for Guard {
-                            fn drop(&mut self) {
-                                self.0.store(false, Ordering::Release);
+                let stream_ended = native_sapi::poll_events(
+                    &session.context,
+                    &phrase_words,
+                    ai_verify,
+                    mic_muted.load(Ordering::Relaxed),
+                    &temp_dir,
+                    |m| match m {
+                        native_sapi::SapiMatch::Ignored => {}
+                        native_sapi::SapiMatch::Low(meta) => {
+                            tracing::debug!("voice trigger near-miss ({meta})");
+                        }
+                        native_sapi::SapiMatch::Trigger(meta) => {
+                            if mic_muted.load(Ordering::Relaxed) {
+                                return;
                             }
-                        }
-                        let _guard = Guard(verifying_c);
-
-                        let (matched, transcript) =
-                            verify_candidate_with_whisper(&wav_path, &cli, &model, &phrase_v);
-                        if stop_v.load(Ordering::Relaxed) || mic_muted_c.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        if matched {
-                            let mut lf = last_fired_c.lock();
+                            let mut lf = last_fired.lock();
                             if lf.elapsed() >= COOLDOWN {
                                 *lf = Instant::now();
                                 drop(lf);
-                                info!(
-                                    "voice trigger verified by Whisper (\"{transcript}\", sapi={meta}) — saving clip"
-                                );
-                                on_trigger_c();
+                                info!("voice trigger matched ({meta}) — saving clip");
+                                on_trigger();
                             }
-                        } else {
-                            info!(
-                                "voice trigger rejected by Whisper (\"{transcript}\", sapi={meta})"
-                            );
                         }
-                    });
-                } else if trimmed.starts_with("TRIGGER:") {
-                    if mic_muted.load(Ordering::Relaxed) {
-                        continue;
-                    }
-                    let mut lf = last_fired.lock();
-                    if lf.elapsed() >= COOLDOWN {
-                        *lf = Instant::now();
-                        drop(lf);
-                        info!("voice trigger matched \"{phrase_c}\" ({trimmed}) — saving clip");
-                        on_trigger();
-                    }
-                } else if trimmed.starts_with("LOW:") {
-                    info!("voice trigger near-miss ({trimmed})");
-                }
-            }
+                        native_sapi::SapiMatch::Candidate { wav_path, meta } => {
+                            if mic_muted.load(Ordering::Relaxed)
+                                || last_fired.lock().elapsed() < COOLDOWN
+                            {
+                                let _ = std::fs::remove_file(&wav_path);
+                                return;
+                            }
+                            let Some((cli, model)) = whisper_pair.clone() else {
+                                let _ = std::fs::remove_file(&wav_path);
+                                return;
+                            };
+                            if verifying
+                                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                                .is_err()
+                            {
+                                let _ = std::fs::remove_file(&wav_path);
+                                return;
+                            }
 
-            if let Some(mut c) = child_c.lock().take() {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
+                            let verifying_c = verifying.clone();
+                            let last_fired_c = last_fired.clone();
+                            let phrase_v = phrase_c.clone();
+                            let on_trigger_c = on_trigger.clone();
+                            let mic_muted_c = mic_muted.clone();
+                            let stop_v = stop_c.clone();
 
-            if stop_c.load(Ordering::Relaxed) {
-                break;
-            }
-            for _ in 0..50 {
-                if stop_c.load(Ordering::Relaxed) {
+                            std::thread::spawn(move || {
+                                struct Guard(Arc<AtomicBool>);
+                                impl Drop for Guard {
+                                    fn drop(&mut self) {
+                                        self.0.store(false, Ordering::Release);
+                                    }
+                                }
+                                let _guard = Guard(verifying_c);
+
+                                let (matched, _transcript) = verify_candidate_with_whisper(
+                                    &wav_path, &cli, &model, &phrase_v,
+                                );
+                                if stop_v.load(Ordering::Relaxed)
+                                    || mic_muted_c.load(Ordering::Relaxed)
+                                {
+                                    return;
+                                }
+                                if matched {
+                                    let mut lf = last_fired_c.lock();
+                                    if lf.elapsed() >= COOLDOWN {
+                                        *lf = Instant::now();
+                                        drop(lf);
+                                        info!(
+                                            "voice trigger verified by Whisper (sapi={meta}) — saving clip"
+                                        );
+                                        on_trigger_c();
+                                    }
+                                } else {
+                                    tracing::debug!(
+                                        "voice trigger rejected by Whisper (sapi={meta})"
+                                    );
+                                }
+                            });
+                        }
+                    },
+                );
+                if stream_ended {
+                    info!("Windows Speech audio stream ended — reinitializing voice trigger");
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(100));
             }
+            drop(session);
         }
     });
 
     VoiceTriggerHandle {
         stop,
-        child: child_slot,
         thread: Some(thread),
         phrase,
     }
@@ -695,7 +1122,6 @@ pub fn start_voice_trigger(
 ) -> VoiceTriggerHandle {
     VoiceTriggerHandle {
         stop: Arc::new(AtomicBool::new(true)),
-        child: Arc::new(parking_lot::Mutex::new(None)),
         thread: None,
         phrase: sanitize_voice_phrase(raw_phrase),
     }
@@ -707,7 +1133,10 @@ mod tests {
 
     #[test]
     fn sanitizes_voice_phrase_safely() {
-        assert_eq!(sanitize_voice_phrase("Clippy, clip that!"), "clippy clip that");
+        assert_eq!(
+            sanitize_voice_phrase("Clippy, clip that!"),
+            "clippy clip that"
+        );
         assert_eq!(sanitize_voice_phrase("   "), "clippy clip that");
         assert_eq!(
             sanitize_voice_phrase("clip that; $(whoami)"),
@@ -717,7 +1146,6 @@ mod tests {
 
     #[test]
     fn whisper_phrase_verifier_accepts_real_and_rejects_false_positives() {
-        // Real utterances (including mid-sentence, punctuation, and Clippy spellings)
         assert!(whisper_transcript_matches_phrase(
             "Clippy, clip that!",
             "clippy clip that"
@@ -739,7 +1167,6 @@ mod tests {
             "leo clip that"
         ));
 
-        // False positives and partial suffix utterances MUST be rejected
         assert!(!whisper_transcript_matches_phrase(
             "Clip that.",
             "leo clip that"
@@ -760,5 +1187,15 @@ mod tests {
             "clippy said something else then clip that",
             "clippy clip that"
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_sapi_engine_initializes_and_compiles_grammar() {
+        let _com = native_sapi::ComGuard::init();
+        let session = native_sapi::init_session("clippy clip that", true, false)
+            .expect("Windows SAPI 5 recognizer should initialize and compile grammar cleanly");
+        assert_ne!(session.lang_id, 0);
+        drop(session);
     }
 }

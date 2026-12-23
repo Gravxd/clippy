@@ -10,7 +10,11 @@ $repoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $installDir = Join-Path $env:LOCALAPPDATA "Programs\Clippy"
 $releaseDir = Join-Path $repoRoot "target\release"
 $iconSrc = Join-Path $repoRoot "apps\ui\src-tauri\icons\icon.ico"
-$version = "0.1.4"
+$version = "0.1.14"
+$cargoToml = Get-Content (Join-Path $repoRoot "Cargo.toml") -Raw -ErrorAction SilentlyContinue
+if ($cargoToml -match 'version\s*=\s*"([^"]+)"') {
+    $version = $Matches[1]
+}
 
 if ($Rebuild) {
     $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
@@ -35,9 +39,15 @@ if (-not (Test-Path $uiSrc) -or -not (Test-Path $bgSrc)) {
 
 $uiWasRunning = $null -ne (Get-Process -Name "clippy-ui" -ErrorAction SilentlyContinue)
 
-# Gracefully stop running Clippy processes and wait until file locks fully release
+# Gracefully stop running Clippy processes (with IPC auth token) and wait until file locks release
 try {
-    Invoke-RestMethod -Uri "http://127.0.0.1:47821/command" -Method Post -Body '{"type":"shutdown"}' -ContentType "application/json" -TimeoutSec 1 | Out-Null
+    $tokFile = Join-Path $env:APPDATA "Clippy\Clippy\data\ipc.token"
+    $headers = @{}
+    if (Test-Path $tokFile) {
+        $tok = (Get-Content $tokFile -Raw).Trim()
+        if ($tok.Length -ge 32) { $headers["X-Clippy-Token"] = $tok }
+    }
+    Invoke-RestMethod -Uri "http://127.0.0.1:47821/command" -Method Post -Headers $headers -Body '{"type":"shutdown"}' -ContentType "application/json" -TimeoutSec 2 | Out-Null
 } catch {}
 
 for ($i = 0; $i -lt 15; $i++) {

@@ -1210,7 +1210,14 @@ fn export_edited_clip_inner(
             if target.extension().is_none() {
                 target.set_extension("mp4");
             }
-            if target == Path::new(&clip.file_path) {
+            let norm = |path: &Path| -> String {
+                fs::canonicalize(path)
+                    .unwrap_or_else(|_| path.to_path_buf())
+                    .to_string_lossy()
+                    .replace('/', "\\")
+                    .to_ascii_lowercase()
+            };
+            if norm(&target) == norm(Path::new(&clip.file_path)) {
                 anyhow::bail!(
                     "Choose a different filename or folder so your original clip isn't overwritten."
                 );
@@ -3305,7 +3312,12 @@ pub fn extract_bookmark_clip(
         clip_type: "clip".to_string(),
         tags: vec!["bookmark".to_string()],
         tracks: clip.tracks.clone(),
-        edits: ClipEdits::default(),
+        edits: ClipEdits {
+            privacy_boxes: clip.edits.privacy_boxes.clone(),
+            track_volumes: clip.edits.track_volumes.clone(),
+            track_mutes: clip.edits.track_mutes.clone(),
+            ..ClipEdits::default()
+        },
         bookmarks: vec![(bookmark_secs - start).max(0.0)],
     };
 

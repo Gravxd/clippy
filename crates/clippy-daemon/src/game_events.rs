@@ -5,7 +5,6 @@
 use crate::buffer::ClipExtras;
 use chrono::Local;
 use clippy_core::config::{GameEventAction, GameEventSettings};
-use clippy_core::db::normalize_tags;
 use clippy_core::ipc::{DaemonStatus, GameEventSummary};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -18,14 +17,18 @@ pub const MAX_CLIP_DELAY_SECS: u32 = 15;
 const BUCKET_BURST: f64 = 5.0;
 const BUCKET_REFILL_PER_SEC: f64 = 12.0 / 60.0;
 const EVENT_COOLDOWN: Duration = Duration::from_secs(2);
-const CLIP_FLOOR: Duration = Duration::from_secs(20);
+const MIN_CLIP_COOLDOWN_SECS: u32 = 5;
+const MAX_CLIP_COOLDOWN_SECS: u32 = 300;
 const CLIP_HARD_WINDOW: Duration = Duration::from_secs(MAX_CLIP_DELAY_SECS as u64);
 const HOUR: Duration = Duration::from_secs(3600);
 const MAX_AGO_MS: f64 = 10_000.0;
-const MAX_TITLE_TAGS: usize = 8;
+const CLIP_SECS_RANGE: (f64, f64) = (5.0, 600.0);
 
 pub fn is_cfx_nui_origin(origin: &str) -> bool {
-    origin.strip_prefix("https://cfx-nui-").is_some_and(|name| {
+    let rest = origin
+        .strip_prefix("https://cfx-nui-")
+        .or_else(|| origin.strip_prefix("nui://"));
+    rest.is_some_and(|name| {
         (1..=64).contains(&name.len())
             && name
                 .bytes()
@@ -81,18 +84,6 @@ fn clean_tag(raw: &str) -> String {
         .to_string()
 }
 
-fn slug(raw: &str) -> String {
-    let mut out = String::new();
-    for c in raw.to_lowercase().chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c);
-        } else if !out.is_empty() && !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    out.trim_end_matches('-').chars().take(32).collect()
-}
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RawServer {
@@ -108,6 +99,8 @@ struct RawEvent {
     label: String,
     ago_ms: f64,
     note: String,
+    action: String,
+    clip_secs: f64,
     tags: Value,
     server: RawServer,
     context: Value,
@@ -116,7 +109,6 @@ struct RawEvent {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EventContext {
     pub weapon: String,
-    pub other_name: String,
     pub other_id: Option<u32>,
     pub zone: String,
 }
@@ -131,7 +123,6 @@ impl EventContext {
         };
         Self {
             weapon: text("weapon", 32),
-            other_name: text("other_name", 32),
             other_id: map
                 .get("other_id")
                 .and_then(Value::as_u64)
@@ -149,6 +140,10 @@ pub struct GameEvent {
     pub label: String,
     pub ago_ms: u32,
     pub note: String,
+    /// What the player picked for this event in game, if the integration offers the choice.
+    pub action: Option<GameEventAction>,
+    /// Requested clip length; the configured replay length when absent.
+    pub clip_secs: Option<u32>,
     pub tags: Vec<String>,
     pub server_name: String,
     pub server_endpoint: String,
@@ -188,6 +183,13 @@ pub fn parse_event(body: &[u8]) -> Option<GameEvent> {
     } else {
         0
     };
+    let action = match raw.action.as_str() {
+        "clip" => Some(GameEventAction::Clip),
+        "bookmark" => Some(GameEventAction::Bookmark),
+        _ => None,
+    };
+    let clip_secs = (raw.clip_secs > 0.0)
+        .then(|| raw.clip_secs.clamp(CLIP_SECS_RANGE.0, CLIP_SECS_RANGE.1) as u32);
     let tags = raw
         .tags
         .as_array()
@@ -205,6 +207,8 @@ pub fn parse_event(body: &[u8]) -> Option<GameEvent> {
         label,
         ago_ms,
         note: clean_text(&raw.note, 120),
+        action,
+        clip_secs,
         tags,
         server_name: clean_text(&raw.server.name, 64),
         server_endpoint: clean_text(&raw.server.endpoint, 64),
@@ -216,7 +220,24 @@ pub fn parse_event(body: &[u8]) -> Option<GameEvent> {
     })
 }
 
-/// Bookmark note such as `Headshot · Pistol · vs John (#12) · Mission Row`.
+/// Enabled events drop a timeline bookmark when Full Session / Long Recording is active,
+/// or save a clip in Instant Replay mode. Off in Clippy always stays off.
+pub fn resolve_action(
+    ev: &GameEvent,
+    settings: &GameEventSettings,
+    long_recording: bool,
+) -> GameEventAction {
+    if settings.action_for(&ev.event) == GameEventAction::Off {
+        return GameEventAction::Off;
+    }
+    if long_recording {
+        GameEventAction::Bookmark
+    } else {
+        GameEventAction::Clip
+    }
+}
+
+/// Bookmark note such as `Headshot · Pistol · vs #12 · Mission Row` (IDs only, never player names).
 pub fn bookmark_note(ev: &GameEvent, settings: &GameEventSettings) -> String {
     if !settings.store_context_notes {
         return ev.label.clone();
@@ -226,27 +247,21 @@ pub fn bookmark_note(ev: &GameEvent, settings: &GameEventSettings) -> String {
     if !ctx.weapon.is_empty() {
         parts.push(ctx.weapon.clone());
     }
-    if settings.store_player_names {
-        let other = match (ctx.other_name.is_empty(), ctx.other_id) {
-            (false, Some(id)) => Some(format!("vs {} (#{id})", ctx.other_name)),
-            (false, None) => Some(format!("vs {}", ctx.other_name)),
-            (true, Some(id)) => Some(format!("vs #{id}")),
-            (true, None) => None,
-        };
-        parts.extend(other);
-    }
-    if !ctx.zone.is_empty() {
-        parts.push(ctx.zone.clone());
+    if let Some(id) = ctx.other_id {
+        parts.push(format!("vs #{id}"));
     }
     if !ev.note.is_empty() {
         parts.push(ev.note.clone());
+    }
+    if !ctx.zone.is_empty() {
+        parts.push(ctx.zone.clone());
     }
     parts.join(" · ")
 }
 
 /// Rate limits for one IPC thread. Clip windows mirror [`PendingEventClip`] so a burst of
-/// clip-worthy events becomes a single clip, and further clips are held to a 20 s floor and
-/// an hourly cap (excess clips are downgraded to bookmarks, never dropped).
+/// clip-worthy events becomes a single clip, and further clips wait for the configured cooldown
+/// and hourly safety cap (excess clips are downgraded to bookmarks, never dropped).
 pub struct EventLimiter {
     tokens: f64,
     refilled_at: Instant,
@@ -295,7 +310,13 @@ impl EventLimiter {
 
     /// Returns `Some(true)` for a new clip, `Some(false)` to join the clip still waiting for
     /// its post-roll, or `None` when the clip must be downgraded to a bookmark.
-    pub fn clip(&mut self, now: Instant, delay: Duration, max_per_hour: u32) -> Option<bool> {
+    pub fn clip(
+        &mut self,
+        now: Instant,
+        delay: Duration,
+        cooldown: Duration,
+        max_per_hour: u32,
+    ) -> Option<bool> {
         if let Some((deadline, hard)) = self.open_clip {
             if now < deadline {
                 self.open_clip = Some(((now + delay).min(hard), hard));
@@ -309,11 +330,11 @@ impl EventLimiter {
         {
             self.clip_starts.pop_front();
         }
-        let floor_ok = self
+        let cooldown_ok = self
             .clip_starts
             .back()
-            .map_or(true, |t| now.saturating_duration_since(*t) >= CLIP_FLOOR);
-        if !floor_ok || self.clip_starts.len() >= max_per_hour as usize {
+            .map_or(true, |t| now.saturating_duration_since(*t) >= cooldown);
+        if !cooldown_ok || self.clip_starts.len() >= max_per_hour as usize {
             return None;
         }
         self.clip_starts.push_back(now);
@@ -325,6 +346,14 @@ impl EventLimiter {
 
 pub fn clip_delay(settings: &GameEventSettings) -> Duration {
     Duration::from_secs(settings.clip_delay_secs.min(MAX_CLIP_DELAY_SECS) as u64)
+}
+
+pub fn clip_cooldown(settings: &GameEventSettings) -> Duration {
+    Duration::from_secs(
+        settings
+            .clip_cooldown_secs
+            .clamp(MIN_CLIP_COOLDOWN_SECS, MAX_CLIP_COOLDOWN_SECS) as u64,
+    )
 }
 
 pub fn action_label(action: GameEventAction) -> &'static str {
@@ -349,6 +378,8 @@ pub struct AcceptedGameEvent {
 pub struct PendingEventClip {
     pub deadline: Instant,
     hard_deadline: Instant,
+    first_at: Instant,
+    last_at: Instant,
     pub events: Vec<GameEvent>,
 }
 
@@ -358,13 +389,30 @@ impl PendingEventClip {
         Self {
             deadline: (now + delay).min(hard_deadline),
             hard_deadline,
+            first_at: now,
+            last_at: now,
             events: vec![ev],
         }
     }
 
     pub fn join(&mut self, ev: GameEvent, now: Instant, delay: Duration) {
         self.deadline = (now + delay).min(self.hard_deadline);
+        self.last_at = now;
         self.events.push(ev);
+    }
+
+    /// Longest requested length, stretched so the first event keeps its lead-up when others joined.
+    /// `None` keeps the configured replay length.
+    pub fn clip_secs(&self) -> Option<u32> {
+        let longest = self
+            .events
+            .iter()
+            .map(|e| e.clip_secs)
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .max()?;
+        let span = self.last_at.saturating_duration_since(self.first_at);
+        Some(longest + span.as_secs_f64().ceil() as u32)
     }
 }
 
@@ -399,29 +447,12 @@ fn clip_title(events: &[GameEvent]) -> Option<String> {
     Some(parts.join(" · "))
 }
 
-fn clip_tags(events: &[GameEvent]) -> Vec<String> {
-    let mut tags = vec!["fivem".to_string()];
-    tags.extend(events.iter().map(|e| e.event.clone()));
-    tags.extend(
-        events
-            .iter()
-            .map(|e| slug(&e.server_name))
-            .filter(|s| !s.is_empty()),
-    );
-    tags.extend(events.iter().flat_map(|e| e.tags.iter().cloned()));
-    let mut tags = normalize_tags(&tags);
-    tags.truncate(MAX_TITLE_TAGS);
-    tags
-}
-
 pub fn clip_extras(events: &[GameEvent], settings: &GameEventSettings) -> ClipExtras {
     ClipExtras {
         title_override: settings.rename_clips.then(|| clip_title(events)).flatten(),
-        tags: if settings.add_tags {
-            clip_tags(events)
-        } else {
-            Vec::new()
-        },
+        clip_type_override: Some("event".to_string()),
+        play_sound: Some(settings.play_sound),
+        tags: Vec::new(),
     }
 }
 
@@ -475,9 +506,12 @@ mod tests {
     fn origin_accepts_only_cfx_nui_https() {
         assert!(is_cfx_nui_origin("https://cfx-nui-clippy_fivem"));
         assert!(is_cfx_nui_origin("https://cfx-nui-my-resource"));
+        assert!(is_cfx_nui_origin("nui://clippy_fivem"));
         assert!(!is_cfx_nui_origin("http://cfx-nui-x"));
         assert!(!is_cfx_nui_origin("https://cfx-nui-x.evil.com"));
+        assert!(!is_cfx_nui_origin("nui://x.evil.com"));
         assert!(!is_cfx_nui_origin("https://cfx-nui-"));
+        assert!(!is_cfx_nui_origin("nui://"));
         assert!(!is_cfx_nui_origin("https://cfx-nui-x/"));
         assert!(!is_cfx_nui_origin("https://cfx-nui-x:443"));
         assert!(!is_cfx_nui_origin(&format!(
@@ -550,14 +584,15 @@ mod tests {
     fn clips_coalesce_then_respect_floor_and_hourly_cap() {
         let t0 = Instant::now();
         let delay = Duration::from_secs(4);
+        let cooldown = Duration::from_secs(20);
         let mut lim = EventLimiter::new(t0);
-        assert_eq!(lim.clip(t0, delay, 2), Some(true));
-        assert_eq!(lim.clip(t0 + Duration::from_secs(3), delay, 2), Some(false));
-        assert_eq!(lim.clip(t0 + Duration::from_secs(12), delay, 2), None);
-        assert_eq!(lim.clip(t0 + Duration::from_secs(20), delay, 2), Some(true));
-        assert_eq!(lim.clip(t0 + Duration::from_secs(60), delay, 2), None);
+        assert_eq!(lim.clip(t0, delay, cooldown, 2), Some(true));
+        assert_eq!(lim.clip(t0 + Duration::from_secs(3), delay, cooldown, 2), Some(false));
+        assert_eq!(lim.clip(t0 + Duration::from_secs(12), delay, cooldown, 2), None);
+        assert_eq!(lim.clip(t0 + Duration::from_secs(20), delay, cooldown, 2), Some(true));
+        assert_eq!(lim.clip(t0 + Duration::from_secs(60), delay, cooldown, 2), None);
         assert_eq!(
-            lim.clip(t0 + HOUR + Duration::from_secs(1), delay, 2),
+            lim.clip(t0 + HOUR + Duration::from_secs(1), delay, cooldown, 2),
             Some(true)
         );
     }
@@ -575,9 +610,56 @@ mod tests {
     }
 
     #[test]
+    fn requested_action_and_length_are_parsed_and_clamped() {
+        let ev = parse_event(br#"{"event":"kill","action":"clip","clip_secs":15}"#).unwrap();
+        assert_eq!(ev.action, Some(GameEventAction::Clip));
+        assert_eq!(ev.clip_secs, Some(15));
+        let ev = parse_event(br#"{"event":"kill","action":"delete","clip_secs":1e9}"#).unwrap();
+        assert_eq!(ev.action, None);
+        assert_eq!(ev.clip_secs, Some(600));
+        let ev = parse_event(br#"{"event":"kill","clip_secs":-4}"#).unwrap();
+        assert_eq!(ev.clip_secs, None);
+        assert_eq!(event("kill").action, None);
+        assert_eq!(event("kill").clip_secs, None);
+    }
+
+    #[test]
+    fn requested_action_overrides_rules_but_never_off() {
+        let mut settings = GameEventSettings::default();
+        let ev = event("kill");
+        // Enabled events save a clip in Instant Replay mode, or bookmark during Full Session Recording.
+        assert_eq!(resolve_action(&ev, &settings, false), GameEventAction::Clip);
+        assert_eq!(resolve_action(&ev, &settings, true), GameEventAction::Bookmark);
+        settings.rules.insert("kill".into(), GameEventAction::Off);
+        assert_eq!(resolve_action(&ev, &settings, false), GameEventAction::Off);
+        assert_eq!(resolve_action(&ev, &settings, true), GameEventAction::Off);
+    }
+
+    #[test]
+    fn joined_clips_keep_the_first_event_in_frame() {
+        let t0 = Instant::now();
+        let delay = Duration::from_secs(4);
+        let short = |secs| {
+            let mut ev = event("kill");
+            ev.clip_secs = secs;
+            ev
+        };
+        let mut pending = PendingEventClip::new(short(Some(15)), t0, delay);
+        assert_eq!(pending.clip_secs(), Some(15));
+        pending.join(short(Some(15)), t0 + Duration::from_millis(3500), delay);
+        assert_eq!(pending.clip_secs(), Some(19));
+        pending.join(short(None), t0 + Duration::from_secs(5), delay);
+        assert_eq!(pending.clip_secs(), None);
+    }
+
+    #[test]
     fn rule_resolution_uses_builtin_custom_and_default() {
         let mut settings = GameEventSettings::default();
+        assert_eq!(settings.action_for("kill"), GameEventAction::Clip);
         assert_eq!(settings.action_for("headshot"), GameEventAction::Clip);
+        assert_eq!(settings.action_for("death"), GameEventAction::Clip);
+        assert_eq!(settings.action_for("downed"), GameEventAction::Clip);
+        settings.rules.insert("death".into(), GameEventAction::Off);
         assert_eq!(settings.action_for("downed"), GameEventAction::Off);
         assert_eq!(
             settings.action_for("heist:complete"),
@@ -604,12 +686,7 @@ mod tests {
         let mut settings = GameEventSettings::default();
         assert_eq!(
             bookmark_note(&ev, &settings),
-            "Headshot · Pistol · vs John (#12) · Mission Row"
-        );
-        settings.store_player_names = false;
-        assert_eq!(
-            bookmark_note(&ev, &settings),
-            "Headshot · Pistol · Mission Row"
+            "Headshot · Pistol · vs #12 · Mission Row"
         );
         settings.store_context_notes = false;
         assert_eq!(bookmark_note(&ev, &settings), "Headshot");
@@ -619,16 +696,19 @@ mod tests {
             extras.title_override.as_deref(),
             Some("Headshot · Pistol · Example RP")
         );
-        assert_eq!(extras.tags, ["fivem", "headshot", "example-rp", "pvp"]);
+        assert_eq!(extras.clip_type_override.as_deref(), Some("event"));
+        assert_eq!(extras.play_sound, Some(true));
+        assert!(extras.tags.is_empty());
 
         let kill = event("kill");
         let triple = clip_extras(&[kill.clone(), kill.clone(), kill], &settings);
         assert_eq!(triple.title_override.as_deref(), Some("3× Kill"));
 
         settings.rename_clips = false;
-        settings.add_tags = false;
+        settings.play_sound = false;
         let plain = clip_extras(&[ev], &settings);
         assert!(plain.title_override.is_none());
+        assert_eq!(plain.play_sound, Some(false));
         assert!(plain.tags.is_empty());
     }
 

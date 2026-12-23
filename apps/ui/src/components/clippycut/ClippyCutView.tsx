@@ -40,6 +40,7 @@ import type {
 } from "../../types";
 import { api, formatBytes } from "../../api";
 import { Select } from "../Select";
+import { ConfirmModal } from "../ConfirmModal";
 import { ToggleSwitch } from "../ToggleSwitch";
 import { DEFAULT_SUBTITLE_STYLE } from "../SubtitlePanel";
 import { MediaBin, type TextPresetItem } from "./MediaBin";
@@ -92,6 +93,8 @@ export function ClippyCutView({
   projectRef.current = project;
 
   const [saveState, setSaveState] = useState<"saved" | "dirty" | "saving">("saved");
+  const editRevRef = useRef(0);
+  const [confirmDeleteProject, setConfirmDeleteProject] = useState(false);
   const [importedAssets, setImportedAssets] = useState<LocalMediaProbe[]>([]);
   const [whisperStatus, setWhisperStatus] = useState<WhisperStatus | null>(null);
   const [captionBusy, setCaptionBusy] = useState(false);
@@ -181,9 +184,10 @@ export function ClippyCutView({
     };
   }, [onDirtyChange]);
 
-  // Persist helper
+  // Persist helper (uses editRevRef so edits made mid-save are never marked saved)
   const persistProject = useCallback(
     async (target: ProjectRecord, silent = false): Promise<boolean> => {
+      const startRev = editRevRef.current;
       setSaveState("saving");
       try {
         const stamped: ProjectRecord = {
@@ -198,7 +202,7 @@ export function ClippyCutView({
             ? prev.map((p) => (p.id === stamped.id ? stamped : p))
             : [stamped, ...prev];
         });
-        setSaveState("saved");
+        setSaveState(editRevRef.current === startRev ? "saved" : "dirty");
         if (!silent) onNotify(`Saved "${stamped.name}"`);
         return true;
       } catch (e) {
@@ -367,6 +371,7 @@ export function ClippyCutView({
         setUndoStack((s) => [...s.slice(-(MAX_UNDO - 1)), snap]);
         setRedoStack([]);
       }
+      editRevRef.current += 1;
       setProject((prev) => ({
         ...prev,
         updated_at: new Date().toISOString(),
@@ -383,6 +388,7 @@ export function ClippyCutView({
     const currentSnap = structuredClone(projectRef.current.document);
     setUndoStack((s) => s.slice(0, -1));
     setRedoStack((r) => [...r.slice(-(MAX_UNDO - 1)), currentSnap]);
+    editRevRef.current += 1;
     setProject((prev) => ({
       ...prev,
       updated_at: new Date().toISOString(),
@@ -397,6 +403,7 @@ export function ClippyCutView({
     const currentSnap = structuredClone(projectRef.current.document);
     setRedoStack((r) => r.slice(0, -1));
     setUndoStack((s) => [...s.slice(-(MAX_UNDO - 1)), currentSnap]);
+    editRevRef.current += 1;
     setProject((prev) => ({
       ...prev,
       updated_at: new Date().toISOString(),
@@ -938,7 +945,11 @@ export function ClippyCutView({
     const found = projects.find((p) => p.id === id);
     if (!found || found.id === project.id) return;
     if (saveState === "dirty") {
-      await persistProject(projectRef.current, true);
+      const ok = await persistProject(projectRef.current, true);
+      if (!ok) {
+        onNotify("Save failed — stayed on current project so edits aren't lost");
+        return;
+      }
     }
     setPlaying(false);
     setPlayhead(0);
@@ -953,7 +964,11 @@ export function ClippyCutView({
 
   const handleCreateNewProject = async () => {
     if (saveState === "dirty") {
-      await persistProject(projectRef.current, true);
+      const ok = await persistProject(projectRef.current, true);
+      if (!ok) {
+        onNotify("Save failed — stayed on current project so edits aren't lost");
+        return;
+      }
     }
     const fresh = createNewProject(
       `Edit ${projects.length + 1}`,
@@ -1061,9 +1076,12 @@ export function ClippyCutView({
     if (!jobId || cancellingExport) return;
     setCancellingExport(true);
     try {
-      await api.cancelExport(jobId);
+      const cancelled = await api.cancelExport(jobId);
+      if (!cancelled) {
+        setCancellingExport(false);
+      }
     } catch {
-      // ignore if already finished
+      setCancellingExport(false);
     }
   };
 
@@ -1105,6 +1123,7 @@ export function ClippyCutView({
             value={project.name}
             onChange={(e) => {
               const name = e.target.value;
+              editRevRef.current += 1;
               setProject((p) => ({ ...p, name }));
               setSaveState("dirty");
             }}
@@ -1125,7 +1144,7 @@ export function ClippyCutView({
           {projects.some((p) => p.id === project.id) && (
             <button
               type="button"
-              onClick={handleDeleteCurrentProject}
+              onClick={() => setConfirmDeleteProject(true)}
               title="Delete this project"
               className="h-7 w-7 rounded-lg text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 flex items-center justify-center transition-colors"
             >
@@ -1640,6 +1659,18 @@ export function ClippyCutView({
         onImportAssets={handleImportAssets}
         onAddBeatMarker={handleAddBeatMarker}
         onRemoveBeatMarker={handleRemoveBeatMarker}
+      />
+
+      <ConfirmModal
+        open={confirmDeleteProject}
+        title="Delete this project?"
+        description={`"${project.name || "Untitled Edit"}" will be removed from Video Editor. Your original clips will not be deleted.`}
+        confirmLabel="Delete Project"
+        onCancel={() => setConfirmDeleteProject(false)}
+        onConfirm={() => {
+          setConfirmDeleteProject(false);
+          handleDeleteCurrentProject();
+        }}
       />
     </div>
   );

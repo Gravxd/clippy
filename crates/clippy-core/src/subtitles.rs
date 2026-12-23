@@ -164,21 +164,38 @@ pub fn find_fastest_whisper_pair() -> Option<(PathBuf, PathBuf)> {
     None
 }
 
+fn system32_tool(name: &str) -> String {
+    std::env::var("SYSTEMROOT")
+        .map(|r| {
+            PathBuf::from(r)
+                .join("System32")
+                .join(name)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_else(|_| name.to_string())
+}
+
 /// Ensures local `whisper-cli.exe` and the selected English model (`base` or `small`) are
 /// installed on-demand inside `%APPDATA%\Clippy\Clippy\data\whisper`.
 pub fn ensure_whisper_installed(model_tier: &str) -> Result<(PathBuf, PathBuf)> {
     let dir = whisper_dir();
     fs::create_dir_all(&dir)?;
 
+    let curl_exe = system32_tool("curl.exe");
+    let tar_exe = system32_tool("tar.exe");
+
     if find_whisper_cli().is_none() {
         let zip_path = dir.join("whisper-bin-x64.zip");
-        let dl_ps = format!(
-            "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing",
-            WHISPER_BIN_URL,
-            zip_path.to_string_lossy().replace('\'', "''"),
-        );
-        let out = new_hidden_cmd("powershell.exe")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &dl_ps])
+        let out = new_hidden_cmd(&curl_exe)
+            .args([
+                "-fsSL",
+                "--retry",
+                "2",
+                "-o",
+                &zip_path.to_string_lossy(),
+                WHISPER_BIN_URL,
+            ])
             .output()
             .context("failed downloading Whisper engine")?;
         if !out.status.success() || !zip_path.exists() {
@@ -192,18 +209,17 @@ pub fn ensure_whisper_installed(model_tier: &str) -> Result<(PathBuf, PathBuf)> 
             let _ = fs::remove_file(&zip_path);
             return Err(e);
         }
-        let unzip_ps = format!(
-            "$ProgressPreference='SilentlyContinue'; Expand-Archive -Path '{}' -DestinationPath '{}' -Force; Remove-Item '{}' -Force",
-            zip_path.to_string_lossy().replace('\'', "''"),
-            dir.to_string_lossy().replace('\'', "''"),
-            zip_path.to_string_lossy().replace('\'', "''"),
-        );
-        let uout = new_hidden_cmd("powershell.exe")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &unzip_ps])
+        let uout = new_hidden_cmd(&tar_exe)
+            .args([
+                "-xf",
+                &zip_path.to_string_lossy(),
+                "-C",
+                &dir.to_string_lossy(),
+            ])
             .output()
             .context("failed extracting Whisper engine")?;
+        let _ = fs::remove_file(&zip_path);
         if !uout.status.success() {
-            let _ = fs::remove_file(&zip_path);
             bail!(
                 "Whisper extraction failed: {}",
                 String::from_utf8_lossy(&uout.stderr)
@@ -220,14 +236,19 @@ pub fn ensure_whisper_installed(model_tier: &str) -> Result<(PathBuf, PathBuf)> 
         (WHISPER_MODEL_BASE_URL, WHISPER_MODEL_BASE_SHA256)
     };
     if !model.exists() {
-        let tmp_model = dir.join(format!("{}.part", model.file_name().unwrap_or_default().to_string_lossy()));
-        let ps = format!(
-            "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing",
-            model_url,
-            tmp_model.to_string_lossy().replace('\'', "''"),
-        );
-        let out = new_hidden_cmd("powershell.exe")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+        let tmp_model = dir.join(format!(
+            "{}.part",
+            model.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        let out = new_hidden_cmd(&curl_exe)
+            .args([
+                "-fsSL",
+                "--retry",
+                "2",
+                "-o",
+                &tmp_model.to_string_lossy(),
+                model_url,
+            ])
             .output()
             .context("failed downloading Whisper model")?;
         if !out.status.success() || !tmp_model.exists() {

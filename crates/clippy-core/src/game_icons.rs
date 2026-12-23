@@ -249,7 +249,7 @@ fn find_running_exe_paths() -> HashMap<String, PathBuf> {
                     .unwrap_or(entry.szExeFile.len());
                 let exe = String::from_utf16_lossy(&entry.szExeFile[..nul]);
                 let key = exe.to_lowercase();
-                if !map.contains_key(&key) {
+                if let std::collections::hash_map::Entry::Vacant(e) = map.entry(key) {
                     if let Ok(h) =
                         OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, entry.th32ProcessID)
                     {
@@ -264,7 +264,7 @@ fn find_running_exe_paths() -> HashMap<String, PathBuf> {
                         .is_ok()
                         {
                             let path = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
-                            map.insert(key, path);
+                            e.insert(path);
                         }
                         let _ = CloseHandle(h);
                     }
