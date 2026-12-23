@@ -20,7 +20,7 @@ export const CHANGELOG: ReleaseNotes[] = [
     changes: [
       {
         kind: "added",
-        text: "FiveM Game Events (Beta): opt-in automatic clipping (or timeline bookmarks during Full Session Recording) for kills and deaths on servers running Clippy's open-source clippy_fivem resource. Includes violet Game Event cards & Library filter, searchable event metadata (weapon, server ID, location, job/org), toggleable event sound, configurable clip cooldown, 1-click Blocked Servers, Setup Wizard opt-in, and downloadable clippy_fivem.zip for server owners.",
+        text: "FiveM Game Events (Beta): opt-in automatic clipping (or timeline bookmarks during Full Session Recording) for kills and deaths on servers running Clippy's open-source clippy_fivem server resource (github.com/Gravxd/clippy_fivem). Includes violet Game Event cards & Library filter, searchable event metadata (weapon, server ID, location, job/org), toggleable event sound, configurable clip cooldown, 1-click Blocked Servers, and Setup Wizard opt-in.",
       },
       {
         kind: "improved",

@@ -153,9 +153,6 @@ jobs:
           Compress-Archive -Path "release-stage\*" -DestinationPath $zipName -CompressionLevel Fastest -Force
           $hash = (Get-FileHash $zipName -Algorithm SHA256).Hash.ToLower()
 
-          # Package FiveM server resource zip (extracts directly to clippy_fivem/)
-          Compress-Archive -Path "plugins\fivem\clippy_fivem" -DestinationPath "clippy_fivem.zip" -CompressionLevel Optimal -Force
-
           $manifest = @{
             version = $ver
             notes   = "Clippy $tag"
@@ -173,12 +170,11 @@ jobs:
           $zip = "clippy-win64-$tag.zip"
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag "release-out/Clippy-Setup.exe" "$zip" "clippy_fivem.zip" "latest.json" --clobber
+            gh release upload $tag "release-out/Clippy-Setup.exe" "$zip" "latest.json" --clobber
           } else {
             gh release create $tag `
               "release-out/Clippy-Setup.exe" `
               "$zip" `
-              "clippy_fivem.zip" `
               "latest.json" `
               --target "${{ github.sha }}" `
               --title "$tag" `

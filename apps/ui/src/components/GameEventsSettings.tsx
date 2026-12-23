@@ -10,10 +10,9 @@ import type {
 import { api } from "../api";
 import { ToggleSwitch } from "./ToggleSwitch";
 
-export const FIVEM_RESOURCE_URL =
-  "https://github.com/Gravxd/clippy/tree/main/plugins/fivem/clippy_fivem";
+export const FIVEM_RESOURCE_URL = "https://github.com/Gravxd/clippy_fivem";
 export const FIVEM_RESOURCE_DOWNLOAD_URL =
-  "https://github.com/Gravxd/clippy/releases/latest/download/clippy_fivem.zip";
+  "https://github.com/Gravxd/clippy_fivem/releases/latest/download/clippy_fivem.zip";
 
 const BUILTIN_EVENTS: { id: string; label: string; hint: string }[] = [
   { id: "kill", label: "Kill", hint: "You eliminate another player" },

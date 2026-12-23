@@ -91,6 +91,9 @@ Clippy finds your installed games and sorts your clips by game. It can also reco
   <img src="docs/showcase/games.webp" alt="All your games, one clean app. Ten game covers including GTA V, FiveM, Valorant, Fortnite and Minecraft." width="100%" />
 </p>
 
+> [!NOTE]
+> **FiveM server owners:** Want Clippy to automatically clip or bookmark kills and deaths for players on your server? Install our free, open-source **[clippy_fivem](https://github.com/Gravxd/clippy_fivem)** server resource (Beta). Players just turn on **Game Events** in Clippy — nothing extra to install.
+
 ---
 
 ## Questions
@@ -176,6 +179,7 @@ Check that the top of Clippy says **Clipping**. If your game runs as administrat
 - See how much space each game uses, and set a limit
 - Clean up old clips while keeping your favorites
 - Stream Deck plugin
+- FiveM Game Events (beta): auto-clip or bookmark kills & deaths on servers running [clippy_fivem](https://github.com/Gravxd/clippy_fivem)
 - Show what you're clipping on your Discord profile
 - Larger text, high contrast and reduced motion options
 - Tells you when an update is ready (you can turn this off)
