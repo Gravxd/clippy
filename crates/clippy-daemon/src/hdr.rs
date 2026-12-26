@@ -24,7 +24,7 @@ pub mod win_hdr {
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
     };
-    use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIOutput6};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput6};
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFOEXW};
 
     #[derive(Debug, Clone, Copy)]
@@ -45,39 +45,41 @@ pub mod win_hdr {
     }
 
     /// Queries the exact Windows 11 DXGI color space & user's SDR white-level slider
-    /// for the given monitor (no heuristics or guessing).
-    pub fn detect_monitor_hdr(device: &ID3D11Device, hmon: HMONITOR) -> HdrDisplayInfo {
+    /// for the given monitor using a fresh DXGI factory (works across multi-GPU setups
+    /// and picks up live Windows HDR toggles).
+    pub fn detect_monitor_hdr(hmon: HMONITOR) -> HdrDisplayInfo {
         unsafe {
-            let Ok(dxgi_dev) = device.cast::<IDXGIDevice>() else {
-                return HdrDisplayInfo::default();
-            };
-            let Ok(adapter) = dxgi_dev.GetAdapter() else {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
                 return HdrDisplayInfo::default();
             };
 
-            let mut idx = 0u32;
-            while let Ok(output) = adapter.EnumOutputs(idx) {
-                idx += 1;
-                if let Ok(out6) = output.cast::<IDXGIOutput6>() {
-                    if let Ok(desc1) = out6.GetDesc1() {
-                        if desc1.Monitor == hmon {
-                            let is_hdr =
-                                desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-                            let max_lum = if desc1.MaxLuminance > 80.0 {
-                                desc1.MaxLuminance
-                            } else {
-                                1000.0
-                            };
-                            let sdr_white = if is_hdr {
-                                query_sdr_white_nits(hmon).unwrap_or(240.0)
-                            } else {
-                                80.0
-                            };
-                            return HdrDisplayInfo {
-                                is_hdr,
-                                sdr_white_nits: sdr_white,
-                                max_luminance_nits: max_lum,
-                            };
+            let mut a_idx = 0u32;
+            while let Ok(adapter) = factory.EnumAdapters(a_idx) {
+                a_idx += 1;
+                let mut o_idx = 0u32;
+                while let Ok(output) = adapter.EnumOutputs(o_idx) {
+                    o_idx += 1;
+                    if let Ok(out6) = output.cast::<IDXGIOutput6>() {
+                        if let Ok(desc1) = out6.GetDesc1() {
+                            if desc1.Monitor == hmon {
+                                let is_hdr = desc1.ColorSpace
+                                    == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+                                let max_lum = if desc1.MaxLuminance > 80.0 {
+                                    desc1.MaxLuminance
+                                } else {
+                                    1000.0
+                                };
+                                let sdr_white = if is_hdr {
+                                    query_sdr_white_nits(hmon).unwrap_or(240.0)
+                                } else {
+                                    80.0
+                                };
+                                return HdrDisplayInfo {
+                                    is_hdr,
+                                    sdr_white_nits: sdr_white,
+                                    max_luminance_nits: max_lum,
+                                };
+                            }
                         }
                     }
                 }

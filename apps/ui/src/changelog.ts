@@ -14,8 +14,31 @@ export interface ReleaseNotes {
 
 export const CHANGELOG: ReleaseNotes[] = [
   {
-    version: "0.1.14",
+    version: "0.1.15",
     date: "Latest",
+    headline: "Smoother Game Window Capture, Copy Debug Info & Plugins Page Polish",
+    changes: [
+      {
+        kind: "added",
+        text: "Copy Debug Info in Help & Feedback: copy your Clippy version, Windows build, CPU, GPU, RAM, encoder, and capture settings in one click for bug reports — no usernames, file paths, or personal info included.",
+      },
+      {
+        kind: "improved",
+        text: "Cleaned up the Plugins page layout so the Stream Deck and FiveM cards sit evenly with uncluttered headers and buttons.",
+      },
+      {
+        kind: "improved",
+        text: "Improved capture reliability across NVIDIA, AMD, Intel, and multi-GPU PCs, with smoother HDR display switching and automatic recovery if a graphics driver resets mid-game.",
+      },
+      {
+        kind: "fixed",
+        text: "Fixed rare Game Window capture glitches during heavy game launches, prevented duplicate capture sessions from ever overlapping, and improved frame sync for cleaner replays.",
+      },
+    ],
+  },
+  {
+    version: "0.1.14",
+    date: "Previous",
     headline: "FiveM Game Events (Beta), Native Rust Voice Engine, Updater & Reliability Hardening",
     changes: [
       {

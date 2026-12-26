@@ -24,7 +24,10 @@ pub trait VideoEncoder: Send {
         texture: &ID3D11Texture2D,
         pts_100ns: i64,
         duration_100ns: i64,
-    ) -> Result<Vec<EncodedVideoPacket>>;
+        out_packets: &mut Vec<EncodedVideoPacket>,
+    ) -> Result<()>;
+    fn in_flight_frames(&self) -> u64;
+    fn drain_outputs(&mut self, fallback_pts_100ns: i64, out_packets: &mut Vec<EncodedVideoPacket>);
 }
 
 #[cfg(windows)]
@@ -40,8 +43,9 @@ pub mod mf_hardware {
         IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown, IMFTransform,
         MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
         MFCreateMemoryBuffer, MFCreateSample, MFStartup, MFTEnumEx,
-        CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonRateControlMode,
-        CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, METransformHaveOutput,
+        CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMeanBitRate,
+        CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+        CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, METransformHaveOutput,
         METransformNeedInput, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT,
         MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
         MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
@@ -49,8 +53,8 @@ pub mod mf_hardware {
         MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
         MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFMediaType_Video,
         MFSampleExtension_CleanPoint, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-        MFVideoInterlace_Progressive, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
-        MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
+        MFVideoInterlace_Progressive, MF_E_BUFFERTOOSMALL, MF_E_NO_EVENTS_AVAILABLE,
+        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
         MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
         MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
         MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
@@ -126,14 +130,16 @@ pub mod mf_hardware {
             let nal_byte = data[i + start_len];
             match codec {
                 Codec::H264 => {
+                    // Require an actual IDR slice (type 5), not bare SPS/PPS (type 7/8)
                     let nal_type = nal_byte & 0x1F;
-                    if nal_type == 5 || nal_type == 7 {
+                    if nal_type == 5 {
                         return true;
                     }
                 }
                 Codec::Hevc => {
+                    // Accept any IRAP clean start picture: BLA (16-18), IDR (19-20), CRA (21)
                     let nal_type = (nal_byte >> 1) & 0x3F;
-                    if nal_type == 19 || nal_type == 20 || nal_type == 32 {
+                    if (16..=21).contains(&nal_type) {
                         return true;
                     }
                 }
@@ -148,6 +154,12 @@ pub mod mf_hardware {
         mft: IMFTransform,
         event_gen: Option<IMFMediaEventGenerator>,
         pending_inputs: usize,
+        submitted_frames: u64,
+        received_frames: u64,
+        lost_frames: u64,
+        need_idr_recovery: bool,
+        last_keyframe_at: Instant,
+        last_kf_force_at: Option<Instant>,
         _dxgi_manager: IMFDXGIDeviceManager,
         encoder_name: String,
         mft_provides_samples: bool,
@@ -260,159 +272,213 @@ pub mod mf_hardware {
                         }
                     });
 
-                let mut chosen_idx = 0usize;
-                let mut chosen_name = "Hardware GPU Encoder".to_string();
-                let mut matched_adapter = false;
-                for (i, act_opt) in activates.iter().enumerate() {
-                    if let Some(act) = act_opt {
-                        let name = read_friendly_name(act).unwrap_or_default();
+                // Order candidate MFTs so the active D3D11 capture adapter's vendor is tried first
+                // (avoids hybrid-GPU mismatch on NVIDIA+Intel or AMD+Intel systems), then fall back
+                // cleanly if an MFT rejects D3D11 manager binding or the requested profile.
+                let mut candidates_order: Vec<(u8, usize, String)> = activates
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, act_opt)| {
+                        let act = act_opt.as_ref()?;
+                        let name = read_friendly_name(act)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "Hardware GPU Encoder".to_string());
                         let lower = name.to_lowercase();
-                        if i == 0 && !name.is_empty() {
-                            chosen_name = name.clone();
-                        }
-                        if let Some(vendor) = adapter_vendor {
+                        let prio = if let Some(vendor) = adapter_vendor {
                             let hit = (vendor == "nvidia" && lower.contains("nvidia"))
-                                || (vendor == "amd" && (lower.contains("amd") || lower.contains("radeon")))
+                                || (vendor == "amd"
+                                    && (lower.contains("amd") || lower.contains("radeon")))
                                 || (vendor == "intel" && lower.contains("intel"));
                             if hit {
-                                chosen_idx = i;
-                                chosen_name = name;
-                                matched_adapter = true;
-                                break;
+                                0
+                            } else if lower.contains("nvidia") {
+                                1
+                            } else {
+                                2
                             }
                         } else if lower.contains("nvidia") {
-                            chosen_idx = i;
-                            chosen_name = name;
-                            break;
+                            0
+                        } else {
+                            1
+                        };
+                        Some((prio, i, name))
+                    })
+                    .collect();
+                candidates_order.sort_by_key(|(prio, i, _)| (*prio, *i));
+
+                let mut last_mft_err = anyhow!("no compatible hardware MFT found");
+                for (_, idx, chosen_name) in candidates_order {
+                    let Some(activate) = activates[idx].as_ref() else {
+                        continue;
+                    };
+                    match Self::init_single_mft(device, cfg, codec, subtype, activate, chosen_name)
+                    {
+                        Ok(enc) => return Ok(enc),
+                        Err(e) => {
+                            warn!("hardware MFT candidate failed for {:?}: {e}", codec);
+                            last_mft_err = e;
                         }
                     }
                 }
-                if !matched_adapter && adapter_vendor.is_some() {
-                    // Fallback to NVIDIA if present when adapter-specific MFT was not listed
-                    for (i, act_opt) in activates.iter().enumerate() {
-                        if let Some(act) = act_opt {
-                            let name = read_friendly_name(act).unwrap_or_default();
-                            if name.to_lowercase().contains("nvidia") {
-                                chosen_idx = i;
-                                chosen_name = name;
-                                break;
+                Err(last_mft_err)
+            }
+        }
+
+        unsafe fn init_single_mft(
+            device: &ID3D11Device,
+            cfg: &EncoderConfig,
+            codec: Codec,
+            subtype: GUID,
+            activate: &IMFActivate,
+            chosen_name: String,
+        ) -> Result<Self> {
+            struct MftShutdownGuard(Option<IMFTransform>);
+            impl Drop for MftShutdownGuard {
+                fn drop(&mut self) {
+                    if let Some(mft) = self.0.take() {
+                        unsafe {
+                            let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+                            if let Ok(shutdown) = mft.cast::<IMFShutdown>() {
+                                let _ = shutdown.Shutdown();
                             }
                         }
                     }
                 }
-
-                let activate = activates[chosen_idx]
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("chosen hardware MFT activate was null"))?;
-                let mft: IMFTransform = activate.ActivateObject()?;
-                drop(_activates_guard);
-
-                // Unlock async hardware MFT (required for NVIDIA NVENC / AMD AMF / Intel QSV MFTs)
-                let mut is_async = false;
-                if let Ok(attrs) = mft.GetAttributes() {
-                    if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
-                        attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
-                        is_async = true;
-                    }
-                    let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
-                }
-
-                // Bind D3D11 device manager for zero-copy GPU texture encoding
-                let mut reset_token = 0u32;
-                let mut dxgi_manager_opt: Option<IMFDXGIDeviceManager> = None;
-                MFCreateDXGIDeviceManager(&mut reset_token, &mut dxgi_manager_opt)?;
-                let dxgi_manager = dxgi_manager_opt
-                    .ok_or_else(|| anyhow!("MFCreateDXGIDeviceManager returned None"))?;
-                dxgi_manager.ResetDevice(device, reset_token)?;
-
-                let mgr_unk = dxgi_manager.as_raw() as usize;
-                let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_unk);
-
-                // Configure output media type (H.264 / HEVC / AV1) with High Profile + BT.709 colorimetry
-                let out_type: IMFMediaType = MFCreateMediaType()?;
-                out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-                out_type.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
-                out_type.SetUINT32(&MF_MT_AVG_BITRATE, cfg.bitrate_kbps * 1000)?;
-                out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-                out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(cfg.width, cfg.height))?;
-                out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(cfg.fps, 1))?;
-                out_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))?;
-                if codec == Codec::H264 {
-                    // eAVEncH264VProfile_High (100) enables 8x8 DCT for sharper 1440p/4K game textures
-                    let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 100);
-                }
-                let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, 1); // MFVideoTransferMatrix_BT709
-                let _ = out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, 2); // MFVideoPrimaries_BT709
-                mft.SetOutputType(0, &out_type, 0)?;
-
-                // Configure input media type (NV12 GPU textures)
-                let in_type: IMFMediaType = MFCreateMediaType()?;
-                in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-                in_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-                in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-                in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(cfg.width, cfg.height))?;
-                in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(cfg.fps, 1))?;
-                in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))?;
-                let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, 1);
-                let _ = in_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, 2);
-                mft.SetInputType(0, &in_type, 0)?;
-
-                // Explicitly tune hardware MFT via ICodecAPI (best-effort across NVENC/AMF/QSV):
-                // - Low latency mode (minimizes encode pipeline delay)
-                // - Unconstrained VBR (respects target bitrate without sudden CBR blocking)
-                // - Fixed 1-second GOP (tight keyframe spacing for accurate clip start boundaries)
-                // - Zero B-frames (eliminates reorder latency & guarantees PTS == DTS)
-                if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
-                    let v_low_lat = VARIANT::from(true);
-                    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonLowLatency, &v_low_lat);
-
-                    let v_rc = VARIANT::from(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32);
-                    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc);
-
-                    let v_gop = VARIANT::from(cfg.fps.max(1));
-                    let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
-
-                    let v_bframes = VARIANT::from(0u32);
-                    let _ = codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v_bframes);
-                }
-
-                let out_info = mft.GetOutputStreamInfo(0)?;
-                let mft_provides_samples =
-                    (out_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
-                let output_buf_size = out_info.cbSize.max(512 * 1024);
-
-                let event_gen = if is_async {
-                    mft.cast::<IMFMediaEventGenerator>().ok()
-                } else {
-                    None
-                };
-
-                mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-                mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-
-                info!(
-                    "initialized zero-copy GPU hardware encoder: {} ({}x{} @ {}fps, {} kbps, async={})",
-                    chosen_name, cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps, is_async
-                );
-
-                Ok(Self {
-                    mft,
-                    event_gen,
-                    pending_inputs: 0,
-                    _dxgi_manager: dxgi_manager,
-                    encoder_name: chosen_name,
-                    mft_provides_samples,
-                    output_buf_size,
-                    width: cfg.width,
-                    height: cfg.height,
-                    codec,
-                })
             }
+
+            let mft: IMFTransform = activate.ActivateObject()?;
+            let mut mft_guard = MftShutdownGuard(Some(mft.clone()));
+
+            // Unlock async hardware MFT (required for NVIDIA NVENC / AMD AMF / Intel QSV MFTs)
+            let mut is_async = false;
+            if let Ok(attrs) = mft.GetAttributes() {
+                if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
+                    attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+                    is_async = true;
+                }
+                let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+            }
+
+            // Bind D3D11 device manager for zero-copy GPU texture encoding.
+            // If an MFT rejects our D3D11 device (e.g. wrong adapter on a hybrid laptop),
+            // bail so the caller tries the next matching hardware MFT instead of feeding
+            // cross-adapter GPU surfaces into a mismatched encoder.
+            let mut reset_token = 0u32;
+            let mut dxgi_manager_opt: Option<IMFDXGIDeviceManager> = None;
+            MFCreateDXGIDeviceManager(&mut reset_token, &mut dxgi_manager_opt)?;
+            let dxgi_manager = dxgi_manager_opt
+                .ok_or_else(|| anyhow!("MFCreateDXGIDeviceManager returned None"))?;
+            dxgi_manager.ResetDevice(device, reset_token)?;
+
+            let mgr_unk = dxgi_manager.as_raw() as usize;
+            if let Err(e) = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_unk) {
+                bail!("{chosen_name} rejected D3D11 device manager: {e}");
+            }
+
+            // Configure output media type (H.264 / HEVC / AV1) with High Profile + BT.709 colorimetry
+            let out_type: IMFMediaType = MFCreateMediaType()?;
+            out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            out_type.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
+            out_type.SetUINT32(&MF_MT_AVG_BITRATE, cfg.bitrate_kbps * 1000)?;
+            out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(cfg.width, cfg.height))?;
+            out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(cfg.fps, 1))?;
+            out_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))?;
+            if codec == Codec::H264 {
+                // eAVEncH264VProfile_High (100) enables 8x8 DCT for sharper 1440p/4K game textures
+                let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 100);
+            }
+            let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, 1); // MFVideoTransferMatrix_BT709
+            let _ = out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, 2); // MFVideoPrimaries_BT709
+            mft.SetOutputType(0, &out_type, 0)?;
+
+            // Configure input media type (NV12 GPU textures)
+            let in_type: IMFMediaType = MFCreateMediaType()?;
+            in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            in_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+            in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(cfg.width, cfg.height))?;
+            in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(cfg.fps, 1))?;
+            in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))?;
+            let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, 1);
+            let _ = in_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, 2);
+            mft.SetInputType(0, &in_type, 0)?;
+
+            // Explicitly tune hardware MFT via ICodecAPI (best-effort across NVENC/AMF/QSV):
+            // - Low latency mode (minimizes encode pipeline delay)
+            // - Unconstrained VBR + explicit MeanBitRate (AMD AMF MFT requires MeanBitRate via ICodecAPI)
+            // - Fixed 1-second GOP (tight keyframe spacing for accurate clip start boundaries)
+            // - Zero B-frames (eliminates reorder latency & guarantees PTS == DTS)
+            if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
+                let set_opt = |guid: &GUID, val: VARIANT, label: &str| {
+                    if let Err(e) = codec_api.SetValue(guid, &val) {
+                        warn!("{chosen_name}: ICodecAPI {label} rejected ({e})");
+                    }
+                };
+                set_opt(&CODECAPI_AVEncCommonLowLatency, VARIANT::from(true), "LowLatency");
+                set_opt(
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    VARIANT::from(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32),
+                    "RateControlMode",
+                );
+                set_opt(
+                    &CODECAPI_AVEncCommonMeanBitRate,
+                    VARIANT::from(cfg.bitrate_kbps.saturating_mul(1000)),
+                    "MeanBitRate",
+                );
+                set_opt(&CODECAPI_AVEncMPVGOPSize, VARIANT::from(cfg.fps.max(1)), "GOPSize");
+                set_opt(&CODECAPI_AVEncMPVDefaultBPictureCount, VARIANT::from(0u32), "BFrames");
+            }
+
+            let out_info = mft.GetOutputStreamInfo(0)?;
+            let mft_provides_samples =
+                (out_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
+            let output_buf_size = out_info.cbSize.max(512 * 1024);
+
+            let event_gen = if is_async {
+                mft.cast::<IMFMediaEventGenerator>().ok()
+            } else {
+                None
+            };
+
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+
+            // All fallible setup succeeded; hand ownership of MFT shutdown to Self::drop.
+            mft_guard.0 = None;
+
+            info!(
+                "initialized zero-copy GPU hardware encoder: {} ({}x{} @ {}fps, {} kbps, async={})",
+                chosen_name, cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps, is_async
+            );
+
+            Ok(Self {
+                mft,
+                event_gen,
+                pending_inputs: 0,
+                submitted_frames: 0,
+                received_frames: 0,
+                lost_frames: 0,
+                need_idr_recovery: false,
+                last_keyframe_at: Instant::now(),
+                last_kf_force_at: None,
+                _dxgi_manager: dxgi_manager,
+                encoder_name: chosen_name,
+                mft_provides_samples,
+                output_buf_size,
+                width: cfg.width,
+                height: cfg.height,
+                codec,
+            })
         }
     }
 
     impl Drop for MfHardwareEncoder {
         fn drop(&mut self) {
+            info!(
+                "stopping hardware encoder: {} (submitted={}, received={}, lost={})",
+                self.encoder_name, self.submitted_frames, self.received_frames, self.lost_frames
+            );
             unsafe {
                 let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
                 let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
@@ -437,12 +503,48 @@ pub mod mf_hardware {
             self.codec
         }
 
+        fn in_flight_frames(&self) -> u64 {
+            self.submitted_frames
+                .saturating_sub(self.received_frames + self.lost_frames)
+        }
+
+        fn drain_outputs(
+            &mut self,
+            fallback_pts_100ns: i64,
+            out_packets: &mut Vec<EncodedVideoPacket>,
+        ) {
+            unsafe {
+                if let Some(ev_gen) = self.event_gen.clone() {
+                    for _ in 0..32 {
+                        match ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                            Ok(event) => {
+                                let et = event.GetType().unwrap_or(0);
+                                if et == METransformNeedInput.0 as u32 {
+                                    self.pending_inputs += 1;
+                                } else if et == METransformHaveOutput.0 as u32 {
+                                    if let Some(pkt) = self.pull_output_packet(fallback_pts_100ns) {
+                                        out_packets.push(pkt);
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                } else {
+                    while let Some(pkt) = self.pull_output_packet(fallback_pts_100ns) {
+                        out_packets.push(pkt);
+                    }
+                }
+            }
+        }
+
         fn encode_nv12_texture(
             &mut self,
             texture: &ID3D11Texture2D,
             pts_100ns: i64,
             duration_100ns: i64,
-        ) -> Result<Vec<EncodedVideoPacket>> {
+            out_packets: &mut Vec<EncodedVideoPacket>,
+        ) -> Result<()> {
             unsafe {
                 let surface: IDXGISurface = texture.cast()?;
                 let buffer: IMFMediaBuffer = MFCreateDXGISurfaceBuffer(
@@ -460,21 +562,22 @@ pub mod mf_hardware {
                 sample.SetSampleTime(pts_100ns)?;
                 sample.SetSampleDuration(duration_100ns)?;
 
-                let mut packets = Vec::new();
-
                 if let Some(ev_gen) = self.event_gen.clone() {
                     // Async hardware MFT (NVIDIA NVENC / AMD AMF / Intel QSV):
                     // Poll with a bounded watchdog deadline instead of blocking GetEvent(0)
                     // so a GPU TDR / driver stall can NEVER deadlock the capture thread or daemon.
+                    // Any output packets pulled before an error remain in `out_packets` so reference
+                    // frames are never silently dropped.
                     let mut submitted = false;
                     let deadline = Instant::now() + Duration::from_millis(1500);
                     let mut spins = 0usize;
                     loop {
-                        if !submitted && self.pending_inputs > 0 {
-                            if self.mft.ProcessInput(0, &sample, 0).is_ok() {
-                                self.pending_inputs -= 1;
-                                submitted = true;
-                            }
+                        if !submitted && self.pending_inputs > 0
+                            && self.mft.ProcessInput(0, &sample, 0).is_ok()
+                        {
+                            self.pending_inputs -= 1;
+                            self.submitted_frames += 1;
+                            submitted = true;
                         }
                         match ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
                             Ok(event) => {
@@ -482,6 +585,7 @@ pub mod mf_hardware {
                                 if et == METransformNeedInput.0 as u32 {
                                     if !submitted {
                                         if self.mft.ProcessInput(0, &sample, 0).is_ok() {
+                                            self.submitted_frames += 1;
                                             submitted = true;
                                         } else {
                                             self.pending_inputs += 1;
@@ -491,7 +595,7 @@ pub mod mf_hardware {
                                     }
                                 } else if et == METransformHaveOutput.0 as u32 {
                                     if let Some(pkt) = self.pull_output_packet(pts_100ns) {
-                                        packets.push(pkt);
+                                        out_packets.push(pkt);
                                     }
                                 }
                                 spins += 1;
@@ -516,23 +620,36 @@ pub mod mf_hardware {
                             }
                         }
                     }
-                    return Ok(packets);
+                    return Ok(());
                 }
 
                 // Synchronous MFT path
-                let _ = self.mft.ProcessInput(0, &sample, 0);
+                if self.mft.ProcessInput(0, &sample, 0).is_err() {
+                    while let Some(pkt) = self.pull_output_packet(pts_100ns) {
+                        out_packets.push(pkt);
+                    }
+                    self.mft.ProcessInput(0, &sample, 0)?;
+                }
+                self.submitted_frames += 1;
                 while let Some(pkt) = self.pull_output_packet(pts_100ns) {
-                    packets.push(pkt);
+                    out_packets.push(pkt);
                 }
 
-                Ok(packets)
+                Ok(())
             }
         }
     }
 
     impl MfHardwareEncoder {
+        unsafe fn request_keyframe(&self) {
+            if let Ok(codec_api) = self.mft.cast::<ICodecAPI>() {
+                let v = VARIANT::from(1u32);
+                let _ = codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
+            }
+        }
+
         unsafe fn pull_output_packet(&mut self, fallback_pts_100ns: i64) -> Option<EncodedVideoPacket> {
-            loop {
+            for _ in 0..4 {
                 let mut out_sample_opt = if self.mft_provides_samples {
                     None
                 } else {
@@ -557,6 +674,7 @@ pub mod mf_hardware {
 
                 match res {
                     Ok(()) => {
+                        self.received_frames += 1;
                         if let Some(out_s) = sample_taken {
                             let pts_us = out_s.GetSampleTime().unwrap_or(fallback_pts_100ns) / 10;
                             let clean_point = out_s
@@ -571,8 +689,15 @@ pub mod mf_hardware {
                                         let data: Arc<[u8]> = Arc::from(
                                             std::slice::from_raw_parts(ptr, cur_len as usize),
                                         );
-                                        let is_keyframe = clean_point
-                                            || contains_keyframe_nal(&data, self.codec);
+                                        let is_keyframe = match self.codec {
+                                            Codec::H264 | Codec::Hevc => {
+                                                contains_keyframe_nal(&data, self.codec)
+                                            }
+                                            Codec::Av1 => {
+                                                contains_keyframe_nal(&data, self.codec)
+                                                    || clean_point
+                                            }
+                                        };
                                         Some(EncodedVideoPacket {
                                             pts_us,
                                             is_keyframe,
@@ -582,22 +707,90 @@ pub mod mf_hardware {
                                         None
                                     };
                                     let _ = buf.Unlock();
-                                    return pkt;
+                                    if let Some(pkt) = pkt {
+                                        if pkt.is_keyframe {
+                                            self.last_keyframe_at = Instant::now();
+                                            self.last_kf_force_at = None;
+                                            self.need_idr_recovery = false;
+                                            return Some(pkt);
+                                        }
+                                        // Guard against drivers that stop emitting clean keyframes
+                                        // (e.g. non-IDR I-frames) so replay eviction and IDR recovery never stall.
+                                        if self.last_keyframe_at.elapsed() >= Duration::from_secs(3)
+                                            && self.last_kf_force_at.is_none_or(|t| {
+                                                t.elapsed() >= Duration::from_secs(3)
+                                            })
+                                        {
+                                            warn!(
+                                                "{}: no keyframe received for >=3s (submitted={}, received={}); forcing keyframe",
+                                                self.encoder_name, self.submitted_frames, self.received_frames
+                                            );
+                                            self.last_kf_force_at = Some(Instant::now());
+                                            self.request_keyframe();
+                                        }
+                                        if self.need_idr_recovery {
+                                            // Drop broken P-frames until the forced IDR restores references.
+                                            return None;
+                                        }
+                                        return Some(pkt);
+                                    }
                                 }
                             }
                         }
+                        self.need_idr_recovery = true;
+                        self.request_keyframe();
                         return None;
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return None,
+                    Err(e) if e.code() == MF_E_BUFFERTOOSMALL => {
+                        if !self.mft_provides_samples && self.output_buf_size < 16 * 1024 * 1024 {
+                            self.output_buf_size = (self.output_buf_size * 2).min(16 * 1024 * 1024);
+                            info!(
+                                "hardware encoder output buffer too small; grew buffer to {} KB",
+                                self.output_buf_size / 1024
+                            );
+                            continue;
+                        }
+                        warn!(
+                            "hardware encoder ProcessOutput failed with MF_E_BUFFERTOOSMALL (submitted={}, received={}); forcing IDR",
+                            self.submitted_frames, self.received_frames
+                        );
+                        self.lost_frames += 1;
+                        self.need_idr_recovery = true;
+                        self.request_keyframe();
+                        return None;
+                    }
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                         if let Ok(new_type) = self.mft.GetOutputAvailableType(0, 0) {
-                            let _ = self.mft.SetOutputType(0, &new_type, 0);
+                            if let Err(set_err) = self.mft.SetOutputType(0, &new_type, 0) {
+                                warn!("hardware encoder SetOutputType on stream change failed: {set_err}");
+                                return None;
+                            }
+                        }
+                        if let Ok(out_info) = self.mft.GetOutputStreamInfo(0) {
+                            self.mft_provides_samples =
+                                (out_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
+                            self.output_buf_size = self.output_buf_size.max(out_info.cbSize);
+                        }
+                        // For async MFTs, wait for the next METransformHaveOutput instead of re-polling immediately.
+                        if self.event_gen.is_some() {
+                            return None;
                         }
                         continue;
                     }
-                    Err(_) => return None,
+                    Err(e) => {
+                        warn!(
+                            "hardware encoder ProcessOutput error: {e} (submitted={}, received={}); forcing IDR",
+                            self.submitted_frames, self.received_frames
+                        );
+                        self.lost_frames += 1;
+                        self.need_idr_recovery = true;
+                        self.request_keyframe();
+                        return None;
+                    }
                 }
             }
+            None
         }
     }
 
@@ -719,10 +912,8 @@ pub mod mf_hardware {
                 let mut packets = Vec::new();
                 for i in 0..20i64 {
                     let pts = i * (10_000_000 / 60);
-                    let pkts = enc
-                        .encode_nv12_texture(&nv12, pts, 10_000_000 / 60)
+                    enc.encode_nv12_texture(&nv12, pts, 10_000_000 / 60, &mut packets)
                         .expect("encode_nv12_texture");
-                    packets.extend(pkts);
                 }
                 println!(
                     "Encoded {} AV1 packets (keyframes: {})",
@@ -830,7 +1021,8 @@ pub mod mf_hardware {
                         },
                     )
                     .unwrap_or_else(|e| panic!("NVENC leaked on cycle {cycle}: {e}"));
-                    let _ = enc.encode_nv12_texture(&nv12, 0, 83_333);
+                    let mut pkts = Vec::new();
+                    let _ = enc.encode_nv12_texture(&nv12, 0, 83_333, &mut pkts);
                     drop(enc);
                 }
                 println!("15 consecutive NVENC init -> encode -> drop cycles PASSED with zero session leaks!");

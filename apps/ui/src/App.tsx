@@ -965,7 +965,7 @@ export function App() {
 
       <ChangelogModal
         open={changelogOpen && !showWizard}
-        currentVersion={appVersion || "0.1.14"}
+        currentVersion={appVersion || "0.1.15"}
         previousVersion={previousVersion}
         onClose={() => setChangelogOpen(false)}
       />

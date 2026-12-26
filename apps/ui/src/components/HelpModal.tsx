@@ -2,11 +2,14 @@ import { useEffect, useState } from "react";
 import {
   ArrowRight,
   Bug,
+  Check,
   ChevronDown,
+  Copy,
   ExternalLink,
   FileText,
   HelpCircle,
   Lightbulb,
+  Loader2,
   Star,
   X,
 } from "lucide-react";
@@ -70,9 +73,14 @@ export function HelpModal({
   onOpenSettings,
 }: HelpModalProps) {
   const [openFaq, setOpenFaq] = useState<string | null>(null);
+  const [copyingDebug, setCopyingDebug] = useState(false);
+  const [copiedDebug, setCopiedDebug] = useState(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setCopiedDebug(false);
+      return;
+    }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -89,6 +97,22 @@ export function HelpModal({
     api.openExternalUrl(url).catch(() => {
       onNotify("Could not open browser link");
     });
+  };
+
+  const handleCopyDebugInfo = async () => {
+    if (copyingDebug) return;
+    setCopyingDebug(true);
+    try {
+      const info = await api.getDebugInfo();
+      await navigator.clipboard.writeText(info);
+      setCopiedDebug(true);
+      onNotify("Debug info copied to clipboard");
+      window.setTimeout(() => setCopiedDebug(false), 2500);
+    } catch {
+      onNotify("Could not copy debug info");
+    } finally {
+      setCopyingDebug(false);
+    }
   };
 
   return (
@@ -245,6 +269,50 @@ export function HelpModal({
                 </div>
               </div>
               <ExternalLink className="w-3.5 h-3.5 text-zinc-400 group-hover:text-sky-400 shrink-0 transition-colors" />
+            </button>
+          </div>
+
+          {/* Copy Debug Info */}
+          <div className="space-y-1.5">
+            <div className="px-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+              Diagnostics
+            </div>
+            <button
+              type="button"
+              disabled={copyingDebug}
+              onClick={handleCopyDebugInfo}
+              className="w-full text-left p-3 rounded-xl bg-surface-1 hover:bg-surface-3/60 border border-white/[0.06] hover:border-emerald-500/40 flex items-center justify-between gap-3 group transition-colors disabled:opacity-60"
+            >
+              <div className="flex items-start gap-3">
+                <div
+                  className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 mt-0.5 transition-colors ${
+                    copiedDebug
+                      ? "bg-emerald-500/20 text-emerald-300"
+                      : "bg-surface-2 text-zinc-200 group-hover:text-emerald-300"
+                  }`}
+                >
+                  {copyingDebug ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : copiedDebug ? (
+                    <Check className="w-4 h-4" />
+                  ) : (
+                    <Copy className="w-4 h-4" />
+                  )}
+                </div>
+                <div>
+                  <div className="text-xs font-semibold text-white">
+                    {copiedDebug ? "Debug Info Copied!" : "Copy Debug Info"}
+                  </div>
+                  <div className="text-[11px] text-zinc-400 mt-0.5 leading-relaxed">
+                    Copies your Clippy version, Windows build, CPU, GPU, RAM, encoder, and
+                    capture settings to paste into a bug report. No usernames, file paths, or
+                    personal info included.
+                  </div>
+                </div>
+              </div>
+              <span className="text-[11px] font-semibold text-zinc-300 group-hover:text-emerald-300 shrink-0">
+                {copiedDebug ? "Copied" : "Copy"}
+              </span>
             </button>
           </div>
         </div>

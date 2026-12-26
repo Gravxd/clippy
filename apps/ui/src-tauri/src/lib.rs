@@ -1140,6 +1140,112 @@ fn open_logs_folder() -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn get_debug_info() -> Result<String, String> {
+    let status = get_daemon_status().await;
+    tokio::task::spawn_blocking(move || {
+        let cfg = AppConfig::load_or_default().unwrap_or_default();
+        let sys = clippy_core::hardware::probe_system_debug_info();
+        let hw = probe_hardware_capabilities();
+
+        let daemon_ver = match (status.running, status.daemon_version.as_deref()) {
+            (true, Some(v)) => format!("v{v} (running)"),
+            (true, None) => "running (legacy/unknown version)".to_string(),
+            (false, _) => "not running".to_string(),
+        };
+        let capture_mode = match cfg.capture.capture_mode {
+            clippy_core::config::CaptureMode::ActiveGame => "Game Window",
+            clippy_core::config::CaptureMode::PrimaryMonitor => "Full Screen",
+        };
+        let codec_label = match cfg.capture.codec {
+            clippy_core::config::Codec::H264 => "H.264",
+            clippy_core::config::Codec::Hevc => "HEVC",
+            clippy_core::config::Codec::Av1 => "AV1",
+        };
+        let gpu_lines = if sys.gpus.is_empty() {
+            "None detected".to_string()
+        } else {
+            sys.gpus
+                .iter()
+                .map(|g| {
+                    let disp = if g.displays == 1 {
+                        "1 display".to_string()
+                    } else {
+                        format!("{} displays", g.displays)
+                    };
+                    format!("{} ({:.1} GB VRAM, {})", g.name, g.vram_gb, disp)
+                })
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        let mut codecs = Vec::new();
+        if let Some(n) = hw.h264_name.as_deref() {
+            codecs.push(format!("H.264 ({n})"));
+        }
+        if let Some(n) = hw.hevc_name.as_deref() {
+            codecs.push(format!("HEVC ({n})"));
+        }
+        if let Some(n) = hw.av1_name.as_deref() {
+            codecs.push(format!("AV1 ({n})"));
+        }
+        let encoders_str = if codecs.is_empty() {
+            "None detected".to_string()
+        } else {
+            codecs.join(", ")
+        };
+        let active_encoder = if status.encoder_name.trim().is_empty() {
+            "Idle".to_string()
+        } else {
+            status.encoder_name.clone()
+        };
+
+        let mut lines = vec![
+            "```".to_string(),
+            format!("Clippy UI:      v{CURRENT_VERSION}"),
+            format!("Clippy Daemon:  {daemon_ver}"),
+            format!("OS:             {}", sys.os),
+            format!("CPU:            {} ({} threads)", sys.cpu, sys.cpu_threads),
+            format!("RAM:            {} GB", sys.ram_gb),
+            format!("GPUs:           {gpu_lines}"),
+            format!("HW Encoders:    {encoders_str}"),
+            format!(
+                "Capture:        {} | {} @ {}fps | {} kbps | {}",
+                capture_mode,
+                cfg.capture.resolution.label(),
+                cfg.capture.fps,
+                cfg.capture.bitrate_kbps,
+                codec_label
+            ),
+            format!(
+                "Options:        Replay {}s | OnlyGames={} | FullSession={} | HDRToneMap={} | GameEvents={}",
+                cfg.capture.replay_duration_secs,
+                if cfg.capture.only_capture_games { "on" } else { "off" },
+                if cfg.capture.full_session_recording { "on" } else { "off" },
+                if cfg.capture.hdr_tone_mapping { "on" } else { "off" },
+                if cfg.game_events.enabled { "on" } else { "off" },
+            ),
+            format!(
+                "Live Status:    capturing={} | encoder={} | hdr={} | dropped={} | avg={:.1}ms",
+                status.capturing,
+                active_encoder,
+                status.hdr_active || hw.hdr_display_active,
+                status.dropped_frames,
+                status.encoder_avg_ms,
+            ),
+        ];
+        if let Some(err) = status.last_error.as_deref().filter(|s| !s.is_empty()) {
+            lines.push(format!("Last Error:     {err}"));
+        }
+        if let Some(warn_msg) = status.capture_warning.as_deref().filter(|s| !s.is_empty()) {
+            lines.push(format!("Warning:        {warn_msg}"));
+        }
+        lines.push("```".to_string());
+        lines.join("\n")
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn get_update_state(updater: State<'_, Arc<UpdaterManager>>) -> UpdateState {
     updater.current_state()
 }
@@ -1288,6 +1394,7 @@ pub fn run() {
             start_daemon,
             get_app_version,
             open_logs_folder,
+            get_debug_info,
             get_stream_deck_status,
             install_stream_deck_plugin,
             uninstall_stream_deck_plugin,

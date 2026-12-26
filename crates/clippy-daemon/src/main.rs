@@ -742,6 +742,7 @@ fn main() -> Result<()> {
         config: config.clone(),
         status: DaemonStatus {
             running: true,
+            daemon_version: Some(env!("CARGO_PKG_VERSION").to_string()),
             mic_muted: config.audio.mic_muted,
             ..Default::default()
         },

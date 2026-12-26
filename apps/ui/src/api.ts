@@ -151,6 +151,7 @@ export const api = {
   startDaemon: () => invoke<boolean>("start_daemon"),
   getAppVersion: () => invoke<string>("get_app_version"),
   openLogsFolder: () => invoke<string>("open_logs_folder"),
+  getDebugInfo: () => invoke<string>("get_debug_info"),
   getStreamDeckStatus: () => invoke<StreamDeckStatus>("get_stream_deck_status"),
   installStreamDeckPlugin: () =>
     invoke<StreamDeckStatus>("install_stream_deck_plugin"),

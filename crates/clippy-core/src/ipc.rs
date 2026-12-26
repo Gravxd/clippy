@@ -24,6 +24,8 @@ pub enum CaptureTargetOverride {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub running: bool,
+    #[serde(default)]
+    pub daemon_version: Option<String>,
     pub capturing: bool,
     pub paused: bool,
     #[serde(default)]
@@ -75,6 +77,7 @@ impl Default for DaemonStatus {
     fn default() -> Self {
         Self {
             running: false,
+            daemon_version: None,
             capturing: false,
             paused: false,
             long_recording: false,

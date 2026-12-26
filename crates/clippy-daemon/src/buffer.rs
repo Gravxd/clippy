@@ -645,6 +645,7 @@ pub struct PcmChunk {
 struct BufferInner {
     video: VecDeque<EncodedVideoPacket>,
     video_bytes: usize,
+    video_generation: u64,
     track_specs: Vec<TrackSpec>,
     audio_tracks: HashMap<String, VecDeque<PcmChunk>>,
     audio_bytes: usize,
@@ -721,6 +722,14 @@ impl ReplayBuffer {
         inner.video_bytes = 0;
     }
 
+    /// Advances the active video writer generation so only the newest capture session
+    /// can ever push video packets into the replay buffer or disk session.
+    pub fn next_video_generation(&self) -> u64 {
+        let mut inner = self.inner.lock();
+        inner.video_generation = inner.video_generation.wrapping_add(1);
+        inner.video_generation
+    }
+
     pub fn start_disk_recording_in(&self, base_dir: &Path, meta: DiskSessionMeta) -> Result<()> {
         let (old, tracks) = {
             let mut inner = self.inner.lock();
@@ -778,6 +787,21 @@ impl ReplayBuffer {
 
     pub fn push_video(&self, packet: EncodedVideoPacket) {
         let mut inner = self.inner.lock();
+        Self::push_video_locked(&mut inner, packet);
+    }
+
+    /// Pushes a video packet only if `generation` matches the current capture session.
+    /// Returns `false` if a newer session has taken over so stale writers can exit immediately.
+    pub fn push_video_for_generation(&self, generation: u64, packet: EncodedVideoPacket) -> bool {
+        let mut inner = self.inner.lock();
+        if inner.video_generation != generation {
+            return false;
+        }
+        Self::push_video_locked(&mut inner, packet);
+        true
+    }
+
+    fn push_video_locked(inner: &mut BufferInner, packet: EncodedVideoPacket) {
         let latest = packet.pts_us;
         if let Some(disk) = inner.disk_session.as_ref() {
             let _ = disk.tx.send(DiskWriteOp::Video(packet.clone()));

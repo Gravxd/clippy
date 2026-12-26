@@ -55,6 +55,10 @@ impl CaptureSessionHandle {
     }
 
     pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.frame_wake_tx.try_send(());
         if let Some(t) = self.thread.take() {
@@ -63,11 +67,78 @@ impl CaptureSessionHandle {
     }
 }
 
+impl Drop for CaptureSessionHandle {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+#[cfg(windows)]
+const NV12_POOL_INITIAL: usize = 4;
+#[cfg(windows)]
+const NV12_POOL_MAX: usize = 24;
+
+#[cfg(windows)]
+unsafe fn create_nv12_slot(
+    device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    video_device: &windows::Win32::Graphics::Direct3D11::ID3D11VideoDevice,
+    vp_enum: &windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorEnumerator,
+    out_w: u32,
+    out_h: u32,
+) -> Result<(
+    windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorOutputView,
+)> {
+    use windows::Win32::Graphics::Direct3D11::{
+        ID3D11Texture2D, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
+        D3D11_BIND_SHADER_RESOURCE, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+        D3D11_VPOV_DIMENSION_TEXTURE2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+
+    let nv12_desc = D3D11_TEXTURE2D_DESC {
+        Width: out_w,
+        Height: out_h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut nv12_tex_opt: Option<ID3D11Texture2D> = None;
+    device.CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex_opt))?;
+    let nv12_tex = nv12_tex_opt.ok_or_else(|| anyhow!("CreateTexture2D NV12 failed"))?;
+
+    let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+        ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+            Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+        },
+    };
+    let mut out_view_opt: Option<ID3D11VideoProcessorOutputView> = None;
+    video_device.CreateVideoProcessorOutputView(
+        &nv12_tex,
+        vp_enum,
+        &out_view_desc,
+        Some(&mut out_view_opt),
+    )?;
+    let out_view =
+        out_view_opt.ok_or_else(|| anyhow!("CreateVideoProcessorOutputView returned None"))?;
+    Ok((nv12_tex, out_view))
+}
+
 #[cfg(windows)]
 fn create_video_processor(
     video_device: &windows::Win32::Graphics::Direct3D11::ID3D11VideoDevice,
     video_context: &windows::Win32::Graphics::Direct3D11::ID3D11VideoContext,
-    nv12_tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    nv12_textures: &[windows::Win32::Graphics::Direct3D11::ID3D11Texture2D],
     src_w: u32,
     src_h: u32,
     out_w: u32,
@@ -75,7 +146,7 @@ fn create_video_processor(
 ) -> Result<(
     windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorEnumerator,
     windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessor,
-    windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorOutputView,
+    Vec<windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorOutputView>,
 )> {
     use windows::Win32::Graphics::Direct3D11::{
         ID3D11VideoProcessorOutputView, D3D11_TEX2D_VPOV, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
@@ -87,10 +158,10 @@ fn create_video_processor(
     unsafe {
         let vp_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-            InputWidth: src_w.max(2),
-            InputHeight: src_h.max(2),
-            OutputWidth: out_w.max(2),
-            OutputHeight: out_h.max(2),
+            InputWidth: src_w.max(2) & !1,
+            InputHeight: src_h.max(2) & !1,
+            OutputWidth: out_w.max(2) & !1,
+            OutputHeight: out_h.max(2) & !1,
             Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
             ..Default::default()
         };
@@ -108,6 +179,8 @@ fn create_video_processor(
         };
         video_context.VideoProcessorSetStreamColorSpace(&vp, 0, &in_cs);
         video_context.VideoProcessorSetOutputColorSpace(&vp, &out_cs);
+        // Disable driver-side "video enhancements" (sharpening, denoise, contrast boost)
+        video_context.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
 
         let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
@@ -115,16 +188,20 @@ fn create_video_processor(
                 Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
             },
         };
-        let mut out_view_opt: Option<ID3D11VideoProcessorOutputView> = None;
-        video_device.CreateVideoProcessorOutputView(
-            nv12_tex,
-            &vp_enum,
-            &out_view_desc,
-            Some(&mut out_view_opt),
-        )?;
-        let out_view = out_view_opt
-            .ok_or_else(|| anyhow!("CreateVideoProcessorOutputView returned None"))?;
-        Ok((vp_enum, vp, out_view))
+        let mut out_views = Vec::with_capacity(nv12_textures.len());
+        for nv12_tex in nv12_textures {
+            let mut out_view_opt: Option<ID3D11VideoProcessorOutputView> = None;
+            video_device.CreateVideoProcessorOutputView(
+                nv12_tex,
+                &vp_enum,
+                &out_view_desc,
+                Some(&mut out_view_opt),
+            )?;
+            let out_view = out_view_opt
+                .ok_or_else(|| anyhow!("CreateVideoProcessorOutputView returned None"))?;
+            out_views.push(out_view);
+        }
+        Ok((vp_enum, vp, out_views))
     }
 }
 
@@ -246,7 +323,8 @@ pub fn start_wgc_capture(
     use windows::Graphics::DirectX::DirectXPixelFormat;
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Direct3D::{
-        D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+        D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_11_1,
     };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext,
@@ -259,7 +337,10 @@ pub fn start_wgc_capture(
         D3D11_VPIV_DIMENSION_TEXTURE2D,
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
-    use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1,
+        DXGI_ADAPTER_FLAG_SOFTWARE,
+    };
     use windows::Win32::System::WinRT::Direct3D11::{
         CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
     };
@@ -278,6 +359,7 @@ pub fn start_wgc_capture(
     let stop_clone = stop.clone();
     let (frame_wake_tx, frame_wake_rx) = bounded::<()>(1);
     let frame_wake_tx_handle = frame_wake_tx.clone();
+    let video_gen = buffer.next_video_generation();
 
     let thread = std::thread::spawn(move || {
         let init_res = (|| -> Result<(
@@ -291,8 +373,8 @@ pub fn start_wgc_capture(
             ID3D11VideoContext,
             ID3D11VideoProcessorEnumerator,
             ID3D11VideoProcessor,
-            ID3D11Texture2D,
-            ID3D11VideoProcessorOutputView,
+            Vec<ID3D11Texture2D>,
+            Vec<ID3D11VideoProcessorOutputView>,
             MfHardwareEncoder,
             Option<HdrToneMapper>,
             DirectXPixelFormat,
@@ -306,61 +388,164 @@ pub fn start_wgc_capture(
             unsafe {
                 let _ = RoInitialize(RO_INIT_MULTITHREADED);
 
-                let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-                let mut device_opt: Option<ID3D11Device> = None;
-                let mut context_opt: Option<ID3D11DeviceContext> = None;
-                D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    None,
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                    Some(&levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device_opt),
-                    None,
-                    Some(&mut context_opt),
-                )?;
-                let device = device_opt.ok_or_else(|| anyhow!("D3D11CreateDevice returned None"))?;
-                let context =
-                    context_opt.ok_or_else(|| anyhow!("D3D11CreateDevice context None"))?;
+                let target_hmon: windows::Win32::Graphics::Gdi::HMONITOR = match target {
+                    WgcTarget::Window(raw_hwnd) => {
+                        let hwnd = HWND(raw_hwnd as *mut _);
+                        windows::Win32::Graphics::Gdi::MonitorFromWindow(
+                            hwnd,
+                            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY,
+                        )
+                    }
+                    WgcTarget::Monitor(raw_hmon) => {
+                        if raw_hmon != 0 {
+                            windows::Win32::Graphics::Gdi::HMONITOR(raw_hmon as *mut _)
+                        } else {
+                            resolve_monitor_handle(settings.display_id.as_deref())
+                        }
+                    }
+                };
 
-                if let Ok(mt) =
-                    device.cast::<windows::Win32::Graphics::Direct3D11::ID3D11Multithread>()
-                {
-                    let _ = mt.SetMultithreadProtected(true);
+                // Enumerate all hardware DXGI adapters, placing the adapter that owns `target_hmon`
+                // first (multi-GPU / laptop setups) and keeping remaining hardware GPUs as fallbacks.
+                let mut adapter_candidates: Vec<(bool, IDXGIAdapter, String)> = Vec::new();
+                if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+                    let mut a_idx = 0u32;
+                    while let Ok(adapter1) = factory.EnumAdapters1(a_idx) {
+                        a_idx += 1;
+                        let Ok(desc1) = adapter1.GetDesc1() else {
+                            continue;
+                        };
+                        if (desc1.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                            continue;
+                        }
+                        let nul = desc1
+                            .Description
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(desc1.Description.len());
+                        let name = String::from_utf16_lossy(&desc1.Description[..nul]);
+                        let Ok(adapter) = adapter1.cast::<IDXGIAdapter>() else {
+                            continue;
+                        };
+                        let mut owns_monitor = false;
+                        let mut o_idx = 0u32;
+                        while let Ok(output) = adapter.EnumOutputs(o_idx) {
+                            o_idx += 1;
+                            if let Ok(odesc) = output.GetDesc() {
+                                if odesc.Monitor == target_hmon {
+                                    owns_monitor = true;
+                                    break;
+                                }
+                            }
+                        }
+                        adapter_candidates.push((owns_monitor, adapter, name));
+                    }
                 }
+                // Monitor-owning adapter first, preserving DXGI enumeration order for the rest.
+                adapter_candidates.sort_by_key(|(owns, _, _)| !*owns);
+
+                let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+                let create_d3d = |adapter: Option<&IDXGIAdapter>| -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+                    let mut device_opt: Option<ID3D11Device> = None;
+                    let mut context_opt: Option<ID3D11DeviceContext> = None;
+                    let driver_type = if adapter.is_some() {
+                        D3D_DRIVER_TYPE_UNKNOWN
+                    } else {
+                        D3D_DRIVER_TYPE_HARDWARE
+                    };
+                    D3D11CreateDevice(
+                        adapter,
+                        driver_type,
+                        None,
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                        Some(&levels),
+                        D3D11_SDK_VERSION,
+                        Some(&mut device_opt),
+                        None,
+                        Some(&mut context_opt),
+                    )?;
+                    let dev = device_opt.ok_or_else(|| anyhow!("D3D11CreateDevice returned None"))?;
+                    let ctx = context_opt.ok_or_else(|| anyhow!("D3D11CreateDevice context None"))?;
+                    if let Ok(mt) =
+                        dev.cast::<windows::Win32::Graphics::Direct3D11::ID3D11Multithread>()
+                    {
+                        let _ = mt.SetMultithreadProtected(true);
+                    }
+                    Ok((dev, ctx))
+                };
+
+                let interop = windows::core::factory::<
+                    GraphicsCaptureItem,
+                    IGraphicsCaptureItemInterop,
+                >()?;
+                let item: GraphicsCaptureItem = match target {
+                    WgcTarget::Window(raw_hwnd) => interop.CreateForWindow(HWND(raw_hwnd as *mut _))?,
+                    WgcTarget::Monitor(_) => interop.CreateForMonitor(target_hmon)?,
+                };
+
+                // Detect real Windows 11 DXGI HDR state for this monitor
+                let hdr_info = detect_monitor_hdr(target_hmon);
+                let src_size = item.Size()?;
+                let src_w = (src_size.Width.max(2) as u32) & !1;
+                let src_h = (src_size.Height.max(2) as u32) & !1;
+
+                let (out_w, out_h) = match settings.resolution.dimensions() {
+                    Some((w, h)) => (w & !1, h & !1),
+                    None => (src_w, src_h),
+                };
+
+                let enc_cfg = EncoderConfig {
+                    width: out_w,
+                    height: out_h,
+                    fps: settings.fps,
+                    bitrate_kbps: settings.bitrate_kbps,
+                    codec: settings.codec,
+                };
+
+                // Try the monitor-owning adapter first, then every other hardware GPU if it lacks
+                // a working hardware encoder (e.g. display wired to an iGPU without codec support).
+                let mut selected: Option<(ID3D11Device, ID3D11DeviceContext, MfHardwareEncoder, String)> =
+                    None;
+                let mut last_init_err: Option<anyhow::Error> = None;
+                for (owns_mon, adapter, name) in &adapter_candidates {
+                    match create_d3d(Some(adapter)) {
+                        Ok((dev, ctx)) => match MfHardwareEncoder::new(&dev, &enc_cfg) {
+                            Ok(enc) => {
+                                selected = Some((dev, ctx, enc, name.clone()));
+                                break;
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "adapter '{name}' (owns_monitor={owns_mon}) encoder init failed ({e}); trying next GPU"
+                                );
+                                last_init_err = Some(e);
+                            }
+                        },
+                        Err(e) => {
+                            warn!("adapter '{name}' D3D11CreateDevice failed ({e}); trying next GPU");
+                            last_init_err = Some(e);
+                        }
+                    }
+                }
+                let (device, context, encoder, adapter_name) = match selected {
+                    Some(v) => v,
+                    None => {
+                        if adapter_candidates.is_empty() {
+                            let (dev, ctx) = create_d3d(None)?;
+                            let enc = MfHardwareEncoder::new(&dev, &enc_cfg)?;
+                            (dev, ctx, enc, "Default GPU".to_string())
+                        } else {
+                            return Err(last_init_err
+                                .unwrap_or_else(|| anyhow!("no hardware GPU encoder available")));
+                        }
+                    }
+                };
 
                 let dxgi_device: IDXGIDevice = device.cast()?;
                 let inspectable: IInspectable =
                     CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)?;
                 let winrt_device: IDirect3DDevice = inspectable.cast()?;
 
-                let interop = windows::core::factory::<
-                    GraphicsCaptureItem,
-                    IGraphicsCaptureItemInterop,
-                >()?;
-                let (item, target_hmon): (GraphicsCaptureItem, windows::Win32::Graphics::Gdi::HMONITOR) =
-                    match target {
-                        WgcTarget::Window(raw_hwnd) => {
-                            let hwnd = HWND(raw_hwnd as *mut _);
-                            let hmon = windows::Win32::Graphics::Gdi::MonitorFromWindow(
-                                hwnd,
-                                windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY,
-                            );
-                            (interop.CreateForWindow(hwnd)?, hmon)
-                        }
-                        WgcTarget::Monitor(raw_hmon) => {
-                            let hmon = if raw_hmon != 0 {
-                                windows::Win32::Graphics::Gdi::HMONITOR(raw_hmon as *mut _)
-                            } else {
-                                resolve_monitor_handle(settings.display_id.as_deref())
-                            };
-                            (interop.CreateForMonitor(hmon)?, hmon)
-                        }
-                    };
-
-                // Detect real Windows 11 DXGI HDR state for this monitor
-                let hdr_info = detect_monitor_hdr(&device, target_hmon);
                 let tone_mapper = if hdr_info.is_hdr && settings.hdr_tone_mapping {
                     match HdrToneMapper::new(&device, hdr_info) {
                         Ok(tm) => Some(tm),
@@ -378,15 +563,6 @@ pub fn start_wgc_capture(
                     DirectXPixelFormat::B8G8R8A8UIntNormalized
                 };
 
-                let src_size = item.Size()?;
-                let src_w = (src_size.Width.max(2) as u32) & !1;
-                let src_h = (src_size.Height.max(2) as u32) & !1;
-
-                let (out_w, out_h) = match settings.resolution.dimensions() {
-                    Some((w, h)) => (w & !1, h & !1),
-                    None => (src_w, src_h),
-                };
-
                 let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                     &winrt_device,
                     pixel_format,
@@ -401,11 +577,13 @@ pub fn start_wgc_capture(
                 let session = frame_pool.CreateCaptureSession(&item)?;
                 let _ = session.SetIsBorderRequired(false);
                 let _ = session.SetIsCursorCaptureEnabled(settings.capture_cursor);
-                // Cap WGC compositor copies near target capture FPS (Win11 22H2+, best-effort)
+                // Cap WGC compositor copies near target capture FPS (Win11 24H2 / build 26100+, best-effort)
                 let min_update_100ns = (10_000_000i64 / settings.fps.max(1) as i64) * 85 / 100;
-                let _ = session.SetMinUpdateInterval(TimeSpan {
-                    Duration: min_update_100ns.max(10_000),
-                });
+                let min_interval_ok = session
+                    .SetMinUpdateInterval(TimeSpan {
+                        Duration: min_update_100ns.max(10_000),
+                    })
+                    .is_ok();
 
                 let video_device: ID3D11VideoDevice = device.cast()?;
                 let video_context: ID3D11VideoContext = context.cast()?;
@@ -425,43 +603,46 @@ pub fn start_wgc_capture(
                     CPUAccessFlags: 0,
                     MiscFlags: 0,
                 };
-                let mut nv12_tex_opt: Option<ID3D11Texture2D> = None;
-                device.CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex_opt))?;
-                let nv12_tex =
-                    nv12_tex_opt.ok_or_else(|| anyhow!("CreateTexture2D NV12 failed"))?;
+                // Ring pool of NV12 textures so async hardware encoders (NVENC/AMF/QSV) can keep
+                // multiple input surfaces in flight without VideoProcessorBlt overwriting them mid-encode.
+                // Starts small to save VRAM and grows on demand up to NV12_POOL_MAX for deeper queues
+                // (e.g. AMD AMF HEVC priming).
+                let mut nv12_textures = Vec::with_capacity(NV12_POOL_INITIAL);
+                for _ in 0..NV12_POOL_INITIAL {
+                    let mut nv12_tex_opt: Option<ID3D11Texture2D> = None;
+                    device.CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex_opt))?;
+                    nv12_textures.push(
+                        nv12_tex_opt.ok_or_else(|| anyhow!("CreateTexture2D NV12 failed"))?,
+                    );
+                }
 
-                let (vp_enum, vp, out_view) = create_video_processor(
+                let (vp_enum, vp, out_views) = create_video_processor(
                     &video_device,
                     &video_context,
-                    &nv12_tex,
+                    &nv12_textures,
                     src_w,
                     src_h,
                     out_w,
                     out_h,
                 )?;
 
-                let encoder = MfHardwareEncoder::new(
-                    &device,
-                    &EncoderConfig {
-                        width: out_w,
-                        height: out_h,
-                        fps: settings.fps,
-                        bitrate_kbps: settings.bitrate_kbps,
-                        codec: settings.codec,
-                    },
-                )?;
-
                 session.StartCapture()?;
 
+                let target_kind = match target {
+                    WgcTarget::Window(_) => "window",
+                    WgcTarget::Monitor(_) => "monitor",
+                };
                 info!(
-                    "WGC capture active: {}x{} -> {}x{} @ {}fps ({}, hdr_tonemap={})",
+                    "WGC capture active ({target_kind}): {}x{} -> {}x{} @ {}fps (adapter='{}', encoder='{}', hdr_tonemap={}, min_interval={})",
                     src_w,
                     src_h,
                     out_w,
                     out_h,
                     settings.fps,
+                    adapter_name,
                     encoder.name(),
-                    tone_mapper.is_some()
+                    tone_mapper.is_some(),
+                    min_interval_ok
                 );
 
                 Ok((
@@ -475,8 +656,8 @@ pub fn start_wgc_capture(
                     video_context,
                     vp_enum,
                     vp,
-                    nv12_tex,
-                    out_view,
+                    nv12_textures,
+                    out_views,
                     encoder,
                     tone_mapper,
                     pixel_format,
@@ -501,8 +682,8 @@ pub fn start_wgc_capture(
             video_context,
             mut vp_enum,
             mut vp,
-            nv12_tex,
-            mut out_view,
+            mut nv12_textures,
+            mut out_views,
             mut encoder,
             mut tone_mapper,
             pixel_format,
@@ -543,24 +724,36 @@ pub fn start_wgc_capture(
         // Owned GPU copy of the latest captured frame so closing the WGC frame never exposes a pooled surface race
         let mut owned_copy_tex: Option<(ID3D11Texture2D, u32, u32, u32)> = None;
         let mut last_tex: Option<(ID3D11Texture2D, i32, i32)> = None;
+        let mut nv12_idx: usize = 0;
         let mut wgc_time_anchor: Option<(i64, i64)> = None; // (first_sys_rel_100ns, epoch_100ns_at_first)
+        let mut latest_arrived_pts_100ns: Option<i64> = None;
         let mut last_frame_pts_100ns: Option<i64> = None;
         let mut ever_received_frame = false;
         let mut consecutive_errors = 0u32;
+        let mut ring_full_since: Option<Instant> = None;
         let mut last_hdr_check = Instant::now();
+        let mut target_hmon = target_hmon;
         let mut next_tick = Instant::now();
 
         while !stop_clone.load(Ordering::Relaxed) {
             let mut resized_this_tick = false;
-            let mut latest_arrived_pts_100ns: Option<i64> = None;
+
+            let mut latest_frame: Option<windows::Graphics::Capture::Direct3D11CaptureFrame> =
+                None;
 
             while let Ok(frame) = frame_pool.TryGetNextFrame() {
                 ever_received_frame = true;
                 if let Ok(content_size) = frame.ContentSize() {
-                    if content_size.Width >= 64
-                        && content_size.Height >= 64
-                        && (content_size.Width != pool_w || content_size.Height != pool_h)
-                    {
+                    if content_size.Width < 64 || content_size.Height < 64 {
+                        // Ignore degenerate/minimized window frames so last_tex isn't overwritten with a tiny crop.
+                        let _ = frame.Close();
+                        continue;
+                    }
+
+                    if content_size.Width != pool_w || content_size.Height != pool_h {
+                        if let Some(prev) = latest_frame.take() {
+                            let _ = prev.Close();
+                        }
                         let old_area = (pool_w as i64) * (pool_h as i64);
                         let new_area = (content_size.Width as i64) * (content_size.Height as i64);
 
@@ -593,18 +786,18 @@ pub fn start_wgc_capture(
                             )
                             .is_ok()
                         {
-                            if let Ok((new_enum, new_vp, new_out)) = create_video_processor(
+                            if let Ok((new_enum, new_vp, new_outs)) = create_video_processor(
                                 &video_device,
                                 &video_context,
-                                &nv12_tex,
-                                content_size.Width as u32,
-                                content_size.Height as u32,
+                                &nv12_textures,
+                                (content_size.Width.max(2) as u32) & !1,
+                                (content_size.Height.max(2) as u32) & !1,
                                 out_w,
                                 out_h,
                             ) {
                                 vp_enum = new_enum;
                                 vp = new_vp;
-                                out_view = new_out;
+                                out_views = new_outs;
                                 pool_w = content_size.Width;
                                 pool_h = content_size.Height;
                                 owned_copy_tex = None;
@@ -623,71 +816,82 @@ pub fn start_wgc_capture(
                     }
 
                     if !resized_this_tick {
-                        // Anchor WGC's high-precision SystemRelativeTime to our daemon epoch
-                        if let Ok(sys_ts) = frame.SystemRelativeTime() {
-                            let epoch_now = (epoch.elapsed().as_nanos() / 100) as i64;
-                            let (base_sys, base_epoch) =
-                                *wgc_time_anchor.get_or_insert((sys_ts.Duration, epoch_now));
-                            let mapped = base_epoch + (sys_ts.Duration - base_sys);
-                            if (mapped - epoch_now).abs() < 5_000_000 {
-                                latest_arrived_pts_100ns = Some(mapped);
-                            } else {
-                                wgc_time_anchor = Some((sys_ts.Duration, epoch_now));
-                                latest_arrived_pts_100ns = Some(epoch_now);
-                            }
+                        if let Some(prev) = latest_frame.replace(frame) {
+                            let _ = prev.Close();
                         }
+                        continue;
+                    }
+                }
+                let _ = frame.Close();
+            }
 
-                        if let Ok(surface) = frame.Surface() {
-                            if let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() {
-                                if let Ok(tex) = unsafe { access.GetInterface::<ID3D11Texture2D>() }
-                                {
-                                    unsafe {
-                                        let mut sdesc = D3D11_TEXTURE2D_DESC::default();
-                                        tex.GetDesc(&mut sdesc);
-                                        let fmt_u32 = sdesc.Format.0 as u32;
-                                        let need_alloc = match &owned_copy_tex {
-                                            Some((_, w, h, f)) => {
-                                                *w != sdesc.Width || *h != sdesc.Height || *f != fmt_u32
-                                            }
-                                            None => true,
+            if let Some(frame) = latest_frame {
+                if let Ok(content_size) = frame.ContentSize() {
+                    // Anchor WGC's high-precision SystemRelativeTime to our daemon epoch
+                    if let Ok(sys_ts) = frame.SystemRelativeTime() {
+                        let epoch_now = (epoch.elapsed().as_nanos() / 100) as i64;
+                        let (base_sys, base_epoch) =
+                            *wgc_time_anchor.get_or_insert((sys_ts.Duration, epoch_now));
+                        let mapped = base_epoch + (sys_ts.Duration - base_sys);
+                        if (mapped - epoch_now).abs() < 5_000_000 {
+                            latest_arrived_pts_100ns = Some(mapped);
+                        } else {
+                            wgc_time_anchor = Some((sys_ts.Duration, epoch_now));
+                            latest_arrived_pts_100ns = Some(epoch_now);
+                        }
+                    }
+
+                    if let Ok(surface) = frame.Surface() {
+                        if let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() {
+                            if let Ok(tex) = unsafe { access.GetInterface::<ID3D11Texture2D>() } {
+                                unsafe {
+                                    let mut sdesc = D3D11_TEXTURE2D_DESC::default();
+                                    tex.GetDesc(&mut sdesc);
+                                    let fmt_u32 = sdesc.Format.0 as u32;
+                                    let need_alloc = match &owned_copy_tex {
+                                        Some((_, w, h, f)) => {
+                                            *w != sdesc.Width || *h != sdesc.Height || *f != fmt_u32
+                                        }
+                                        None => true,
+                                    };
+                                    if need_alloc {
+                                        let copy_desc = D3D11_TEXTURE2D_DESC {
+                                            Width: sdesc.Width,
+                                            Height: sdesc.Height,
+                                            MipLevels: 1,
+                                            ArraySize: 1,
+                                            Format: sdesc.Format,
+                                            SampleDesc: DXGI_SAMPLE_DESC {
+                                                Count: 1,
+                                                Quality: 0,
+                                            },
+                                            Usage: D3D11_USAGE_DEFAULT,
+                                            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0
+                                                | D3D11_BIND_RENDER_TARGET.0)
+                                                as u32,
+                                            CPUAccessFlags: 0,
+                                            MiscFlags: 0,
                                         };
-                                        if need_alloc {
-                                            let copy_desc = D3D11_TEXTURE2D_DESC {
-                                                Width: sdesc.Width,
-                                                Height: sdesc.Height,
-                                                MipLevels: 1,
-                                                ArraySize: 1,
-                                                Format: sdesc.Format,
-                                                SampleDesc: DXGI_SAMPLE_DESC {
-                                                    Count: 1,
-                                                    Quality: 0,
-                                                },
-                                                Usage: D3D11_USAGE_DEFAULT,
-                                                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0
-                                                    | D3D11_BIND_RENDER_TARGET.0)
-                                                    as u32,
-                                                CPUAccessFlags: 0,
-                                                MiscFlags: 0,
-                                            };
-                                            let mut cp_opt: Option<ID3D11Texture2D> = None;
-                                            if device
-                                                .CreateTexture2D(&copy_desc, None, Some(&mut cp_opt))
-                                                .is_ok()
-                                            {
-                                                if let Some(cp) = cp_opt {
-                                                    owned_copy_tex =
-                                                        Some((cp, sdesc.Width, sdesc.Height, fmt_u32));
-                                                }
+                                        let mut cp_opt: Option<ID3D11Texture2D> = None;
+                                        if device
+                                            .CreateTexture2D(&copy_desc, None, Some(&mut cp_opt))
+                                            .is_ok()
+                                        {
+                                            if let Some(cp) = cp_opt {
+                                                owned_copy_tex =
+                                                    Some((cp, sdesc.Width, sdesc.Height, fmt_u32));
                                             }
                                         }
-                                        if let Some((ref cp_tex, _, _, _)) = owned_copy_tex {
-                                            context.CopyResource(cp_tex, &tex);
-                                            last_tex = Some((
-                                                cp_tex.clone(),
-                                                content_size.Width,
-                                                content_size.Height,
-                                            ));
-                                        }
+                                    }
+                                    if let Some((ref cp_tex, _, _, _)) = owned_copy_tex {
+                                        context.CopyResource(cp_tex, &tex);
+                                        // Submit the GPU copy before releasing the WGC pooled frame back to DWM.
+                                        context.Flush();
+                                        last_tex = Some((
+                                            cp_tex.clone(),
+                                            content_size.Width,
+                                            content_size.Height,
+                                        ));
                                     }
                                 }
                             }
@@ -720,10 +924,18 @@ pub fn start_wgc_capture(
                 }
             }
 
-            // Detect mid-session HDR / Auto HDR toggles every 4s
+            // Detect mid-session HDR / Auto HDR toggles (or window moved between SDR/HDR monitors) every 4s
             if settings.hdr_tone_mapping && last_hdr_check.elapsed() >= Duration::from_secs(4) {
                 last_hdr_check = Instant::now();
-                let cur_hdr = detect_monitor_hdr(&device, target_hmon).is_hdr;
+                if let WgcTarget::Window(raw_hwnd) = target {
+                    target_hmon = unsafe {
+                        windows::Win32::Graphics::Gdi::MonitorFromWindow(
+                            HWND(raw_hwnd as *mut _),
+                            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY,
+                        )
+                    };
+                }
+                let cur_hdr = detect_monitor_hdr(target_hmon).is_hdr;
                 if cur_hdr != initial_hdr {
                     info!(
                         "display HDR state changed ({} -> {}), triggering capture restart",
@@ -870,8 +1082,8 @@ pub fn start_wgc_capture(
                             if let Some(in_view) = in_view_opt {
                                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                                 src_tex.GetDesc(&mut desc);
-                                let actual_w = (*cw).min(desc.Width as i32).max(2);
-                                let actual_h = (*ch).min(desc.Height as i32).max(2);
+                                let actual_w = ((*cw).min(desc.Width as i32).max(2)) & !1;
+                                let actual_h = ((*ch).min(desc.Height as i32).max(2)) & !1;
 
                                 let src_rect = RECT {
                                     left: 0,
@@ -909,82 +1121,161 @@ pub fn start_wgc_capture(
                                     ..Default::default()
                                 }];
 
-                                let blt_res = video_context.VideoProcessorBlt(
-                                    &vp,
-                                    &out_view,
-                                    0,
-                                    std::slice::from_ref(&stream),
-                                );
-                                std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
-
-                                if blt_res.is_ok() {
-                                    context.Flush();
-                                    let wall_100ns = (epoch.elapsed().as_nanos() / 100) as i64;
-                                    let candidate_pts = latest_arrived_pts_100ns.unwrap_or(wall_100ns);
-                                    let pts_100ns = match last_frame_pts_100ns {
-                                        Some(prev) => candidate_pts.max(prev + 1_000),
-                                        None => candidate_pts,
-                                    };
-                                    last_frame_pts_100ns = Some(pts_100ns);
-
-                                    let enc_start = Instant::now();
-                                    match encoder.encode_nv12_texture(
-                                        &nv12_tex,
-                                        pts_100ns,
-                                        duration_100ns,
-                                    ) {
-                                        Ok(packets) => {
-                                            consecutive_errors = 0;
-                                            let enc_us = enc_start.elapsed().as_micros() as u64;
-                                            let prev_avg = telemetry_clone
-                                                .encoder_avg_us
-                                                .load(Ordering::Relaxed);
-                                            let next_avg = if prev_avg == 0 {
-                                                enc_us
-                                            } else {
-                                                (prev_avg * 7 + enc_us) / 8
-                                            };
-                                            telemetry_clone
-                                                .encoder_avg_us
-                                                .store(next_avg, Ordering::Relaxed);
-                                            for pkt in packets {
-                                                buffer.push_video(pkt);
-                                            }
-                                        }
-                                        Err(e) => {
-                                            consecutive_errors += 1;
-                                            telemetry_clone
-                                                .dropped_frames
-                                                .fetch_add(1, Ordering::Relaxed);
-                                            if consecutive_errors == 1 {
-                                                warn!("encode error: {e}");
-                                            }
-                                            if consecutive_errors >= 5
-                                                || device.GetDeviceRemovedReason().is_err()
-                                            {
-                                                warn!("capture device/encoder stalled ({consecutive_errors} errors) — requesting restart");
-                                                *telemetry_clone.warning.lock() = Some(
-                                                    "GPU capture interrupted — restarting automatically..."
-                                                        .to_string(),
-                                                );
-                                                telemetry_clone
-                                                    .needs_restart
-                                                    .store(true, Ordering::Relaxed);
-                                            }
+                                let wall_100ns = (epoch.elapsed().as_nanos() / 100) as i64;
+                                let mut slot_ready = true;
+                                if encoder.in_flight_frames() >= (nv12_textures.len() - 1) as u64 {
+                                    let mut drained = Vec::new();
+                                    encoder.drain_outputs(wall_100ns, &mut drained);
+                                    for pkt in drained {
+                                        if !buffer.push_video_for_generation(video_gen, pkt) {
+                                            stop_clone.store(true, Ordering::Relaxed);
+                                            break;
                                         }
                                     }
-                                } else {
-                                    consecutive_errors += 1;
+                                    if encoder.in_flight_frames()
+                                        >= (nv12_textures.len() - 1) as u64
+                                    {
+                                        if nv12_textures.len() < NV12_POOL_MAX {
+                                            match create_nv12_slot(
+                                                &device,
+                                                &video_device,
+                                                &vp_enum,
+                                                out_w,
+                                                out_h,
+                                            ) {
+                                                Ok((new_tex, new_view)) => {
+                                                    // Insert at nv12_idx so the ring stays in strict FIFO submission order.
+                                                    nv12_textures.insert(nv12_idx, new_tex);
+                                                    out_views.insert(nv12_idx, new_view);
+                                                }
+                                                Err(e) => {
+                                                    if ring_full_since.is_none() {
+                                                        warn!(
+                                                            "failed to grow NV12 surface pool (len={}): {e}",
+                                                            nv12_textures.len()
+                                                        );
+                                                    }
+                                                    slot_ready = false;
+                                                }
+                                            }
+                                        } else {
+                                            slot_ready = false;
+                                        }
+                                    }
+                                }
+
+                                if !slot_ready {
+                                    std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
                                     telemetry_clone
                                         .dropped_frames
                                         .fetch_add(1, Ordering::Relaxed);
-                                    if consecutive_errors >= 5
+                                    let stalled_since =
+                                        *ring_full_since.get_or_insert_with(Instant::now);
+                                    if stalled_since.elapsed() >= Duration::from_secs(2)
                                         || device.GetDeviceRemovedReason().is_err()
                                     {
-                                        warn!("D3D11 VideoProcessorBlt failed repeatedly — requesting restart");
+                                        warn!(
+                                            "NV12 surface ring remained full for >=2s (in_flight={}, pool={}) — requesting restart",
+                                            encoder.in_flight_frames(),
+                                            nv12_textures.len()
+                                        );
+                                        *telemetry_clone.warning.lock() = Some(
+                                            "GPU capture interrupted — restarting automatically..."
+                                                .to_string(),
+                                        );
                                         telemetry_clone
                                             .needs_restart
                                             .store(true, Ordering::Relaxed);
+                                    }
+                                } else {
+                                    ring_full_since = None;
+                                    let slot = nv12_idx;
+                                    let blt_res = video_context.VideoProcessorBlt(
+                                        &vp,
+                                        &out_views[slot],
+                                        0,
+                                        std::slice::from_ref(&stream),
+                                    );
+                                    std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
+
+                                    if blt_res.is_ok() {
+                                        context.Flush();
+                                        let candidate_pts =
+                                            latest_arrived_pts_100ns.take().unwrap_or(wall_100ns);
+                                        let pts_100ns = match last_frame_pts_100ns {
+                                            Some(prev) => candidate_pts.max(prev + 1_000),
+                                            None => candidate_pts,
+                                        };
+                                        last_frame_pts_100ns = Some(pts_100ns);
+
+                                        let enc_start = Instant::now();
+                                        let mut packets = Vec::new();
+                                        let enc_res = encoder.encode_nv12_texture(
+                                            &nv12_textures[slot],
+                                            pts_100ns,
+                                            duration_100ns,
+                                            &mut packets,
+                                        );
+                                        // Always push any packets pulled before an error so reference frames aren't lost.
+                                        for pkt in packets {
+                                            if !buffer.push_video_for_generation(video_gen, pkt) {
+                                                stop_clone.store(true, Ordering::Relaxed);
+                                                break;
+                                            }
+                                        }
+                                        match enc_res {
+                                            Ok(()) => {
+                                                // Only advance the ring slot once the frame is actually submitted.
+                                                nv12_idx = (nv12_idx + 1) % nv12_textures.len();
+                                                consecutive_errors = 0;
+                                                let enc_us = enc_start.elapsed().as_micros() as u64;
+                                                let prev_avg = telemetry_clone
+                                                    .encoder_avg_us
+                                                    .load(Ordering::Relaxed);
+                                                let next_avg = if prev_avg == 0 {
+                                                    enc_us
+                                                } else {
+                                                    (prev_avg * 7 + enc_us) / 8
+                                                };
+                                                telemetry_clone
+                                                    .encoder_avg_us
+                                                    .store(next_avg, Ordering::Relaxed);
+                                            }
+                                            Err(e) => {
+                                                consecutive_errors += 1;
+                                                telemetry_clone
+                                                    .dropped_frames
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                                if consecutive_errors == 1 {
+                                                    warn!("encode error: {e}");
+                                                }
+                                                if consecutive_errors >= 5
+                                                    || device.GetDeviceRemovedReason().is_err()
+                                                {
+                                                    warn!("capture device/encoder stalled ({consecutive_errors} errors) — requesting restart");
+                                                    *telemetry_clone.warning.lock() = Some(
+                                                        "GPU capture interrupted — restarting automatically..."
+                                                            .to_string(),
+                                                    );
+                                                    telemetry_clone
+                                                        .needs_restart
+                                                        .store(true, Ordering::Relaxed);
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        consecutive_errors += 1;
+                                        telemetry_clone
+                                            .dropped_frames
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        if consecutive_errors >= 5
+                                            || device.GetDeviceRemovedReason().is_err()
+                                        {
+                                            warn!("D3D11 VideoProcessorBlt failed repeatedly — requesting restart");
+                                            telemetry_clone
+                                                .needs_restart
+                                                .store(true, Ordering::Relaxed);
+                                        }
                                     }
                                 }
                             }
@@ -1033,7 +1324,7 @@ pub fn start_wgc_capture(
     });
 
     let init_ok = ready_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(10))
         .map_err(|_| anyhow!("WGC capture initialization timed out"))
         .and_then(|res| res);
     let (encoder_name, actual_codec, hdr_active, output_width, output_height) = match init_ok {
