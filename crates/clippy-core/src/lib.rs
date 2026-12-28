@@ -3,6 +3,7 @@ pub mod config;
 pub mod db;
 pub mod game_icons;
 pub mod hardware;
+pub mod hotkeys;
 pub mod installed_games;
 pub mod ipc;
 pub mod logging;

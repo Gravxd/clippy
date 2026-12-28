@@ -729,6 +729,9 @@ pub fn start_wgc_capture(
         let mut latest_arrived_pts_100ns: Option<i64> = None;
         let mut last_frame_pts_100ns: Option<i64> = None;
         let mut ever_received_frame = false;
+        let mut last_valid_frame_at = Instant::now();
+        let mut last_minimized_at: Option<Instant> = None;
+        let mut restored_at: Option<Instant> = None;
         let mut consecutive_errors = 0u32;
         let mut ring_full_since: Option<Instant> = None;
         let mut last_hdr_check = Instant::now();
@@ -749,6 +752,7 @@ pub fn start_wgc_capture(
                         let _ = frame.Close();
                         continue;
                     }
+                    last_valid_frame_at = Instant::now();
 
                     if content_size.Width != pool_w || content_size.Height != pool_h {
                         if let Some(prev) = latest_frame.take() {
@@ -921,6 +925,37 @@ pub fn start_wgc_capture(
                 let mut w = telemetry_clone.warning.lock();
                 if w.is_some() {
                     *w = None;
+                }
+            }
+
+            // Detect WGC window capture stalling after a game minimizes & restores (e.g. Exclusive Fullscreen Alt-Tab).
+            if let WgcTarget::Window(raw_hwnd) = target {
+                let hwnd = HWND(raw_hwnd as *mut _);
+                let is_min = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool()
+                };
+                if is_min {
+                    last_minimized_at = Some(Instant::now());
+                    restored_at = None;
+                } else if let Some(min_at) = last_minimized_at {
+                    if last_valid_frame_at > min_at {
+                        last_minimized_at = None;
+                        restored_at = None;
+                    } else {
+                        let is_fg = unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == hwnd
+                        };
+                        if is_fg {
+                            let since = *restored_at.get_or_insert_with(Instant::now);
+                            if since.elapsed() >= Duration::from_secs(3) {
+                                warn!("WGC window capture stalled after restore from minimized — triggering restart");
+                                telemetry_clone.needs_restart.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        } else {
+                            restored_at = None;
+                        }
+                    }
                 }
             }
 

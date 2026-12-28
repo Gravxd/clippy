@@ -14,8 +14,27 @@ export interface ReleaseNotes {
 
 export const CHANGELOG: ReleaseNotes[] = [
   {
-    version: "0.1.15",
+    version: "0.1.16",
     date: "Latest",
+    headline: "Full Keyboard & Numpad Keybinds + Alt-Tab Capture Recovery",
+    changes: [
+      {
+        kind: "fixed",
+        text: "Fixed keybind recording for full-size, UK/ISO, and numpad keys (including Numpad *, +, -, /, ., Print Screen, Scroll Lock, Arrow keys, and F13–F24) — even when another app or overlay is already using the same shortcut.",
+      },
+      {
+        kind: "improved",
+        text: "Keybinds now display clean labels everywhere in Clippy (like Numpad * and PrtSc), and Mic Push-to-Talk supports the same full key list.",
+      },
+      {
+        kind: "improved",
+        text: "Added automatic capture recovery if a game window stops sending frames after minimizing and tabbing back in, plus a quick tip in Help & Feedback for keeping games live while tabbed out.",
+      },
+    ],
+  },
+  {
+    version: "0.1.15",
+    date: "Previous",
     headline: "Smoother Game Window Capture, Copy Debug Info & Plugins Page Polish",
     changes: [
       {

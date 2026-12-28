@@ -23,7 +23,7 @@ import type {
 } from "../types";
 import { api, formatBytes } from "../api";
 import { DriveBar } from "./DriveBar";
-import { KeybindRecorder } from "./KeybindRecorder";
+import { formatKeybindLabel, KeybindRecorder } from "./KeybindRecorder";
 import { AudioDevicePicker } from "./AudioDevicePicker";
 import { ToggleSwitch } from "./ToggleSwitch";
 import { ClippyLogo } from "./ClippyLogo";
@@ -772,7 +772,7 @@ export function OnboardingWizard({
                 <p className="text-sm text-zinc-400 mt-1.5">
                   Press{" "}
                   <strong className="text-white">
-                    {config.hotkeys.save_clip}
+                    {formatKeybindLabel(config.hotkeys.save_clip)}
                   </strong>{" "}
                   anytime in-game to save your clip. You can close this window
                   and Clippy will keep running lightly in your tray.
@@ -795,7 +795,7 @@ export function OnboardingWizard({
                 <div className="rounded-xl bg-surface-1 border border-zinc-800 p-3.5">
                   <div className="text-xs text-zinc-400">Save Clip Keybind</div>
                   <div className="text-sm font-semibold text-accent mt-0.5">
-                    {config.hotkeys.save_clip}
+                    {formatKeybindLabel(config.hotkeys.save_clip)}
                   </div>
                 </div>
                 <div className="rounded-xl bg-surface-1 border border-zinc-800 p-3.5 col-span-2">

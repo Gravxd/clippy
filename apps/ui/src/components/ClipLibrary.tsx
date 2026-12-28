@@ -30,6 +30,7 @@ import { api, clipHasSavedEdits, formatBytes, formatDuration, formatEventSummary
 import { ContextMenu, type ContextMenuEntry } from "./ContextMenu";
 import { Select } from "./Select";
 import { ConfirmModal } from "./ConfirmModal";
+import { formatKeybindLabel } from "./KeybindRecorder";
 
 type SortOption = "newest" | "oldest" | "largest" | "longest";
 
@@ -1051,7 +1052,7 @@ export function ClipLibrary({
                 "Try clearing your search or game/tag filters."
               ) : (
                 <>
-                  Jump into a game and press {saveHotkey} anytime to save a clip.
+                  Jump into a game and press {formatKeybindLabel(saveHotkey)} anytime to save a clip.
                   <br />
                   Clippy detects your game automatically.
                 </>

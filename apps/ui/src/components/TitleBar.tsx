@@ -17,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { ClippyLogo } from "./ClippyLogo";
+import { formatKeybindLabel } from "./KeybindRecorder";
 import type {
   AppConfig,
   CaptureTargetOverride,
@@ -496,7 +497,7 @@ export function TitleBar({
                       <span>Clip {shortLen(config.capture.replay_duration_secs)}</span>
                       {config.hotkeys.save_clip && (
                         <kbd className="px-1.5 py-0.2 rounded bg-surface-0 text-[10px] font-semibold text-zinc-400 font-mono">
-                          {config.hotkeys.save_clip}
+                          {formatKeybindLabel(config.hotkeys.save_clip)}
                         </kbd>
                       )}
                     </button>
@@ -512,7 +513,7 @@ export function TitleBar({
                       {config.hotkeys.long_recording_mode === "hold"
                         ? "Hold "
                         : ""}
-                      {config.hotkeys.long_recording}
+                      {formatKeybindLabel(config.hotkeys.long_recording)}
                     </kbd>
                     <span>Long Recording</span>
                   </span>

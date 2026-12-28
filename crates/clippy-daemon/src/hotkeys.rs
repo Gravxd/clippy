@@ -26,94 +26,13 @@ struct ParsedBinding {
 
 #[cfg(windows)]
 fn parse_hotkey(spec: &str, mode: HotkeyTriggerMode, action: HotkeyAction) -> Option<ParsedBinding> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        VK_BACK, VK_DELETE, VK_END, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5,
-        VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_LBUTTON, VK_MBUTTON, VK_NEXT,
-        VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_NUMPAD5, VK_NUMPAD6,
-        VK_NUMPAD7, VK_NUMPAD8, VK_NUMPAD9, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5,
-        VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE,
-        VK_PRIOR, VK_RBUTTON, VK_RETURN, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_XBUTTON1, VK_XBUTTON2,
-    };
-
-    let mut ctrl = false;
-    let mut alt = false;
-    let mut shift = false;
-    let mut win = false;
-    let mut vk: Option<u16> = None;
-
-    for raw in spec.split('+') {
-        let token = raw.trim().to_uppercase();
-        match token.as_str() {
-            "CTRL" | "CONTROL" => ctrl = true,
-            "ALT" => alt = true,
-            "SHIFT" => shift = true,
-            "WIN" | "SUPER" | "META" => win = true,
-            "F1" => vk = Some(VK_F1.0),
-            "F2" => vk = Some(VK_F2.0),
-            "F3" => vk = Some(VK_F3.0),
-            "F4" => vk = Some(VK_F4.0),
-            "F5" => vk = Some(VK_F5.0),
-            "F6" => vk = Some(VK_F6.0),
-            "F7" => vk = Some(VK_F7.0),
-            "F8" => vk = Some(VK_F8.0),
-            "F9" => vk = Some(VK_F9.0),
-            "F10" => vk = Some(VK_F10.0),
-            "F11" => vk = Some(VK_F11.0),
-            "F12" => vk = Some(VK_F12.0),
-            "INSERT" | "INS" => vk = Some(VK_INSERT.0),
-            "DELETE" | "DEL" => vk = Some(VK_DELETE.0),
-            "HOME" => vk = Some(VK_HOME.0),
-            "END" => vk = Some(VK_END.0),
-            "PAGEUP" => vk = Some(VK_PRIOR.0),
-            "PAGEDOWN" => vk = Some(VK_NEXT.0),
-            "PAUSE" => vk = Some(VK_PAUSE.0),
-            "PRINTSCREEN" | "PRTSC" => vk = Some(VK_SNAPSHOT.0),
-            "SPACE" => vk = Some(VK_SPACE.0),
-            "TAB" => vk = Some(VK_TAB.0),
-            "ENTER" => vk = Some(VK_RETURN.0),
-            "BACKSPACE" => vk = Some(VK_BACK.0),
-            "`" | "~" | "BACKQUOTE" => vk = Some(VK_OEM_3.0),
-            "-" | "MINUS" => vk = Some(VK_OEM_MINUS.0),
-            "=" | "EQUAL" => vk = Some(VK_OEM_PLUS.0),
-            "[" | "BRACKETLEFT" => vk = Some(VK_OEM_4.0),
-            "]" | "BRACKETRIGHT" => vk = Some(VK_OEM_6.0),
-            "\\" | "BACKSLASH" => vk = Some(VK_OEM_5.0),
-            ";" | "SEMICOLON" => vk = Some(VK_OEM_1.0),
-            "'" | "QUOTE" => vk = Some(VK_OEM_7.0),
-            "," | "COMMA" => vk = Some(VK_OEM_COMMA.0),
-            "." | "PERIOD" => vk = Some(VK_OEM_PERIOD.0),
-            "/" | "SLASH" => vk = Some(VK_OEM_2.0),
-            "NUMPAD0" => vk = Some(VK_NUMPAD0.0),
-            "NUMPAD1" => vk = Some(VK_NUMPAD1.0),
-            "NUMPAD2" => vk = Some(VK_NUMPAD2.0),
-            "NUMPAD3" => vk = Some(VK_NUMPAD3.0),
-            "NUMPAD4" => vk = Some(VK_NUMPAD4.0),
-            "NUMPAD5" => vk = Some(VK_NUMPAD5.0),
-            "NUMPAD6" => vk = Some(VK_NUMPAD6.0),
-            "NUMPAD7" => vk = Some(VK_NUMPAD7.0),
-            "NUMPAD8" => vk = Some(VK_NUMPAD8.0),
-            "NUMPAD9" => vk = Some(VK_NUMPAD9.0),
-            "MOUSE1" | "LMB" | "LEFTCLICK" => vk = Some(VK_LBUTTON.0),
-            "MOUSE2" | "RMB" | "RIGHTCLICK" => vk = Some(VK_RBUTTON.0),
-            "MOUSE3" | "MMB" | "MIDDLECLICK" => vk = Some(VK_MBUTTON.0),
-            "MOUSE4" | "XBUTTON1" | "MOUSEBACK" => vk = Some(VK_XBUTTON1.0),
-            "MOUSE5" | "XBUTTON2" | "MOUSEFORWARD" => vk = Some(VK_XBUTTON2.0),
-            s if s.len() == 1 => {
-                let ch = s.chars().next().unwrap();
-                if ch.is_ascii_alphanumeric() {
-                    vk = Some(ch as u16);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    vk.map(|vk| ParsedBinding {
-        ctrl,
-        alt,
-        shift,
-        win,
-        vk,
+    let parsed = clippy_core::hotkeys::parse_keybind_spec(spec)?;
+    Some(ParsedBinding {
+        ctrl: parsed.ctrl,
+        alt: parsed.alt,
+        shift: parsed.shift,
+        win: parsed.win,
+        vk: parsed.vk,
         mode,
         action,
     })

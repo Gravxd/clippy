@@ -152,6 +152,9 @@ export const api = {
   getAppVersion: () => invoke<string>("get_app_version"),
   openLogsFolder: () => invoke<string>("open_logs_folder"),
   getDebugInfo: () => invoke<string>("get_debug_info"),
+  captureNextKeybind: (allowClear = true) =>
+    invoke<string | null>("capture_next_keybind", { allowClear }),
+  cancelKeybindCapture: () => invoke<void>("cancel_keybind_capture"),
   getStreamDeckStatus: () => invoke<StreamDeckStatus>("get_stream_deck_status"),
   installStreamDeckPlugin: () =>
     invoke<StreamDeckStatus>("install_stream_deck_plugin"),

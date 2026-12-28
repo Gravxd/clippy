@@ -41,8 +41,8 @@ const TROUBLESHOOTING_FAQ: {
 }[] = [
   {
     id: "black-screen",
-    q: "Black screen or game not capturing",
-    a: "Click the capture target pill in the top bar and switch to Whole Screen, or switch your game from Exclusive Fullscreen to Borderless Windowed.",
+    q: "Black screen, frozen game while tabbed out, or not capturing",
+    a: "Use Borderless Windowed in-game, and turn off 'Pause Game on Focus Loss' (e.g. in FiveM / GTA V Graphics settings) so your game keeps rendering while tabbed out. You can also switch the capture target in the top bar to Whole Screen.",
     actionLabel: "Open Capture Settings",
     section: "capture",
     tab: "behavior",

@@ -13,6 +13,7 @@ import {
 import type { ScreenshotRecord } from "../types";
 import { api, formatBytes } from "../api";
 import { ContextMenu, type ContextMenuEntry } from "./ContextMenu";
+import { formatKeybindLabel } from "./KeybindRecorder";
 
 interface ScreenshotGalleryProps {
   screenshots: ScreenshotRecord[];
@@ -234,7 +235,7 @@ export function ScreenshotGallery({
             </h2>
             <p className="text-sm text-zinc-400 mt-1.5 leading-relaxed">
               {screenshotHotkey
-                ? `Press ${screenshotHotkey} in-game or click Capture Now to snap a lossless screenshot.`
+                ? `Press ${formatKeybindLabel(screenshotHotkey)} in-game or click Capture Now to snap a lossless screenshot.`
                 : "Bind a screenshot key in Settings → Keybinds, or click Capture Now above."}
             </p>
           </div>

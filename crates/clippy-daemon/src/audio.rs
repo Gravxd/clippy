@@ -152,43 +152,22 @@ struct MicProcessing {
 }
 
 fn parse_ptt_vk(spec: &str) -> Option<u16> {
-    let token = spec.trim().to_uppercase();
-    if token.is_empty() {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    // Use the last key token if a combo was recorded
-    let key = token.split('+').next_back().unwrap_or("").trim();
+    #[cfg(windows)]
+    if let Some(parsed) = clippy_core::hotkeys::parse_keybind_spec(trimmed) {
+        return Some(parsed.vk);
+    }
+    // Allow bare modifier keys (Alt/Ctrl/Shift/Caps) as Push-to-Talk keys.
+    let upper = trimmed.to_uppercase();
+    let key = upper.split('+').next_back().unwrap_or("").trim();
     match key {
         "ALT" => Some(0x12),
         "CTRL" | "CONTROL" => Some(0x11),
         "SHIFT" => Some(0x10),
-        "CAPSLOCK" | "CAPS" => Some(0x14),
-        "TAB" => Some(0x09),
-        "SPACE" => Some(0x20),
-        "`" | "~" | "BACKQUOTE" => Some(0xC0),
-        "F1" => Some(0x70),
-        "F2" => Some(0x71),
-        "F3" => Some(0x72),
-        "F4" => Some(0x73),
-        "F5" => Some(0x74),
-        "F6" => Some(0x75),
-        "F7" => Some(0x76),
-        "F8" => Some(0x77),
-        "F9" => Some(0x78),
-        "F10" => Some(0x79),
-        "F11" => Some(0x7A),
-        "F12" => Some(0x7B),
-        "MOUSE3" | "MMB" | "MIDDLECLICK" => Some(0x04),
-        "MOUSE4" | "XBUTTON1" | "MOUSEBACK" => Some(0x05),
-        "MOUSE5" | "XBUTTON2" | "MOUSEFORWARD" => Some(0x06),
-        s if s.len() == 1 => {
-            let b = s.as_bytes()[0];
-            if b.is_ascii_alphanumeric() {
-                Some(b as u16)
-            } else {
-                None
-            }
-        }
+        "CAPS" => Some(0x14),
         _ => None,
     }
 }

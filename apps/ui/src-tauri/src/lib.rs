@@ -1245,6 +1245,47 @@ async fn get_debug_info() -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 
+#[derive(Default)]
+struct KeybindCaptureState {
+    active_cancel: parking_lot::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+}
+
+#[tauri::command]
+async fn capture_next_keybind(
+    state: State<'_, Arc<KeybindCaptureState>>,
+    allow_clear: Option<bool>,
+) -> Result<Option<String>, String> {
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let mut guard = state.active_cancel.lock();
+        if let Some(prev) = guard.replace(cancel.clone()) {
+            prev.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let state_done = state.inner().clone();
+    let cancel_worker = cancel.clone();
+    let allow_clear = allow_clear.unwrap_or(true);
+    let res = tokio::task::spawn_blocking(move || {
+        clippy_core::hotkeys::capture_next_keybind(&cancel_worker, allow_clear)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    {
+        let mut guard = state_done.active_cancel.lock();
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &cancel)) {
+            *guard = None;
+        }
+    }
+    res
+}
+
+#[tauri::command]
+fn cancel_keybind_capture(state: State<'_, Arc<KeybindCaptureState>>) {
+    if let Some(prev) = state.active_cancel.lock().take() {
+        prev.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[tauri::command]
 fn get_update_state(updater: State<'_, Arc<UpdaterManager>>) -> UpdateState {
     updater.current_state()
@@ -1272,10 +1313,12 @@ pub fn run() {
     let updater_mgr = Arc::new(UpdaterManager::default());
     let updater_for_setup = updater_mgr.clone();
     let active_exports = Arc::new(ActiveExports::default());
+    let keybind_capture = Arc::new(KeybindCaptureState::default());
 
     tauri::Builder::default()
         .manage(updater_mgr)
         .manage(active_exports)
+        .manage(keybind_capture)
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.unminimize();
@@ -1395,6 +1438,8 @@ pub fn run() {
             get_app_version,
             open_logs_folder,
             get_debug_info,
+            capture_next_keybind,
+            cancel_keybind_capture,
             get_stream_deck_status,
             install_stream_deck_plugin,
             uninstall_stream_deck_plugin,
