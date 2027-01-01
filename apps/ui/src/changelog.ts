@@ -12,27 +12,24 @@ export interface ReleaseNotes {
   changes: ChangeEntry[];
 }
 
+// Keep changelog entries short, plain, and user-friendly (no internal technical jargon).
 export const CHANGELOG: ReleaseNotes[] = [
   {
     version: "0.1.17",
     date: "Latest",
-    headline: "Background Performance & Memory Optimization",
+    headline: "Lower Background CPU & Memory Usage",
     changes: [
       {
         kind: "improved",
-        text: "Heavily optimized the background capture and hardware encoding pipeline (single-flush GPU submission, cached video processor & HDR views, zero-blit static frame reuse, and high-resolution frame pacing) for significantly lower CPU usage while gaming and idle.",
+        text: "Significantly reduced background CPU usage while gaming and while idle on the desktop, keeping Clippy lighter on your PC during long sessions.",
       },
       {
         kind: "improved",
-        text: "Switched the daemon main loop, global hotkeys, IPC server, Discord Rich Presence, offline voice trigger, and microphone capture to event-driven waits, cutting idle background wakeups down to near zero.",
-      },
-      {
-        kind: "improved",
-        text: "Rebuilt the replay video ring buffer with recycled 2 MB slabs and coalesced audio chunks to eliminate long-uptime heap fragmentation and reduce background RAM overhead.",
+        text: "Lowered background memory usage and prevented RAM from creeping up when Clippy stays open for days.",
       },
       {
         kind: "fixed",
-        text: "Fixed false dropped-frame counts caused by Windows timer granularity, skipped unnecessary GPU work while paused, and paused the Windows speech engine automatically when muted or idle.",
+        text: "Fixed inaccurate dropped-frame counts, stopped extra background work while capture is paused, and automatically paused voice listening when muted or not capturing.",
       },
     ],
   },
