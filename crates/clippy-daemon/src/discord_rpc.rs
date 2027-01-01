@@ -424,7 +424,16 @@ fn rpc_worker(rx: Receiver<RpcMsg>) {
 
     loop {
         let mut is_heartbeat = false;
-        let should_apply = match rx.recv_timeout(Duration::from_secs(5)) {
+        let currently_active = desired.enabled
+            && !desired.paused
+            && is_real_game(desired.game_name.as_deref(), desired.process_name.as_deref());
+        // Block indefinitely (0 wakeups/sec) when idle on desktop; heartbeat every 15s while a game is active.
+        let recv_res = if currently_active {
+            rx.recv_timeout(Duration::from_secs(15))
+        } else {
+            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+        let should_apply = match recv_res {
             Ok(RpcMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                 if let Some(p) = pipe.as_mut() {
                     let _ = p.set_activity(last_pid, None);
@@ -436,7 +445,7 @@ fn rpc_worker(rx: Receiver<RpcMsg>) {
                 desired = next;
                 if changed {
                     true
-                } else if last_heartbeat.elapsed() >= Duration::from_secs(5) {
+                } else if last_heartbeat.elapsed() >= Duration::from_secs(15) {
                     is_heartbeat = true;
                     desired.enabled
                         && !desired.paused

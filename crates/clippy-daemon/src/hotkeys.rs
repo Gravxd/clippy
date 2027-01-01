@@ -38,6 +38,39 @@ fn parse_hotkey(spec: &str, mode: HotkeyTriggerMode, action: HotkeyAction) -> Op
     })
 }
 
+#[cfg(windows)]
+use crate::win_sync::WinEvent;
+
+pub struct HotkeyHandle {
+    stop_flag: Arc<AtomicBool>,
+    #[cfg(windows)]
+    stop_event: Option<Arc<WinEvent>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HotkeyHandle {
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        #[cfg(windows)]
+        if let Some(ref ev) = self.stop_event {
+            ev.signal();
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for HotkeyHandle {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
 /// Global keyboard listener using Win32 Raw Input (`RIDEV_INPUTSINK`).
 /// Unlike `RegisterHotKey`, Raw Input works for ALL keys (including F12!),
 /// never collides with Steam/Windows/other apps, never uses hooks, and works in fullscreen games.
@@ -46,14 +79,19 @@ pub fn spawn_hotkey_thread(
     hotkeys: HotkeySettings,
     tx: Sender<HotkeyAction>,
     stop_flag: Arc<AtomicBool>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
+    on_wake: Arc<dyn Fn() + Send + Sync>,
+) -> HotkeyHandle {
+    let stop_event = WinEvent::new_manual().map(Arc::new);
+    let thread_stop_event = stop_event.clone();
+    let thread_stop_flag = stop_flag.clone();
+    let thread = std::thread::spawn(move || {
         use std::collections::{HashMap, HashSet};
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::System::Threading::INFINITE;
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
         };
@@ -63,8 +101,9 @@ pub fn spawn_hotkey_thread(
         };
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
-            PeekMessageW, RegisterClassW, SetWindowLongPtrW, GWLP_USERDATA, HWND_MESSAGE, MSG,
-            PM_REMOVE, RI_KEY_BREAK, WM_INPUT, WNDCLASSW,
+            MsgWaitForMultipleObjects, PeekMessageW, RegisterClassW, SetWindowLongPtrW,
+            GWLP_USERDATA, HWND_MESSAGE, MSG, PM_REMOVE, QS_ALLINPUT, RI_KEY_BREAK, WM_INPUT,
+            WNDCLASSW,
         };
 
         struct HookState {
@@ -73,6 +112,7 @@ pub fn spawn_hotkey_thread(
             /// Tracks held keys waiting to cross the hold threshold (~450ms)
             hold_pending: HashMap<u16, (Instant, HotkeyAction)>,
             tx: Sender<HotkeyAction>,
+            on_wake: Arc<dyn Fn() + Send + Sync>,
         }
 
         let mut bindings = Vec::new();
@@ -149,6 +189,7 @@ pub fn spawn_hotkey_thread(
             pressed_vks: HashSet::new(),
             hold_pending: HashMap::new(),
             tx,
+            on_wake,
         });
 
         unsafe fn handle_vk_event(st: &mut HookState, vk: u16, is_up: bool) {
@@ -192,6 +233,7 @@ pub fn spawn_hotkey_thread(
                         match b.mode {
                             HotkeyTriggerMode::Tap => {
                                 let _ = st.tx.send(b.action);
+                                (st.on_wake)();
                             }
                             HotkeyTriggerMode::Hold => {
                                 st.hold_pending.insert(vk, (Instant::now(), b.action));
@@ -303,7 +345,7 @@ pub fn spawn_hotkey_thread(
 
             let mut msg = MSG::default();
             const HOLD_THRESHOLD: Duration = Duration::from_millis(450);
-            while !stop_flag.load(Ordering::Relaxed) {
+            while !thread_stop_flag.load(Ordering::Relaxed) {
                 while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE).as_bool() {
                     DispatchMessageW(&msg);
                 }
@@ -312,33 +354,68 @@ pub fn spawn_hotkey_thread(
                     handle_vk_event(&mut state, vk, !down);
                 }
                 // Fire any held keybinds that crossed the hold threshold
-                let fired: Vec<u16> = state
-                    .hold_pending
-                    .iter()
-                    .filter(|(_, (started, _))| started.elapsed() >= HOLD_THRESHOLD)
-                    .map(|(&vk, _)| vk)
-                    .collect();
-                for vk in fired {
-                    if let Some((_, action)) = state.hold_pending.remove(&vk) {
-                        let _ = state.tx.send(action);
+                let mut next_hold_ms: Option<u32> = None;
+                if !state.hold_pending.is_empty() {
+                    let mut fired = Vec::new();
+                    for (&vk, (started, _)) in &state.hold_pending {
+                        let elapsed = started.elapsed();
+                        if elapsed >= HOLD_THRESHOLD {
+                            fired.push(vk);
+                        } else {
+                            let rem = (HOLD_THRESHOLD - elapsed).as_millis().max(1) as u32;
+                            next_hold_ms = Some(next_hold_ms.map_or(rem, |m| m.min(rem)));
+                        }
+                    }
+                    for vk in fired {
+                        if let Some((_, action)) = state.hold_pending.remove(&vk) {
+                            let _ = state.tx.send(action);
+                            (state.on_wake)();
+                        }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(12));
+                if thread_stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                // 100% event-driven when idle (INFINITE wait = 0 wakeups/sec); only poll at 12ms when mouse hotkeys are bound.
+                let timeout_ms = if !mouse_vks.is_empty() {
+                    12u32
+                } else if let Some(rem) = next_hold_ms {
+                    rem
+                } else if thread_stop_event.is_some() {
+                    INFINITE
+                } else {
+                    100u32
+                };
+                if let Some(ref ev) = thread_stop_event {
+                    ev.wait_for_messages(timeout_ms);
+                } else {
+                    MsgWaitForMultipleObjects(None, false, timeout_ms, QS_ALLINPUT);
+                }
             }
 
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
         }
-    })
+    });
+
+    HotkeyHandle {
+        stop_flag,
+        stop_event,
+        thread: Some(thread),
+    }
 }
 
 #[cfg(not(windows))]
 pub fn spawn_hotkey_thread(
     _hotkeys: HotkeySettings,
     _tx: Sender<HotkeyAction>,
-    _stop_flag: Arc<AtomicBool>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(|| {})
+    stop_flag: Arc<AtomicBool>,
+    _on_wake: Arc<dyn Fn() + Send + Sync>,
+) -> HotkeyHandle {
+    HotkeyHandle {
+        stop_flag,
+        thread: Some(std::thread::spawn(|| {})),
+    }
 }
 
 #[cfg(all(test, windows))]

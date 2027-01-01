@@ -1,3 +1,4 @@
+#[cfg(test)]
 use crate::buffer::EncodedVideoPacket;
 use anyhow::{anyhow, bail, Result};
 use clippy_core::config::Codec;
@@ -19,21 +20,43 @@ pub struct EncoderConfig {
 pub trait VideoEncoder: Send {
     fn name(&self) -> &str;
     fn codec(&self) -> Codec;
+    #[cfg(test)]
     fn encode_nv12_texture(
         &mut self,
         texture: &ID3D11Texture2D,
         pts_100ns: i64,
         duration_100ns: i64,
         out_packets: &mut Vec<EncodedVideoPacket>,
+    ) -> Result<()> {
+        self.encode_nv12_texture_with(texture, pts_100ns, duration_100ns, &mut |pts_us,
+                                                                               is_keyframe,
+                                                                               bytes| {
+            out_packets.push(EncodedVideoPacket {
+                pts_us,
+                is_keyframe,
+                data: std::sync::Arc::from(bytes),
+            });
+        })
+    }
+    fn encode_nv12_texture_with(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        pts_100ns: i64,
+        duration_100ns: i64,
+        on_packet: &mut dyn FnMut(i64, bool, &[u8]),
     ) -> Result<()>;
     fn in_flight_frames(&self) -> u64;
-    fn drain_outputs(&mut self, fallback_pts_100ns: i64, out_packets: &mut Vec<EncodedVideoPacket>);
+    fn drain_outputs_with(
+        &mut self,
+        fallback_pts_100ns: i64,
+        on_packet: &mut dyn FnMut(i64, bool, &[u8]),
+    );
 }
 
 #[cfg(windows)]
 pub mod mf_hardware {
     use super::*;
-    use std::sync::{Arc, Once};
+    use std::sync::Once;
     use std::time::{Duration, Instant};
     use windows::core::{Interface, GUID, VARIANT};
     use windows::Win32::Graphics::Direct3D11::ID3D11Device;
@@ -115,13 +138,15 @@ pub mod mf_hardware {
         let len = data.len();
         let mut i = 0;
         while i + 4 < len {
-            let start_len = if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            // Fast 3-byte skip: if byte i+2 is > 1, neither 00 00 01 nor 00 00 00 01 can cover it.
+            let b2 = data[i + 2];
+            if b2 > 1 {
+                i += 3;
+                continue;
+            }
+            let start_len = if b2 == 1 && data[i] == 0 && data[i + 1] == 0 {
                 3
-            } else if data[i] == 0
-                && data[i + 1] == 0
-                && data[i + 2] == 0
-                && data[i + 3] == 1
-            {
+            } else if b2 == 0 && data[i] == 0 && data[i + 1] == 0 && data[i + 3] == 1 {
                 4
             } else {
                 i += 1;
@@ -130,17 +155,23 @@ pub mod mf_hardware {
             let nal_byte = data[i + start_len];
             match codec {
                 Codec::H264 => {
-                    // Require an actual IDR slice (type 5), not bare SPS/PPS (type 7/8)
+                    // Stop at the first VCL slice NAL (1..=5) instead of scanning the entire 40KB P-frame payload.
                     let nal_type = nal_byte & 0x1F;
                     if nal_type == 5 {
                         return true;
                     }
+                    if (1..=4).contains(&nal_type) {
+                        return false;
+                    }
                 }
                 Codec::Hevc => {
-                    // Accept any IRAP clean start picture: BLA (16-18), IDR (19-20), CRA (21)
+                    // Stop at the first VCL slice NAL (< 32): IRAP (16..=21) is a keyframe, anything else is not.
                     let nal_type = (nal_byte >> 1) & 0x3F;
                     if (16..=21).contains(&nal_type) {
                         return true;
+                    }
+                    if nal_type < 32 {
+                        return false;
                     }
                 }
                 Codec::Av1 => {}
@@ -164,6 +195,7 @@ pub mod mf_hardware {
         encoder_name: String,
         mft_provides_samples: bool,
         output_buf_size: u32,
+        reusable_output: Option<(IMFSample, IMFMediaBuffer)>,
         width: u32,
         height: u32,
         codec: Codec,
@@ -466,6 +498,7 @@ pub mod mf_hardware {
                 encoder_name: chosen_name,
                 mft_provides_samples,
                 output_buf_size,
+                reusable_output: None,
                 width: cfg.width,
                 height: cfg.height,
                 codec,
@@ -508,10 +541,10 @@ pub mod mf_hardware {
                 .saturating_sub(self.received_frames + self.lost_frames)
         }
 
-        fn drain_outputs(
+        fn drain_outputs_with(
             &mut self,
             fallback_pts_100ns: i64,
-            out_packets: &mut Vec<EncodedVideoPacket>,
+            on_packet: &mut dyn FnMut(i64, bool, &[u8]),
         ) {
             unsafe {
                 if let Some(ev_gen) = self.event_gen.clone() {
@@ -522,28 +555,24 @@ pub mod mf_hardware {
                                 if et == METransformNeedInput.0 as u32 {
                                     self.pending_inputs += 1;
                                 } else if et == METransformHaveOutput.0 as u32 {
-                                    if let Some(pkt) = self.pull_output_packet(fallback_pts_100ns) {
-                                        out_packets.push(pkt);
-                                    }
+                                    self.pull_output_packet(fallback_pts_100ns, on_packet);
                                 }
                             }
                             Err(_) => break,
                         }
                     }
                 } else {
-                    while let Some(pkt) = self.pull_output_packet(fallback_pts_100ns) {
-                        out_packets.push(pkt);
-                    }
+                    while self.pull_output_packet(fallback_pts_100ns, on_packet) {}
                 }
             }
         }
 
-        fn encode_nv12_texture(
+        fn encode_nv12_texture_with(
             &mut self,
             texture: &ID3D11Texture2D,
             pts_100ns: i64,
             duration_100ns: i64,
-            out_packets: &mut Vec<EncodedVideoPacket>,
+            on_packet: &mut dyn FnMut(i64, bool, &[u8]),
         ) -> Result<()> {
             unsafe {
                 let surface: IDXGISurface = texture.cast()?;
@@ -566,11 +595,10 @@ pub mod mf_hardware {
                     // Async hardware MFT (NVIDIA NVENC / AMD AMF / Intel QSV):
                     // Poll with a bounded watchdog deadline instead of blocking GetEvent(0)
                     // so a GPU TDR / driver stall can NEVER deadlock the capture thread or daemon.
-                    // Any output packets pulled before an error remain in `out_packets` so reference
-                    // frames are never silently dropped.
                     let mut submitted = false;
                     let deadline = Instant::now() + Duration::from_millis(1500);
                     let mut spins = 0usize;
+                    let mut empty_polls = 0u32;
                     loop {
                         if !submitted && self.pending_inputs > 0
                             && self.mft.ProcessInput(0, &sample, 0).is_ok()
@@ -581,6 +609,7 @@ pub mod mf_hardware {
                         }
                         match ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
                             Ok(event) => {
+                                empty_polls = 0;
                                 let et = event.GetType().unwrap_or(0);
                                 if et == METransformNeedInput.0 as u32 {
                                     if !submitted {
@@ -594,9 +623,7 @@ pub mod mf_hardware {
                                         self.pending_inputs += 1;
                                     }
                                 } else if et == METransformHaveOutput.0 as u32 {
-                                    if let Some(pkt) = self.pull_output_packet(pts_100ns) {
-                                        out_packets.push(pkt);
-                                    }
+                                    self.pull_output_packet(pts_100ns, on_packet);
                                 }
                                 spins += 1;
                                 if spins >= 32 && submitted {
@@ -610,7 +637,13 @@ pub mod mf_hardware {
                                 if Instant::now() >= deadline {
                                     bail!("hardware encoder timed out waiting for NeedInput (GPU stall or reset)");
                                 }
-                                std::thread::sleep(Duration::from_millis(1));
+                                // Yield briefly first (NVENC finishes in ~0.2ms) before sleeping to avoid 15.6ms timer granularity stalls.
+                                empty_polls += 1;
+                                if empty_polls <= 4 {
+                                    std::thread::yield_now();
+                                } else {
+                                    std::thread::sleep(Duration::from_millis(1));
+                                }
                             }
                             Err(e) => {
                                 if !submitted {
@@ -625,15 +658,11 @@ pub mod mf_hardware {
 
                 // Synchronous MFT path
                 if self.mft.ProcessInput(0, &sample, 0).is_err() {
-                    while let Some(pkt) = self.pull_output_packet(pts_100ns) {
-                        out_packets.push(pkt);
-                    }
+                    while self.pull_output_packet(pts_100ns, on_packet) {}
                     self.mft.ProcessInput(0, &sample, 0)?;
                 }
                 self.submitted_frames += 1;
-                while let Some(pkt) = self.pull_output_packet(pts_100ns) {
-                    out_packets.push(pkt);
-                }
+                while self.pull_output_packet(pts_100ns, on_packet) {}
 
                 Ok(())
             }
@@ -648,15 +677,28 @@ pub mod mf_hardware {
             }
         }
 
-        unsafe fn pull_output_packet(&mut self, fallback_pts_100ns: i64) -> Option<EncodedVideoPacket> {
+        unsafe fn pull_output_packet(
+            &mut self,
+            fallback_pts_100ns: i64,
+            on_packet: &mut dyn FnMut(i64, bool, &[u8]),
+        ) -> bool {
             for _ in 0..4 {
                 let mut out_sample_opt = if self.mft_provides_samples {
                     None
                 } else {
-                    let s: IMFSample = MFCreateSample().ok()?;
-                    let b: IMFMediaBuffer = MFCreateMemoryBuffer(self.output_buf_size).ok()?;
-                    s.AddBuffer(&b).ok()?;
-                    Some(s)
+                    if self.reusable_output.is_none() {
+                        let Ok(s) = MFCreateSample() else { return false };
+                        let Ok(b) = MFCreateMemoryBuffer(self.output_buf_size) else {
+                            return false;
+                        };
+                        if s.AddBuffer(&b).is_err() {
+                            return false;
+                        }
+                        self.reusable_output = Some((s, b));
+                    }
+                    let (s, b) = self.reusable_output.as_ref().unwrap();
+                    let _ = b.SetCurrentLength(0);
+                    Some(s.clone())
                 };
 
                 let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
@@ -685,66 +727,59 @@ pub mod mf_hardware {
                                 let mut ptr: *mut u8 = std::ptr::null_mut();
                                 let mut cur_len = 0u32;
                                 if buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() {
-                                    let pkt = if cur_len > 0 && !ptr.is_null() {
-                                        let data: Arc<[u8]> = Arc::from(
-                                            std::slice::from_raw_parts(ptr, cur_len as usize),
-                                        );
+                                    let mut emitted = false;
+                                    if cur_len > 0 && !ptr.is_null() {
+                                        let slice = std::slice::from_raw_parts(ptr, cur_len as usize);
                                         let is_keyframe = match self.codec {
                                             Codec::H264 | Codec::Hevc => {
-                                                contains_keyframe_nal(&data, self.codec)
+                                                contains_keyframe_nal(slice, self.codec)
                                             }
                                             Codec::Av1 => {
-                                                contains_keyframe_nal(&data, self.codec)
+                                                contains_keyframe_nal(slice, self.codec)
                                                     || clean_point
                                             }
                                         };
-                                        Some(EncodedVideoPacket {
-                                            pts_us,
-                                            is_keyframe,
-                                            data,
-                                        })
-                                    } else {
-                                        None
-                                    };
-                                    let _ = buf.Unlock();
-                                    if let Some(pkt) = pkt {
-                                        if pkt.is_keyframe {
+                                        if is_keyframe {
                                             self.last_keyframe_at = Instant::now();
                                             self.last_kf_force_at = None;
                                             self.need_idr_recovery = false;
-                                            return Some(pkt);
+                                            on_packet(pts_us, true, slice);
+                                            emitted = true;
+                                        } else {
+                                            if self.last_keyframe_at.elapsed() >= Duration::from_secs(3)
+                                                && self.last_kf_force_at.is_none_or(|t| {
+                                                    t.elapsed() >= Duration::from_secs(3)
+                                                })
+                                            {
+                                                warn!(
+                                                    "{}: no keyframe received for >=3s (submitted={}, received={}); forcing keyframe",
+                                                    self.encoder_name, self.submitted_frames, self.received_frames
+                                                );
+                                                self.last_kf_force_at = Some(Instant::now());
+                                                self.request_keyframe();
+                                            }
+                                            if !self.need_idr_recovery {
+                                                on_packet(pts_us, false, slice);
+                                            }
+                                            emitted = true;
                                         }
-                                        // Guard against drivers that stop emitting clean keyframes
-                                        // (e.g. non-IDR I-frames) so replay eviction and IDR recovery never stall.
-                                        if self.last_keyframe_at.elapsed() >= Duration::from_secs(3)
-                                            && self.last_kf_force_at.is_none_or(|t| {
-                                                t.elapsed() >= Duration::from_secs(3)
-                                            })
-                                        {
-                                            warn!(
-                                                "{}: no keyframe received for >=3s (submitted={}, received={}); forcing keyframe",
-                                                self.encoder_name, self.submitted_frames, self.received_frames
-                                            );
-                                            self.last_kf_force_at = Some(Instant::now());
-                                            self.request_keyframe();
-                                        }
-                                        if self.need_idr_recovery {
-                                            // Drop broken P-frames until the forced IDR restores references.
-                                            return None;
-                                        }
-                                        return Some(pkt);
+                                    }
+                                    let _ = buf.Unlock();
+                                    if emitted {
+                                        return true;
                                     }
                                 }
                             }
                         }
                         self.need_idr_recovery = true;
                         self.request_keyframe();
-                        return None;
+                        return false;
                     }
-                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return None,
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return false,
                     Err(e) if e.code() == MF_E_BUFFERTOOSMALL => {
                         if !self.mft_provides_samples && self.output_buf_size < 16 * 1024 * 1024 {
                             self.output_buf_size = (self.output_buf_size * 2).min(16 * 1024 * 1024);
+                            self.reusable_output = None;
                             info!(
                                 "hardware encoder output buffer too small; grew buffer to {} KB",
                                 self.output_buf_size / 1024
@@ -758,23 +793,24 @@ pub mod mf_hardware {
                         self.lost_frames += 1;
                         self.need_idr_recovery = true;
                         self.request_keyframe();
-                        return None;
+                        return false;
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                         if let Ok(new_type) = self.mft.GetOutputAvailableType(0, 0) {
                             if let Err(set_err) = self.mft.SetOutputType(0, &new_type, 0) {
                                 warn!("hardware encoder SetOutputType on stream change failed: {set_err}");
-                                return None;
+                                return false;
                             }
                         }
                         if let Ok(out_info) = self.mft.GetOutputStreamInfo(0) {
                             self.mft_provides_samples =
                                 (out_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
                             self.output_buf_size = self.output_buf_size.max(out_info.cbSize);
+                            self.reusable_output = None;
                         }
                         // For async MFTs, wait for the next METransformHaveOutput instead of re-polling immediately.
                         if self.event_gen.is_some() {
-                            return None;
+                            return false;
                         }
                         continue;
                     }
@@ -786,11 +822,11 @@ pub mod mf_hardware {
                         self.lost_frames += 1;
                         self.need_idr_recovery = true;
                         self.request_keyframe();
-                        return None;
+                        return false;
                     }
                 }
             }
-            None
+            false
         }
     }
 
@@ -820,6 +856,25 @@ pub mod mf_hardware {
         use windows::Win32::Graphics::Dxgi::Common::{
             DXGI_FORMAT_NV12, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
         };
+
+        #[test]
+        fn keyframe_nal_scanner_stops_at_first_vcl_slice() {
+            // H.264 SPS (7) + PPS (8) + IDR (5) -> keyframe
+            let h264_idr = [0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xCE, 0, 0, 1, 0x65, 0x88];
+            assert!(contains_keyframe_nal(&h264_idr, Codec::H264));
+
+            // H.264 non-IDR P-frame (1) followed by bytes that look like an IDR start code
+            let h264_p = [0, 0, 0, 1, 0x41, 0x9A, 0x01, 0, 0, 0, 1, 0x65, 0x88];
+            assert!(!contains_keyframe_nal(&h264_p, Codec::H264));
+
+            // HEVC VPS (32) + IDR_W_RADL (19 -> byte 0x26) -> keyframe
+            let hevc_idr = [0, 0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x26, 0x01, 0xAF];
+            assert!(contains_keyframe_nal(&hevc_idr, Codec::Hevc));
+
+            // HEVC TRAIL_R (1 -> byte 0x02) -> non-keyframe
+            let hevc_p = [0, 0, 0, 1, 0x02, 0x01, 0xAF, 0, 0, 0, 1, 0x26, 0x01];
+            assert!(!contains_keyframe_nal(&hevc_p, Codec::Hevc));
+        }
 
         #[test]
         #[ignore = "requires physical Windows 11 GPU with AV1 hardware encoder"]

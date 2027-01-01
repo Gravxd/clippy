@@ -1,8 +1,10 @@
 use crate::config::AppConfig;
-use std::collections::HashMap;
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 fn sanitize_slug(name: &str) -> String {
     let s: String = name
@@ -44,8 +46,14 @@ pub fn extract_and_cache_game_icon(exe_path: &Path, game_name: &str) -> Option<P
         return None;
     }
 
-    let out_path = cached_icon_path(game_name);
+    static CACHED_SLUGS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let slug = sanitize_slug(game_name);
+    let out_path = game_icons_dir().join(format!("{slug}.png"));
+    if CACHED_SLUGS.get_or_init(|| Mutex::new(HashSet::new())).lock().contains(&slug) {
+        return Some(out_path);
+    }
     if out_path.exists() {
+        CACHED_SLUGS.get_or_init(|| Mutex::new(HashSet::new())).lock().insert(slug);
         return Some(out_path);
     }
     if !exe_path.exists() {
@@ -173,6 +181,9 @@ pub fn extract_and_cache_game_icon(exe_path: &Path, game_name: &str) -> Option<P
             let _ = DeleteObject(icon_info.hbmMask);
         }
         let _ = DestroyIcon(hicon);
+        if result.is_some() {
+            CACHED_SLUGS.get_or_init(|| Mutex::new(HashSet::new())).lock().insert(slug);
+        }
         result
     }
 }

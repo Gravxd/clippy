@@ -13,6 +13,7 @@ mod hotkeys;
 mod notify;
 mod tray;
 mod voice_trigger;
+mod win_sync;
 
 use anyhow::Result;
 use audio::{start_multi_track_audio, MultiTrackAudioHandle};
@@ -338,6 +339,7 @@ fn handle_game_event(
     state: &Mutex<SharedState>,
     buffer: &ReplayBuffer,
     ev_tx: &crossbeam_channel::Sender<AcceptedGameEvent>,
+    on_wake: &(dyn Fn() + Send + Sync),
 ) {
     match req.method() {
         Method::Options => return respond_game_event(req, origin, 204, ""),
@@ -434,6 +436,7 @@ fn handle_game_event(
             new_clip,
             received_at: now,
         });
+        on_wake();
     }
     respond_game_event(
         req,
@@ -450,31 +453,37 @@ fn spawn_ipc_server(
     ev_tx: crossbeam_channel::Sender<AcceptedGameEvent>,
     ipc_token: String,
     shutdown: Arc<AtomicBool>,
-) {
+    on_wake: Arc<dyn Fn() + Send + Sync>,
+) -> Option<Arc<Server>> {
+    let server = match Server::http(DAEMON_IPC_ADDR) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            error!("failed binding daemon IPC server on {DAEMON_IPC_ADDR}: {e}");
+            return None;
+        }
+    };
+    let server_thread = server.clone();
     std::thread::spawn(move || {
-        let server = match Server::http(DAEMON_IPC_ADDR) {
-            Ok(s) => s,
-            Err(e) => {
-                error!("failed binding daemon IPC server on {DAEMON_IPC_ADDR}: {e}");
-                return;
-            }
-        };
         info!("daemon IPC listening on http://{DAEMON_IPC_ADDR}");
 
         let json_header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
         let mut game_gate = GameEventGate::new();
 
         while !shutdown.load(Ordering::Relaxed) {
-            let Ok(Some(mut req)) = server.recv_timeout(Duration::from_millis(200)) else {
-                continue;
+            // Blocking recv (0 wakeups/sec when idle); Shutdown calls server.unblock().
+            let Ok(mut req) = server_thread.recv() else {
+                break;
             };
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
 
             let url = req.url().to_string();
             let path = url.split('?').next().unwrap_or_default();
             match ipc_gate(path, req.headers()) {
                 IpcGate::Local => {}
                 IpcGate::GameEvents(origin) => {
-                    handle_game_event(req, &origin, &mut game_gate, &state, &buffer, &ev_tx);
+                    handle_game_event(req, &origin, &mut game_gate, &state, &buffer, &ev_tx, &*on_wake);
                     continue;
                 }
                 IpcGate::Forbidden => {
@@ -539,6 +548,7 @@ fn spawn_ipc_server(
                                 continue;
                             }
                             let _ = cmd_tx.send(cmd);
+                            on_wake();
                             let _ = req.respond(
                                 Response::from_string(r#"{"accepted":true}"#)
                                     .with_header(json_header.clone()),
@@ -559,6 +569,7 @@ fn spawn_ipc_server(
             }
         }
     });
+    Some(server)
 }
 
 /// Saves the replay buffer as a clip on a worker thread, with the usual chime and toast.
@@ -753,37 +764,72 @@ fn main() -> Result<()> {
         active_codec: config.capture.codec,
     }));
 
+    #[cfg(windows)]
+    let main_wake = win_sync::WinEvent::new_auto().map(Arc::new);
+    #[cfg(windows)]
+    let wake_fn: Arc<dyn Fn() + Send + Sync> = {
+        let ev = main_wake.clone();
+        Arc::new(move || {
+            if let Some(ref e) = ev {
+                e.signal();
+            }
+        })
+    };
+    #[cfg(not(windows))]
+    let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+
     let ipc_token = AppConfig::read_or_create_ipc_token();
     let (cmd_tx, cmd_rx) = unbounded::<DaemonCommand>();
     let (hk_tx, hk_rx) = unbounded::<HotkeyAction>();
     let (tray_tx, tray_rx) = unbounded::<TrayAction>();
     let (ev_tx, ev_rx) = unbounded::<AcceptedGameEvent>();
 
-    spawn_ipc_server(
+    let ipc_server = spawn_ipc_server(
         shared.clone(),
         buffer.clone(),
         cmd_tx.clone(),
         ev_tx,
         ipc_token,
         shutdown.clone(),
+        wake_fn.clone(),
     );
 
     let mut hk_stop = Arc::new(AtomicBool::new(false));
-    let mut hk_handle = spawn_hotkey_thread(config.hotkeys.clone(), hk_tx.clone(), hk_stop.clone());
+    let mut hk_handle =
+        spawn_hotkey_thread(config.hotkeys.clone(), hk_tx.clone(), hk_stop.clone(), wake_fn.clone());
     let mut gp_handle = spawn_gamepad_thread(
         config.hotkeys.controller_save_clip.clone(),
         hk_tx.clone(),
         hk_stop.clone(),
+        wake_fn.clone(),
     );
-    let _tray = create_tray(tray_tx);
+    let _tray = create_tray(tray_tx, wake_fn.clone());
     let discord_rpc = DiscordRpcHandle::spawn();
+    let mut last_discord_presence: Option<(bool, Option<String>, Option<String>, Option<u32>, bool)> =
+        None;
+    let mut sync_discord =
+        |enabled: bool, game: Option<&str>, proc: Option<&str>, pid: Option<u32>, paused: bool| {
+            let key = (
+                enabled,
+                game.map(String::from),
+                proc.map(String::from),
+                pid,
+                paused,
+            );
+            if last_discord_presence.as_ref() != Some(&key) {
+                discord_rpc.update(enabled, game, proc, pid, paused);
+                last_discord_presence = Some(key);
+            }
+        };
     let mut voice_trigger: Option<VoiceTriggerHandle> = if config.capture.voice_clip_enabled {
         let tx_v = cmd_tx.clone();
+        let w_v = wake_fn.clone();
         Some(start_voice_trigger(
             &config.capture.voice_clip_phrase,
             mic_muted.clone(),
             move || {
                 let _ = tx_v.send(DaemonCommand::SaveClip);
+                w_v();
             },
         ))
     } else {
@@ -1002,7 +1048,7 @@ fn main() -> Result<()> {
                     {
                         let mut s = shared.lock();
                         s.status.paused = next;
-                        discord_rpc.update(
+                        sync_discord(
                             s.config.discord_rich_presence,
                             s.status.active_game.as_deref(),
                             s.status.active_process.as_deref(),
@@ -1010,12 +1056,18 @@ fn main() -> Result<()> {
                             next,
                         );
                     }
+                    if let Some(ref v) = voice_trigger {
+                        v.set_suspended(next || active_capture.is_none());
+                    }
                     info!("recording paused = {next}");
                 }
                 DaemonCommand::ToggleMicMute => {
                     let next = !mic_muted.load(Ordering::Relaxed);
                     mic_muted.store(next, Ordering::Relaxed);
                     shared.lock().status.mic_muted = next;
+                    if let Some(ref v) = voice_trigger {
+                        v.notify_state_change();
+                    }
                     info!("mic muted = {next}");
                 }
                 DaemonCommand::AddBookmark => {
@@ -1049,6 +1101,9 @@ fn main() -> Result<()> {
 
                         buffer.set_duration_secs(new_cfg.capture.replay_duration_secs);
                         mic_muted.store(new_cfg.audio.mic_muted, Ordering::Relaxed);
+                        if let Some(ref v) = voice_trigger {
+                            v.notify_state_change();
+                        }
 
                         // Sync offline voice trigger ("Clippy, clip that") without interrupting GPU capture
                         let want_voice = new_cfg.capture.voice_clip_enabled;
@@ -1067,36 +1122,42 @@ fn main() -> Result<()> {
                                 v.stop();
                             }
                             let tx_v = cmd_tx.clone();
-                            voice_trigger = Some(start_voice_trigger(
+                            let w_v = wake_fn.clone();
+                            let vh = start_voice_trigger(
                                 &want_phrase,
                                 mic_muted.clone(),
                                 move || {
                                     let _ = tx_v.send(DaemonCommand::SaveClip);
+                                    w_v();
                                 },
-                            ));
+                            );
+                            vh.set_suspended(paused.load(Ordering::Relaxed) || active_capture.is_none());
+                            voice_trigger = Some(vh);
                         }
 
                         if hotkeys_changed {
                             hk_stop.store(true, Ordering::Relaxed);
-                            let _ = hk_handle.join();
+                            hk_handle.stop();
                             let _ = gp_handle.join();
                             hk_stop = Arc::new(AtomicBool::new(false));
                             hk_handle = spawn_hotkey_thread(
                                 new_cfg.hotkeys.clone(),
                                 hk_tx.clone(),
                                 hk_stop.clone(),
+                                wake_fn.clone(),
                             );
                             gp_handle = spawn_gamepad_thread(
                                 new_cfg.hotkeys.controller_save_clip.clone(),
                                 hk_tx.clone(),
                                 hk_stop.clone(),
+                                wake_fn.clone(),
                             );
                         }
 
                         {
                             let mut s = shared.lock();
                             s.config = new_cfg;
-                            discord_rpc.update(
+                            sync_discord(
                                 s.config.discord_rich_presence,
                                 s.status.active_game.as_deref(),
                                 s.status.active_process.as_deref(),
@@ -1452,13 +1513,16 @@ fn main() -> Result<()> {
                             s.status.active_process = Some(proc_name.clone());
                             s.status.active_comms_pid = comms_pid;
                             s.status.last_error = None;
-                            discord_rpc.update(
+                            sync_discord(
                                 s.config.discord_rich_presence,
                                 if is_game_running { Some(&game_name) } else { None },
                                 if is_game_running { Some(&proc_name) } else { None },
                                 if is_game_running { target_pid } else { None },
                                 s.status.paused,
                             );
+                            if let Some(ref v) = voice_trigger {
+                                v.set_suspended(s.status.paused);
+                            }
                             active_capture = Some(handle);
                             active_audio = Some(audio_handle);
                             current_wgc_target = Some(wgc_target);
@@ -1546,7 +1610,7 @@ fn main() -> Result<()> {
                         (s.output_width, s.output_height, s.active_codec, s.status.paused)
                     };
                     current_target_pid = target_pid;
-                    discord_rpc.update(
+                    sync_discord(
                         cfg.discord_rich_presence,
                         if is_game_running { Some(&game_name) } else { None },
                         if is_game_running { Some(&proc_name) } else { None },
@@ -1727,17 +1791,48 @@ fn main() -> Result<()> {
                     s.status.active_comms_pid = None;
                     s.status.last_error = None;
                 }
-                discord_rpc.update(
+                sync_discord(
                     s.config.discord_rich_presence,
                     None,
                     None,
                     None,
                     s.status.paused,
                 );
+                if let Some(ref v) = voice_trigger {
+                    v.set_suspended(true);
+                }
             }
         }
 
-        std::thread::sleep(Duration::from_millis(10));
+        if !shutdown.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            let next_scan_ms = Duration::from_secs(2)
+                .saturating_sub(last_scan.elapsed())
+                .as_millis() as u32;
+            let mut wait_ms = if active_capture.is_some() {
+                next_scan_ms.min(500)
+            } else {
+                next_scan_ms
+            };
+            if let Some(ref p) = pending_event_clip {
+                let rem = p.deadline.saturating_duration_since(now).as_millis() as u32;
+                wait_ms = wait_ms.min(rem);
+            }
+            if wait_ms > 0 {
+                #[cfg(windows)]
+                if let Some(ref ev) = main_wake {
+                    ev.wait_for_messages(wait_ms);
+                } else {
+                    std::thread::sleep(Duration::from_millis(wait_ms.min(50) as u64));
+                }
+                #[cfg(not(windows))]
+                std::thread::sleep(Duration::from_millis(wait_ms.min(50) as u64));
+            }
+        }
+    }
+
+    if let Some(srv) = ipc_server {
+        srv.unblock();
     }
 
     // Flush any active full-session or manual disk recording completely before exiting
@@ -1759,7 +1854,7 @@ fn main() -> Result<()> {
         v.stop();
     }
     hk_stop.store(true, Ordering::Relaxed);
-    let _ = hk_handle.join();
+    hk_handle.stop();
     let _ = gp_handle.join();
     if let Some(c) = active_capture.take() {
         c.stop();

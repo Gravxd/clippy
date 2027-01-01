@@ -262,8 +262,14 @@ fn verify_candidate_with_whisper(
     (matched, transcript)
 }
 
+#[cfg(windows)]
+use crate::win_sync::WinEvent;
+
 pub struct VoiceTriggerHandle {
     stop: Arc<AtomicBool>,
+    suspended: Arc<AtomicBool>,
+    #[cfg(windows)]
+    wake_event: Option<Arc<WinEvent>>,
     thread: Option<std::thread::JoinHandle<()>>,
     phrase: String,
 }
@@ -273,8 +279,22 @@ impl VoiceTriggerHandle {
         &self.phrase
     }
 
+    pub fn set_suspended(&self, suspended: bool) {
+        if self.suspended.swap(suspended, Ordering::Relaxed) != suspended {
+            self.notify_state_change();
+        }
+    }
+
+    pub fn notify_state_change(&self) {
+        #[cfg(windows)]
+        if let Some(ref ev) = self.wake_event {
+            ev.signal();
+        }
+    }
+
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.notify_state_change();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -284,6 +304,7 @@ impl VoiceTriggerHandle {
 impl Drop for VoiceTriggerHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.notify_state_change();
     }
 }
 
@@ -950,11 +971,18 @@ pub fn start_voice_trigger(
     mic_muted: Arc<AtomicBool>,
     on_trigger: impl Fn() + Send + Sync + 'static,
 ) -> VoiceTriggerHandle {
+    use windows::Win32::Media::Speech::{SPRST_ACTIVE, SPRST_INACTIVE};
+    use windows::Win32::System::Threading::{WaitForMultipleObjects, INFINITE};
+
     let phrase = sanitize_voice_phrase(raw_phrase);
     let stop = Arc::new(AtomicBool::new(false));
+    let suspended = Arc::new(AtomicBool::new(false));
+    let wake_event = WinEvent::new_auto().map(Arc::new);
+    let thread_wake_event = wake_event.clone();
     let on_trigger = Arc::new(on_trigger);
 
     let stop_c = stop.clone();
+    let suspended_c = suspended.clone();
     let phrase_c = phrase.clone();
 
     let thread = std::thread::spawn(move || {
@@ -989,16 +1017,23 @@ pub fn start_voice_trigger(
                         warn!("native Windows Speech recognizer unavailable: {e}");
                         warned_unavailable = true;
                     }
-                    // Back off before retrying in case an audio device wasn't ready yet
-                    for _ in 0..50 {
-                        if stop_c.load(Ordering::Relaxed) {
-                            return;
+                    // Back off cleanly without polling wakeups
+                    if let Some(ref ev) = thread_wake_event {
+                        ev.wait_timeout(5000);
+                    } else {
+                        for _ in 0..50 {
+                            if stop_c.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
                         }
-                        std::thread::sleep(Duration::from_millis(100));
                     }
                     continue;
                 }
             };
+
+            let sapi_event = unsafe { session.context.GetNotifyEventHandle() };
+            let mut reco_active = true;
 
             info!(
                 "offline voice trigger active (native-sapi:0x{:04x}+{}) for phrase: \"{}\"",
@@ -1008,7 +1043,31 @@ pub fn start_voice_trigger(
             );
 
             while !stop_c.load(Ordering::Relaxed) {
-                let _ = unsafe { session.context.WaitForNotifyEvent(250) };
+                // Pause SAPI's acoustic engine completely while muted or when capture is idle.
+                let want_active =
+                    !mic_muted.load(Ordering::Relaxed) && !suspended_c.load(Ordering::Relaxed);
+                if want_active != reco_active {
+                    let target_state = if want_active {
+                        SPRST_ACTIVE
+                    } else {
+                        SPRST_INACTIVE
+                    };
+                    if unsafe { session.recognizer.SetRecoState(target_state) }.is_ok() {
+                        reco_active = want_active;
+                    }
+                }
+
+                // Pure event-driven wait (0 wakeups/sec while nobody is speaking).
+                if let Some(ref ev) = thread_wake_event {
+                    if !sapi_event.is_invalid() {
+                        let handles = [ev.raw(), sapi_event];
+                        unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                    } else {
+                        let _ = unsafe { session.context.WaitForNotifyEvent(250) };
+                    }
+                } else {
+                    let _ = unsafe { session.context.WaitForNotifyEvent(250) };
+                }
                 if stop_c.load(Ordering::Relaxed) {
                     break;
                 }
@@ -1109,6 +1168,8 @@ pub fn start_voice_trigger(
 
     VoiceTriggerHandle {
         stop,
+        suspended,
+        wake_event,
         thread: Some(thread),
         phrase,
     }
@@ -1122,6 +1183,7 @@ pub fn start_voice_trigger(
 ) -> VoiceTriggerHandle {
     VoiceTriggerHandle {
         stop: Arc::new(AtomicBool::new(true)),
+        suspended: Arc::new(AtomicBool::new(false)),
         thread: None,
         phrase: sanitize_voice_phrase(raw_phrase),
     }

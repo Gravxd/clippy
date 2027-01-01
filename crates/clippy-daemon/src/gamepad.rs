@@ -114,6 +114,7 @@ pub fn spawn_gamepad_thread(
     controller_save_clip: String,
     tx: Sender<HotkeyAction>,
     stop_flag: Arc<AtomicBool>,
+    on_wake: Arc<dyn Fn() + Send + Sync>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         use windows::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};
@@ -138,6 +139,7 @@ pub fn spawn_gamepad_thread(
 
                     if pressed && !was_pressed[idx as usize] {
                         let _ = tx.send(HotkeyAction::SaveClip);
+                        on_wake();
                     }
                     was_pressed[idx as usize] = pressed;
                 } else {
@@ -154,6 +156,7 @@ pub fn spawn_gamepad_thread(
     _controller_save_clip: String,
     _tx: Sender<HotkeyAction>,
     _stop_flag: Arc<AtomicBool>,
+    _on_wake: Arc<dyn Fn() + Send + Sync>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(|| {})
 }

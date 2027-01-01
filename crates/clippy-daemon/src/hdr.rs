@@ -16,15 +16,14 @@ pub mod win_hdr {
         ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
         ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
         D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-        D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE,
-        D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
-        D3D11_SAMPLER_DESC, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
-        D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
+        D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_FILTER_MIN_MAG_MIP_POINT,
+        D3D11_SAMPLER_DESC, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
+        D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE, D3D11_VIEWPORT,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
     };
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput6};
+    use windows::Win32::Graphics::Dxgi::{IDXGIFactory1, IDXGIOutput6};
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFOEXW};
 
     #[derive(Debug, Clone, Copy)]
@@ -45,14 +44,12 @@ pub mod win_hdr {
     }
 
     /// Queries the exact Windows 11 DXGI color space & user's SDR white-level slider
-    /// for the given monitor using a fresh DXGI factory (works across multi-GPU setups
-    /// and picks up live Windows HDR toggles).
-    pub fn detect_monitor_hdr(hmon: HMONITOR) -> HdrDisplayInfo {
+    /// for the given monitor using the provided DXGI factory.
+    pub fn detect_monitor_hdr_with_factory(
+        factory: &IDXGIFactory1,
+        hmon: HMONITOR,
+    ) -> HdrDisplayInfo {
         unsafe {
-            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
-                return HdrDisplayInfo::default();
-            };
-
             let mut a_idx = 0u32;
             while let Ok(adapter) = factory.EnumAdapters(a_idx) {
                 a_idx += 1;
@@ -221,7 +218,7 @@ float4 ps_main(VSOut i) : SV_Target {
         ps: ID3D11PixelShader,
         sampler: ID3D11SamplerState,
         cbuffer: ID3D11Buffer,
-        sdr_white_scale: f32,
+        cached_src: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
         out_tex: Option<ID3D11Texture2D>,
         out_rtv: Option<ID3D11RenderTargetView>,
         tex_w: u32,
@@ -269,18 +266,27 @@ float4 ps_main(VSOut i) : SV_Target {
                 device.CreateSamplerState(&samp_desc, Some(&mut samp_opt))?;
                 let sampler = samp_opt.ok_or_else(|| anyhow!("CreateSamplerState returned None"))?;
 
+                let sdr_white_scale = (info.sdr_white_nits / 80.0).clamp(1.0, 8.0);
+                let init_params = ToneMapParams {
+                    sdr_white_scale,
+                    _pad: [0.0; 3],
+                };
                 let cb_desc = D3D11_BUFFER_DESC {
                     ByteWidth: std::mem::size_of::<ToneMapParams>() as u32,
-                    Usage: D3D11_USAGE_DYNAMIC,
+                    Usage: D3D11_USAGE_IMMUTABLE,
                     BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                    CPUAccessFlags: 0,
                     ..Default::default()
                 };
+                let init_data = D3D11_SUBRESOURCE_DATA {
+                    pSysMem: &init_params as *const ToneMapParams as *const _,
+                    SysMemPitch: 0,
+                    SysMemSlicePitch: 0,
+                };
                 let mut cb_opt = None;
-                device.CreateBuffer(&cb_desc, None, Some(&mut cb_opt))?;
+                device.CreateBuffer(&cb_desc, Some(&init_data), Some(&mut cb_opt))?;
                 let cbuffer = cb_opt.ok_or_else(|| anyhow!("CreateBuffer returned None"))?;
 
-                let sdr_white_scale = (info.sdr_white_nits / 80.0).clamp(1.0, 8.0);
                 info!(
                     "HDR GPU tone-mapper ready (SDR white {:.0} nits, scale {:.2}x, display peak {:.0} nits)",
                     info.sdr_white_nits, sdr_white_scale, info.max_luminance_nits
@@ -291,7 +297,7 @@ float4 ps_main(VSOut i) : SV_Target {
                     ps,
                     sampler,
                     cbuffer,
-                    sdr_white_scale,
+                    cached_src: None,
                     out_tex: None,
                     out_rtv: None,
                     tex_w: 0,
@@ -340,21 +346,20 @@ float4 ps_main(VSOut i) : SV_Target {
                     self.tex_h = height;
                 }
 
-                // Update constant buffer
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                context.Map(&self.cbuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
-                std::ptr::write(
-                    mapped.pData as *mut ToneMapParams,
-                    ToneMapParams {
-                        sdr_white_scale: self.sdr_white_scale,
-                        _pad: [0.0; 3],
-                    },
-                );
-                context.Unmap(&self.cbuffer, 0);
-
-                let mut srv_opt: Option<ID3D11ShaderResourceView> = None;
-                device.CreateShaderResourceView(src_fp16, None, Some(&mut srv_opt))?;
-                let srv = srv_opt.ok_or_else(|| anyhow!("HDR SRV None"))?;
+                let srv = match &self.cached_src {
+                    Some((existing_tex, existing_srv))
+                        if existing_tex.as_raw() == src_fp16.as_raw() =>
+                    {
+                        existing_srv.clone()
+                    }
+                    _ => {
+                        let mut srv_opt: Option<ID3D11ShaderResourceView> = None;
+                        device.CreateShaderResourceView(src_fp16, None, Some(&mut srv_opt))?;
+                        let created = srv_opt.ok_or_else(|| anyhow!("HDR SRV None"))?;
+                        self.cached_src = Some((src_fp16.clone(), created.clone()));
+                        created
+                    }
+                };
 
                 let vp = D3D11_VIEWPORT {
                     TopLeftX: 0.0,

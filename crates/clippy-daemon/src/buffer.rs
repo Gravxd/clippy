@@ -627,11 +627,37 @@ fn write_zero_frames(w: &mut impl Write, mut frames: usize) -> std::io::Result<(
     Ok(())
 }
 
+const VIDEO_SLAB_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Clone)]
 pub struct EncodedVideoPacket {
     pub pts_us: i64,
     pub is_keyframe: bool,
     pub data: Arc<[u8]>,
+}
+
+#[derive(Clone, Copy)]
+struct VideoPacketMeta {
+    pts_us: i64,
+    is_keyframe: bool,
+    slab_id: u64,
+    offset: u32,
+    len: u32,
+}
+
+pub struct SnapshotVideoPacket {
+    pub pts_us: i64,
+    pub is_keyframe: bool,
+    slab: Arc<Vec<u8>>,
+    start: usize,
+    end: usize,
+}
+
+impl SnapshotVideoPacket {
+    #[inline]
+    pub fn data(&self) -> &[u8] {
+        &self.slab[self.start..self.end]
+    }
 }
 
 #[derive(Clone)]
@@ -643,7 +669,11 @@ pub struct PcmChunk {
 
 #[derive(Default)]
 struct BufferInner {
-    video: VecDeque<EncodedVideoPacket>,
+    video: VecDeque<VideoPacketMeta>,
+    frozen_video_slabs: VecDeque<(u64, Arc<Vec<u8>>)>,
+    active_slab_id: u64,
+    active_video_slab: Vec<u8>,
+    recycled_video_slab: Option<Vec<u8>>,
     video_bytes: usize,
     video_generation: u64,
     track_specs: Vec<TrackSpec>,
@@ -665,7 +695,7 @@ pub struct SnapshotTrack {
 }
 
 pub struct ReplaySnapshot {
-    pub video_packets: Vec<EncodedVideoPacket>,
+    pub video_packets: Vec<SnapshotVideoPacket>,
     pub tracks: Vec<SnapshotTrack>,
     pub duration_secs: f64,
     pub bookmarks_secs: Vec<f64>,
@@ -675,7 +705,7 @@ pub struct ReplaySnapshot {
 impl ReplayBuffer {
     pub fn new(duration_secs: u32) -> Self {
         let mut inner = BufferInner::default();
-        inner.max_duration_us = (duration_secs as i64 + 3) * 1_000_000;
+        inner.max_duration_us = (duration_secs as i64 + 2) * 1_000_000;
         Self {
             inner: Arc::new(Mutex::new(inner)),
         }
@@ -683,7 +713,7 @@ impl ReplayBuffer {
 
     pub fn set_duration_secs(&self, duration_secs: u32) {
         let mut inner = self.inner.lock();
-        inner.max_duration_us = (duration_secs as i64 + 3) * 1_000_000;
+        inner.max_duration_us = (duration_secs as i64 + 2) * 1_000_000;
     }
 
     pub fn set_tracks(&self, specs: Vec<TrackSpec>) {
@@ -707,6 +737,10 @@ impl ReplayBuffer {
         let mut inner = self.inner.lock();
         inner.video.clear();
         inner.video.shrink_to_fit();
+        inner.frozen_video_slabs.clear();
+        inner.frozen_video_slabs.shrink_to_fit();
+        inner.active_video_slab = Vec::new();
+        inner.recycled_video_slab = None;
         inner.video_bytes = 0;
         for q in inner.audio_tracks.values_mut() {
             q.clear();
@@ -719,6 +753,9 @@ impl ReplayBuffer {
     pub fn clear_video_only(&self) {
         let mut inner = self.inner.lock();
         inner.video.clear();
+        inner.frozen_video_slabs.clear();
+        inner.active_video_slab = Vec::new();
+        inner.recycled_video_slab = None;
         inner.video_bytes = 0;
     }
 
@@ -785,31 +822,95 @@ impl ReplayBuffer {
         self.rotate_disk_recording_in(&base, next_meta)
     }
 
+    #[cfg(test)]
     pub fn push_video(&self, packet: EncodedVideoPacket) {
         let mut inner = self.inner.lock();
-        Self::push_video_locked(&mut inner, packet);
+        Self::push_video_slice_locked(
+            &mut inner,
+            packet.pts_us,
+            packet.is_keyframe,
+            &packet.data,
+            Some(packet.data.clone()),
+        );
     }
 
-    /// Pushes a video packet only if `generation` matches the current capture session.
-    /// Returns `false` if a newer session has taken over so stale writers can exit immediately.
-    pub fn push_video_for_generation(&self, generation: u64, packet: EncodedVideoPacket) -> bool {
+    /// Zero-allocation fast path: copies encoded bytes directly into the active 2 MB slab
+    /// without creating a per-frame heap allocation.
+    pub fn push_video_slice_for_generation(
+        &self,
+        generation: u64,
+        pts_us: i64,
+        is_keyframe: bool,
+        data: &[u8],
+    ) -> bool {
         let mut inner = self.inner.lock();
         if inner.video_generation != generation {
             return false;
         }
-        Self::push_video_locked(&mut inner, packet);
+        Self::push_video_slice_locked(&mut inner, pts_us, is_keyframe, data, None);
         true
     }
 
-    fn push_video_locked(inner: &mut BufferInner, packet: EncodedVideoPacket) {
-        let latest = packet.pts_us;
-        if let Some(disk) = inner.disk_session.as_ref() {
-            let _ = disk.tx.send(DiskWriteOp::Video(packet.clone()));
+    fn freeze_active_slab(inner: &mut BufferInner) {
+        if inner.active_video_slab.is_empty() {
+            return;
         }
-        inner.video_bytes += packet.data.len();
-        inner.video.push_back(packet);
+        let finished = std::mem::take(&mut inner.active_video_slab);
+        let id = inner.active_slab_id;
+        inner.frozen_video_slabs.push_back((id, Arc::new(finished)));
+        inner.active_slab_id = inner.active_slab_id.wrapping_add(1);
+    }
 
-        let cutoff = latest - inner.max_duration_us;
+    fn push_video_slice_locked(
+        inner: &mut BufferInner,
+        pts_us: i64,
+        is_keyframe: bool,
+        data: &[u8],
+        existing_arc: Option<Arc<[u8]>>,
+    ) {
+        if let Some(disk) = inner.disk_session.as_ref() {
+            let shared = existing_arc.unwrap_or_else(|| Arc::from(data));
+            let _ = disk.tx.send(DiskWriteOp::Video(EncodedVideoPacket {
+                pts_us,
+                is_keyframe,
+                data: shared,
+            }));
+        }
+
+        // Pack frames into 2 MB contiguous slabs so Windows serves them via VirtualAlloc/VirtualFree
+        // with zero NT backend heap fragmentation and zero per-frame allocations.
+        if !inner.active_video_slab.is_empty()
+            && inner.active_video_slab.len() + data.len() > inner.active_video_slab.capacity().max(VIDEO_SLAB_BYTES)
+        {
+            Self::freeze_active_slab(inner);
+        }
+        if inner.active_video_slab.capacity() < data.len() {
+            if !inner.active_video_slab.is_empty() {
+                Self::freeze_active_slab(inner);
+            }
+            let needed = VIDEO_SLAB_BYTES.max(data.len());
+            inner.active_video_slab = inner
+                .recycled_video_slab
+                .take()
+                .filter(|v| v.capacity() >= needed)
+                .unwrap_or_else(|| Vec::with_capacity(needed));
+        }
+
+        let offset = inner.active_video_slab.len() as u32;
+        inner.active_video_slab.extend_from_slice(data);
+        let slab_id = inner.active_slab_id;
+
+        inner.video_bytes += data.len();
+        inner.video.push_back(VideoPacketMeta {
+            pts_us,
+            is_keyframe,
+            slab_id,
+            offset,
+            len: data.len() as u32,
+        });
+
+        let cutoff = pts_us - inner.max_duration_us;
+        let mut evicted_any = false;
         while inner.video.len() > 2 {
             let next_kf = inner
                 .video
@@ -827,68 +928,120 @@ impl ReplayBuffer {
             if !should_pop {
                 break;
             }
+            evicted_any = true;
             if let Some(old) = inner.video.pop_front() {
-                inner.video_bytes = inner.video_bytes.saturating_sub(old.data.len());
+                inner.video_bytes = inner.video_bytes.saturating_sub(old.len as usize);
             }
             while let Some(front) = inner.video.front() {
                 if front.is_keyframe {
                     break;
                 }
                 if let Some(old) = inner.video.pop_front() {
-                    inner.video_bytes = inner.video_bytes.saturating_sub(old.data.len());
+                    inner.video_bytes = inner.video_bytes.saturating_sub(old.len as usize);
+                }
+            }
+        }
+
+        if evicted_any {
+            if let Some(oldest_slab_id) = inner.video.front().map(|p| p.slab_id) {
+                while let Some(&(id, _)) = inner.frozen_video_slabs.front() {
+                    if id >= oldest_slab_id {
+                        break;
+                    }
+                    if let Some((_, arc)) = inner.frozen_video_slabs.pop_front() {
+                        if inner.recycled_video_slab.is_none() {
+                            if let Ok(mut buf) = Arc::try_unwrap(arc) {
+                                if buf.capacity() <= VIDEO_SLAB_BYTES * 2 {
+                                    buf.clear();
+                                    inner.recycled_video_slab = Some(buf);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
+    #[cfg(test)]
     pub fn push_audio(&self, track_id: &str, pts_us: i64, samples: Vec<i16>) {
         if samples.is_empty() {
             return;
         }
-        // Skip storing all-zero / silent chunks in RAM & disk — gap zero-fill restores silence accurately
         let is_silent = samples.iter().all(|&s| s.abs() <= 2);
-        let shared_samples: Option<Arc<[i16]>> = if is_silent {
-            None
-        } else {
-            Some(Arc::from(samples))
-        };
+        if is_silent {
+            self.trim_audio(track_id, pts_us);
+            return;
+        }
+        self.push_audio_arc(track_id, pts_us, Arc::from(samples));
+    }
 
+    /// Fast path for pre-checked non-silent audio slices (e.g. coalesced WASAPI scratch buffers).
+    pub fn push_audio_slice(&self, track_id: &str, pts_us: i64, samples: &[i16]) {
+        if samples.is_empty() {
+            return;
+        }
+        self.push_audio_arc(track_id, pts_us, Arc::from(samples));
+    }
+
+    fn push_audio_arc(&self, track_id: &str, pts_us: i64, arc: Arc<[i16]>) {
         let mut inner = self.inner.lock();
-        if let Some(ref arc) = shared_samples {
-            if let Some(disk) = inner.disk_session.as_ref() {
-                let _ = disk.tx.send(DiskWriteOp::Audio {
-                    track_id: track_id.to_string(),
-                    pts_us,
-                    samples: arc.clone(),
-                });
-            }
+        if let Some(disk) = inner.disk_session.as_ref() {
+            let _ = disk.tx.send(DiskWriteOp::Audio {
+                track_id: track_id.to_string(),
+                pts_us,
+                samples: arc.clone(),
+            });
         }
 
         let cutoff = pts_us - inner.max_duration_us;
-        let queue = inner
-            .audio_tracks
-            .entry(track_id.to_string())
-            .or_default();
-
-        let mut added_bytes = 0usize;
-        if let Some(arc) = shared_samples {
-            added_bytes = arc.len() * std::mem::size_of::<i16>();
+        let added_bytes = arc.len() * std::mem::size_of::<i16>();
+        let mut removed_bytes = 0usize;
+        if let Some(queue) = inner.audio_tracks.get_mut(track_id) {
             queue.push_back(PcmChunk {
                 pts_us,
                 samples: arc,
             });
+            while let Some(front) = queue.front() {
+                if front.pts_us >= cutoff {
+                    break;
+                }
+                if let Some(old) = queue.pop_front() {
+                    removed_bytes += old.samples.len() * std::mem::size_of::<i16>();
+                }
+            }
+        } else {
+            let mut q = VecDeque::new();
+            q.push_back(PcmChunk {
+                pts_us,
+                samples: arc,
+            });
+            inner.audio_tracks.insert(track_id.to_string(), q);
         }
+        inner.audio_bytes = inner
+            .audio_bytes
+            .saturating_add(added_bytes)
+            .saturating_sub(removed_bytes);
+    }
 
+    /// Evicts expired chunks for a silent track without allocating or touching active audio.
+    pub fn trim_audio(&self, track_id: &str, now_pts_us: i64) {
+        let mut inner = self.inner.lock();
+        let cutoff = now_pts_us - inner.max_duration_us;
         let mut removed_bytes = 0usize;
-        while let Some(front) = queue.front() {
-            if front.pts_us >= cutoff {
-                break;
-            }
-            if let Some(old) = queue.pop_front() {
-                removed_bytes += old.samples.len() * std::mem::size_of::<i16>();
+        if let Some(queue) = inner.audio_tracks.get_mut(track_id) {
+            while let Some(front) = queue.front() {
+                if front.pts_us >= cutoff {
+                    break;
+                }
+                if let Some(old) = queue.pop_front() {
+                    removed_bytes += old.samples.len() * std::mem::size_of::<i16>();
+                }
             }
         }
-        inner.audio_bytes = inner.audio_bytes.saturating_add(added_bytes).saturating_sub(removed_bytes);
+        if removed_bytes > 0 {
+            inner.audio_bytes = inner.audio_bytes.saturating_sub(removed_bytes);
+        }
     }
 
     pub fn add_bookmark(&self, now_us: i64) {
@@ -931,11 +1084,11 @@ impl ReplayBuffer {
         ((secs * 10.0).round() / 10.0, (mb * 10.0).round() / 10.0)
     }
 
-    /// Cheaply clones Arc pointers under the mutex (~microseconds), then renders PCM
+    /// Cheaply clones Arc slab pointers under the mutex (~microseconds), then renders PCM
     /// tracks completely outside the lock so capture & WASAPI audio threads never stall.
     pub fn snapshot(&self, target_duration_secs: u32) -> Option<ReplaySnapshot> {
         let (video_packets, raw_tracks, start_pts, duration_secs, bookmark_entries) = {
-            let inner = self.inner.lock();
+            let mut inner = self.inner.lock();
             let last_pts = inner.video.back()?.pts_us;
             let desired_start = last_pts - (target_duration_secs as i64 * 1_000_000);
 
@@ -948,9 +1101,36 @@ impl ReplayBuffer {
                 .next_back()
                 .or_else(|| inner.video.iter().position(|p| p.is_keyframe))?;
 
-            // Clones Arc<[u8]> pointers only (zero payload byte copies)
-            let video_packets: Vec<EncodedVideoPacket> =
-                inner.video.iter().skip(start_idx).cloned().collect();
+            if inner.video.len().saturating_sub(start_idx) < 2 {
+                return None;
+            }
+
+            // Freeze the active slab in-place so snapshot clones Arc handles only (zero payload byte copies)
+            Self::freeze_active_slab(&mut inner);
+
+            let mut slab_lookup: HashMap<u64, Arc<Vec<u8>>> =
+                HashMap::with_capacity(inner.frozen_video_slabs.len());
+            for (id, arc) in &inner.frozen_video_slabs {
+                slab_lookup.insert(*id, arc.clone());
+            }
+
+            let mut video_packets: Vec<SnapshotVideoPacket> =
+                Vec::with_capacity(inner.video.len() - start_idx);
+            for meta in inner.video.iter().skip(start_idx) {
+                if let Some(slab) = slab_lookup.get(&meta.slab_id) {
+                    let start = meta.offset as usize;
+                    let end = start + meta.len as usize;
+                    if end <= slab.len() {
+                        video_packets.push(SnapshotVideoPacket {
+                            pts_us: meta.pts_us,
+                            is_keyframe: meta.is_keyframe,
+                            slab: slab.clone(),
+                            start,
+                            end,
+                        });
+                    }
+                }
+            }
             if video_packets.len() < 2 {
                 return None;
             }
@@ -1143,16 +1323,17 @@ pub fn save_snapshot_to_clip(
                     None => raw_90k,
                 };
                 last_pts_90k = Some(pts_90k);
-                vf.write_all(&(pkt.data.len() as u32).to_le_bytes())?;
+                let bytes = pkt.data();
+                vf.write_all(&(bytes.len() as u32).to_le_bytes())?;
                 vf.write_all(&pts_90k.to_le_bytes())?;
-                vf.write_all(&pkt.data)?;
+                vf.write_all(bytes)?;
             }
             vf.flush()?;
         } else {
             let mut ts = MpegTsVideoWriter::new(vf, codec);
             for pkt in &snapshot.video_packets {
                 let rel_us = (pkt.pts_us - first_pts_us).max(0);
-                ts.write_video_frame(rel_us, pkt.is_keyframe, &pkt.data)?;
+                ts.write_video_frame(rel_us, pkt.is_keyframe, pkt.data())?;
             }
             ts.flush()?;
         }
@@ -1740,6 +1921,28 @@ pub fn recover_crashed_sessions(dirs: Vec<PathBuf>, config: &AppConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_slabs_roll_evict_and_snapshot_exact_payloads() {
+        let buf = ReplayBuffer::new(5);
+        // Push 12 seconds of 512 KB frames (6 MB total -> spans multiple 2 MB slabs + recycles)
+        for sec in 0..12i64 {
+            let payload = vec![(sec as u8).wrapping_add(1); 512 * 1024];
+            assert!(buf.push_video_slice_for_generation(0, sec * 1_000_000, sec % 2 == 0, &payload));
+        }
+        let snap = buf.snapshot(5).expect("snapshot across slabs");
+        assert!(snap.video_packets.len() >= 5);
+        for pkt in &snap.video_packets {
+            let expected_byte = ((pkt.pts_us / 1_000_000) as u8).wrapping_add(1);
+            let data = pkt.data();
+            assert_eq!(data.len(), 512 * 1024);
+            assert_eq!(data[0], expected_byte);
+            assert_eq!(data[data.len() - 1], expected_byte);
+        }
+        buf.clear();
+        let (_, mb) = buf.stats();
+        assert_eq!(mb, 0.0);
+    }
 
     #[test]
     fn silent_audio_chunks_use_zero_ram_and_eviction_caps_duration() {

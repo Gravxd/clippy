@@ -14,8 +14,31 @@ export interface ReleaseNotes {
 
 export const CHANGELOG: ReleaseNotes[] = [
   {
-    version: "0.1.16",
+    version: "0.1.17",
     date: "Latest",
+    headline: "Background Performance & Memory Optimization",
+    changes: [
+      {
+        kind: "improved",
+        text: "Heavily optimized the background capture and hardware encoding pipeline (single-flush GPU submission, cached video processor & HDR views, zero-blit static frame reuse, and high-resolution frame pacing) for significantly lower CPU usage while gaming and idle.",
+      },
+      {
+        kind: "improved",
+        text: "Switched the daemon main loop, global hotkeys, IPC server, Discord Rich Presence, offline voice trigger, and microphone capture to event-driven waits, cutting idle background wakeups down to near zero.",
+      },
+      {
+        kind: "improved",
+        text: "Rebuilt the replay video ring buffer with recycled 2 MB slabs and coalesced audio chunks to eliminate long-uptime heap fragmentation and reduce background RAM overhead.",
+      },
+      {
+        kind: "fixed",
+        text: "Fixed false dropped-frame counts caused by Windows timer granularity, skipped unnecessary GPU work while paused, and paused the Windows speech engine automatically when muted or idle.",
+      },
+    ],
+  },
+  {
+    version: "0.1.16",
+    date: "Previous",
     headline: "Full Keyboard & Numpad Keybinds + Alt-Tab Capture Recovery",
     changes: [
       {

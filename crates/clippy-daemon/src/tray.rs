@@ -1,5 +1,6 @@
 use crossbeam_channel::Sender;
 use std::process::Command;
+use std::sync::Arc;
 use tracing::{info, warn};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
@@ -78,7 +79,10 @@ pub struct TrayHandle {
     _tray: TrayIcon,
 }
 
-pub fn create_tray(tx: Sender<TrayAction>) -> Option<TrayHandle> {
+pub fn create_tray(
+    tx: Sender<TrayAction>,
+    on_wake: Arc<dyn Fn() + Send + Sync>,
+) -> Option<TrayHandle> {
     let menu = Menu::new();
     let open_item = MenuItem::new("Open Clippy", true, None);
     let save_item = MenuItem::new("Save Clip Now", true, None);
@@ -128,6 +132,7 @@ pub fn create_tray(tx: Sender<TrayAction>) -> Option<TrayHandle> {
                 if tx.send(a).is_err() {
                     break;
                 }
+                on_wake();
             }
         }
     });

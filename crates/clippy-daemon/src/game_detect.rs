@@ -298,6 +298,22 @@ fn inspect_hwnd(
             return None;
         }
 
+        // Fast-reject tiny/non-game windows (tooltips, overlays, tray helpers) via user32 rect
+        // BEFORE calling OpenProcess + QueryFullProcessImageNameW.
+        let mut cached_rect: Option<RECT> = None;
+        if !minimized {
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_err() {
+                return None;
+            }
+            let ww = r.right - r.left;
+            let wh = r.bottom - r.top;
+            if ww < 800 || wh < 450 {
+                return None;
+            }
+            cached_rect = Some(r);
+        }
+
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == 0 {
@@ -305,7 +321,7 @@ fn inspect_hwnd(
         }
 
         let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut path_buf = vec![0u16; 1024];
+        let mut path_buf = [0u16; 1024];
         let mut size = path_buf.len() as u32;
         let ok = QueryFullProcessImageNameW(
             proc_handle,
@@ -356,7 +372,7 @@ fn inspect_hwnd(
             return None;
         }
 
-        let mut title_buf = vec![0u16; 256];
+        let mut title_buf = [0u16; 256];
         let title_len = GetWindowTextW(hwnd, &mut title_buf);
         let window_title = if title_len > 0 {
             String::from_utf16_lossy(&title_buf[..title_len as usize])
@@ -389,27 +405,24 @@ fn inspect_hwnd(
             } else {
                 (true, true)
             }
-        } else {
-            let mut win_rect = RECT::default();
-            if GetWindowRect(hwnd, &mut win_rect).is_ok() {
-                let ww = win_rect.right - win_rect.left;
-                let wh = win_rect.bottom - win_rect.top;
-                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                let mut mi = MONITORINFO {
-                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                let covers = if GetMonitorInfoW(mon, &mut mi).as_bool() {
-                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(1);
-                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1);
-                    ww * 10 >= mw * 9 && wh * 10 >= mh * 9
-                } else {
-                    false
-                };
-                (ww >= 800 && wh >= 450, covers)
+        } else if let Some(win_rect) = cached_rect {
+            let ww = win_rect.right - win_rect.left;
+            let wh = win_rect.bottom - win_rect.top;
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let covers = if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(1);
+                let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1);
+                ww * 10 >= mw * 9 && wh * 10 >= mh * 9
             } else {
-                (false, false)
-            }
+                false
+            };
+            (true, covers)
+        } else {
+            (false, false)
         };
 
         // Require the game to actually have opened its main window (skip tiny splash/minimized startup boxes).

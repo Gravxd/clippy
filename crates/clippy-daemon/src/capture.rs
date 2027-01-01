@@ -1,7 +1,9 @@
 use crate::buffer::ReplayBuffer;
 use crate::encoder::{mf_hardware::MfHardwareEncoder, EncoderConfig, VideoEncoder};
 #[cfg(windows)]
-use crate::hdr::win_hdr::{detect_monitor_hdr, HdrToneMapper};
+use crate::hdr::win_hdr::{detect_monitor_hdr_with_factory, HdrToneMapper};
+#[cfg(windows)]
+use crate::win_sync::{HighResTimer, WinEvent};
 use anyhow::{anyhow, Result};
 use clippy_core::config::{CaptureSettings, Codec, Resolution};
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -33,6 +35,9 @@ pub struct CaptureSessionHandle {
     pub output_height: u32,
     pub telemetry: Arc<CaptureTelemetry>,
     stop: Arc<AtomicBool>,
+    #[cfg(windows)]
+    wake_event: Option<Arc<WinEvent>>,
+    #[cfg(not(windows))]
     frame_wake_tx: Sender<()>,
     screenshot_req_tx: Sender<Sender<Result<CapturedFrameRgba>>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -44,7 +49,7 @@ impl CaptureSessionHandle {
         self.screenshot_req_tx
             .try_send(reply_tx)
             .map_err(|_| anyhow!("capture thread busy or not accepting screenshot requests"))?;
-        let _ = self.frame_wake_tx.try_send(());
+        self.signal_wake();
         reply_rx
             .recv_timeout(Duration::from_secs(2))
             .map_err(|_| anyhow!("timed out capturing screenshot frame"))?
@@ -58,9 +63,18 @@ impl CaptureSessionHandle {
         self.stop_inner();
     }
 
+    fn signal_wake(&self) {
+        #[cfg(windows)]
+        if let Some(ref ev) = self.wake_event {
+            ev.signal();
+        }
+        #[cfg(not(windows))]
+        let _ = self.frame_wake_tx.try_send(());
+    }
+
     fn stop_inner(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        let _ = self.frame_wake_tx.try_send(());
+        self.signal_wake();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -357,8 +371,10 @@ pub fn start_wgc_capture(
     let telemetry_clone = telemetry.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = stop.clone();
-    let (frame_wake_tx, frame_wake_rx) = bounded::<()>(1);
-    let frame_wake_tx_handle = frame_wake_tx.clone();
+    let wake_event = WinEvent::new_auto().map(Arc::new);
+    let wake_event_handle = wake_event.clone();
+    let wake_on_frame = Arc::new(AtomicBool::new(true));
+    let wake_on_frame_cb = wake_on_frame.clone();
     let video_gen = buffer.next_video_generation();
 
     let thread = std::thread::spawn(move || {
@@ -379,6 +395,7 @@ pub fn start_wgc_capture(
             Option<HdrToneMapper>,
             DirectXPixelFormat,
             windows::Win32::Graphics::Gdi::HMONITOR,
+            Option<IDXGIFactory1>,
             bool,
             i32,
             i32,
@@ -407,8 +424,9 @@ pub fn start_wgc_capture(
 
                 // Enumerate all hardware DXGI adapters, placing the adapter that owns `target_hmon`
                 // first (multi-GPU / laptop setups) and keeping remaining hardware GPUs as fallbacks.
+                let dxgi_factory = CreateDXGIFactory1::<IDXGIFactory1>().ok();
                 let mut adapter_candidates: Vec<(bool, IDXGIAdapter, String)> = Vec::new();
-                if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+                if let Some(ref factory) = dxgi_factory {
                     let mut a_idx = 0u32;
                     while let Ok(adapter1) = factory.EnumAdapters1(a_idx) {
                         a_idx += 1;
@@ -483,8 +501,11 @@ pub fn start_wgc_capture(
                     WgcTarget::Monitor(_) => interop.CreateForMonitor(target_hmon)?,
                 };
 
-                // Detect real Windows 11 DXGI HDR state for this monitor
-                let hdr_info = detect_monitor_hdr(target_hmon);
+                // Detect real Windows 11 DXGI HDR state for this monitor using the same factory
+                let hdr_info = match dxgi_factory.as_ref() {
+                    Some(f) => detect_monitor_hdr_with_factory(f, target_hmon),
+                    None => crate::hdr::win_hdr::HdrDisplayInfo::default(),
+                };
                 let src_size = item.Size()?;
                 let src_w = (src_size.Width.max(2) as u32) & !1;
                 let src_h = (src_size.Height.max(2) as u32) & !1;
@@ -569,9 +590,16 @@ pub fn start_wgc_capture(
                     3,
                     src_size,
                 )?;
-                let wake_tx = frame_wake_tx.clone();
+                let wake_ev_cb = wake_event.clone();
                 let _ = frame_pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
-                    let _ = wake_tx.try_send(());
+                    // Only wake the capture thread early on the very first frame or when
+                    // emerging from static-screen idle pacing; during active 60fps capture
+                    // the high-res timer paces ticks directly without early-wake churn.
+                    if wake_on_frame_cb.load(Ordering::Relaxed) {
+                        if let Some(ref ev) = wake_ev_cb {
+                            ev.signal();
+                        }
+                    }
                     Ok(())
                 }));
                 let session = frame_pool.CreateCaptureSession(&item)?;
@@ -603,10 +631,6 @@ pub fn start_wgc_capture(
                     CPUAccessFlags: 0,
                     MiscFlags: 0,
                 };
-                // Ring pool of NV12 textures so async hardware encoders (NVENC/AMF/QSV) can keep
-                // multiple input surfaces in flight without VideoProcessorBlt overwriting them mid-encode.
-                // Starts small to save VRAM and grows on demand up to NV12_POOL_MAX for deeper queues
-                // (e.g. AMD AMF HEVC priming).
                 let mut nv12_textures = Vec::with_capacity(NV12_POOL_INITIAL);
                 for _ in 0..NV12_POOL_INITIAL {
                     let mut nv12_tex_opt: Option<ID3D11Texture2D> = None;
@@ -662,6 +686,7 @@ pub fn start_wgc_capture(
                     tone_mapper,
                     pixel_format,
                     target_hmon,
+                    dxgi_factory,
                     hdr_info.is_hdr,
                     src_size.Width,
                     src_size.Height,
@@ -688,6 +713,7 @@ pub fn start_wgc_capture(
             mut tone_mapper,
             pixel_format,
             target_hmon,
+            mut hdr_factory,
             initial_hdr,
             mut pool_w,
             mut pool_h,
@@ -701,8 +727,8 @@ pub fn start_wgc_capture(
                             tuple.12.name().to_string(),
                             tuple.12.codec(),
                             tuple.13.is_some(),
-                            tuple.19,
                             tuple.20,
+                            tuple.21,
                         )))
                         .is_err()
                 {
@@ -718,14 +744,20 @@ pub fn start_wgc_capture(
             }
         };
 
+        let timer = HighResTimer::new();
         let session_started = Instant::now();
         let frame_interval = Duration::from_secs_f64(1.0 / settings.fps.max(1) as f64);
         let duration_100ns = (10_000_000i64) / (settings.fps.max(1) as i64);
-        // Owned GPU copy of the latest captured frame so closing the WGC frame never exposes a pooled surface race
+
+        // Owned GPU copy of the latest captured frame (used for screenshots & static-frame fallback)
         let mut owned_copy_tex: Option<(ID3D11Texture2D, u32, u32, u32)> = None;
         let mut last_tex: Option<(ID3D11Texture2D, i32, i32)> = None;
+        let mut last_tex_dirty = false;
+        let mut cached_in_view: Option<(ID3D11Texture2D, ID3D11VideoProcessorInputView)> = None;
+        let mut last_vp_src_dims: Option<(i32, i32)> = None;
+        let mut last_encoded_slot: Option<usize> = None;
         let mut nv12_idx: usize = 0;
-        let mut wgc_time_anchor: Option<(i64, i64)> = None; // (first_sys_rel_100ns, epoch_100ns_at_first)
+        let mut wgc_time_anchor: Option<(i64, i64)> = None;
         let mut latest_arrived_pts_100ns: Option<i64> = None;
         let mut last_frame_pts_100ns: Option<i64> = None;
         let mut ever_received_frame = false;
@@ -736,11 +768,30 @@ pub fn start_wgc_capture(
         let mut ring_full_since: Option<Instant> = None;
         let mut last_hdr_check = Instant::now();
         let mut target_hmon = target_hmon;
+        let mut last_hdr_hmon = target_hmon;
         let mut next_tick = Instant::now();
 
         while !stop_clone.load(Ordering::Relaxed) {
-            let mut resized_this_tick = false;
+            let is_paused = paused.load(Ordering::Relaxed);
+            if is_paused {
+                // Drain and release WGC frames without any GPU copy/blit/encode while paused.
+                while let Ok(frame) = frame_pool.TryGetNextFrame() {
+                    let _ = frame.Close();
+                }
+                while let Ok(reply_tx) = screenshot_req_rx.try_recv() {
+                    let _ = reply_tx.send(Err(anyhow!("capture is paused")));
+                }
+                wake_on_frame.store(false, Ordering::Relaxed);
+                next_tick = Instant::now() + frame_interval;
+                if let (Some(ref t), Some(ref ev)) = (&timer, &wake_event) {
+                    t.wait_or_event(ev, Duration::from_millis(100));
+                } else {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                continue;
+            }
 
+            let mut resized_this_tick = false;
             let mut latest_frame: Option<windows::Graphics::Capture::Direct3D11CaptureFrame> =
                 None;
 
@@ -748,7 +799,6 @@ pub fn start_wgc_capture(
                 ever_received_frame = true;
                 if let Ok(content_size) = frame.ContentSize() {
                     if content_size.Width < 64 || content_size.Height < 64 {
-                        // Ignore degenerate/minimized window frames so last_tex isn't overwritten with a tiny crop.
                         let _ = frame.Close();
                         continue;
                     }
@@ -761,8 +811,6 @@ pub fn start_wgc_capture(
                         let old_area = (pool_w as i64) * (pool_h as i64);
                         let new_area = (content_size.Width as i64) * (content_size.Height as i64);
 
-                        // If configured for Native resolution and the window changed size (e.g. windowed -> fullscreen),
-                        // ask the daemon to cleanly recreate the encoder at the new native dimensions.
                         if settings.resolution == Resolution::Native
                             && ((content_size.Width as u32 & !1) != out_w
                                 || (content_size.Height as u32 & !1) != out_h)
@@ -806,6 +854,10 @@ pub fn start_wgc_capture(
                                 pool_h = content_size.Height;
                                 owned_copy_tex = None;
                                 last_tex = None;
+                                last_tex_dirty = false;
+                                cached_in_view = None;
+                                last_vp_src_dims = None;
+                                last_encoded_slot = None;
                                 resized_this_tick = true;
 
                                 if session_started.elapsed() < Duration::from_secs(12)
@@ -829,9 +881,11 @@ pub fn start_wgc_capture(
                 let _ = frame.Close();
             }
 
-            if let Some(frame) = latest_frame {
+            // Keep `latest_frame` alive until after GPU work + single Flush() so DWM never races
+            // with CopyResource while avoiding a redundant extra context.Flush() per frame.
+            let mut has_new_frame = false;
+            if let Some(ref frame) = latest_frame {
                 if let Ok(content_size) = frame.ContentSize() {
-                    // Anchor WGC's high-precision SystemRelativeTime to our daemon epoch
                     if let Ok(sys_ts) = frame.SystemRelativeTime() {
                         let epoch_now = (epoch.elapsed().as_nanos() / 100) as i64;
                         let (base_sys, base_epoch) =
@@ -884,28 +938,31 @@ pub fn start_wgc_capture(
                                             if let Some(cp) = cp_opt {
                                                 owned_copy_tex =
                                                     Some((cp, sdesc.Width, sdesc.Height, fmt_u32));
+                                                cached_in_view = None;
                                             }
                                         }
                                     }
                                     if let Some((ref cp_tex, _, _, _)) = owned_copy_tex {
                                         context.CopyResource(cp_tex, &tex);
-                                        // Submit the GPU copy before releasing the WGC pooled frame back to DWM.
-                                        context.Flush();
                                         last_tex = Some((
                                             cp_tex.clone(),
                                             content_size.Width,
                                             content_size.Height,
                                         ));
+                                        has_new_frame = true;
+                                        last_tex_dirty = true;
                                     }
                                 }
                             }
                         }
                     }
                 }
-                let _ = frame.Close();
             }
 
             if telemetry_clone.needs_restart.load(Ordering::Relaxed) {
+                if let Some(frame) = latest_frame.take() {
+                    let _ = frame.Close();
+                }
                 break;
             }
 
@@ -950,6 +1007,9 @@ pub fn start_wgc_capture(
                             if since.elapsed() >= Duration::from_secs(3) {
                                 warn!("WGC window capture stalled after restore from minimized — triggering restart");
                                 telemetry_clone.needs_restart.store(true, Ordering::Relaxed);
+                                if let Some(frame) = latest_frame.take() {
+                                    let _ = frame.Close();
+                                }
                                 break;
                             }
                         } else {
@@ -959,7 +1019,8 @@ pub fn start_wgc_capture(
                 }
             }
 
-            // Detect mid-session HDR / Auto HDR toggles (or window moved between SDR/HDR monitors) every 4s
+            // Detect mid-session HDR / Auto HDR toggles cheaply via IDXGIFactory1::IsCurrent()
+            // instead of recreating DXGI factories and enumerating every output every 4 seconds.
             if settings.hdr_tone_mapping && last_hdr_check.elapsed() >= Duration::from_secs(4) {
                 last_hdr_check = Instant::now();
                 if let WgcTarget::Window(raw_hwnd) = target {
@@ -970,371 +1031,490 @@ pub fn start_wgc_capture(
                         )
                     };
                 }
-                let cur_hdr = detect_monitor_hdr(target_hmon).is_hdr;
-                if cur_hdr != initial_hdr {
-                    info!(
-                        "display HDR state changed ({} -> {}), triggering capture restart",
-                        initial_hdr, cur_hdr
-                    );
-                    telemetry_clone.needs_restart.store(true, Ordering::Relaxed);
-                    break;
+                let monitor_changed = target_hmon != last_hdr_hmon;
+                let factory_stale = hdr_factory
+                    .as_ref()
+                    .is_none_or(|f| unsafe { !f.IsCurrent().as_bool() });
+                if monitor_changed || factory_stale {
+                    if factory_stale {
+                        hdr_factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>().ok() };
+                    }
+                    last_hdr_hmon = target_hmon;
+                    if let Some(ref f) = hdr_factory {
+                        let cur_hdr = detect_monitor_hdr_with_factory(f, target_hmon).is_hdr;
+                        if cur_hdr != initial_hdr {
+                            info!(
+                                "display HDR state changed ({} -> {}), triggering capture restart",
+                                initial_hdr, cur_hdr
+                            );
+                            telemetry_clone.needs_restart.store(true, Ordering::Relaxed);
+                            if let Some(frame) = latest_frame.take() {
+                                let _ = frame.Close();
+                            }
+                            break;
+                        }
+                    }
                 }
             }
 
-            if paused.load(Ordering::Relaxed) || resized_this_tick || last_tex.is_none() {
+            if resized_this_tick || last_tex.is_none() {
                 while let Ok(reply_tx) = screenshot_req_rx.try_recv() {
-                    let _ = reply_tx.send(Err(anyhow!(
-                        "capture is paused or no frame is ready yet"
-                    )));
+                    let _ = reply_tx.send(Err(anyhow!("no frame is ready yet")));
                 }
             }
 
             let now_tick = Instant::now();
-            let due_for_encode = now_tick >= next_tick;
-            if !paused.load(Ordering::Relaxed)
-                && !resized_this_tick
-                && (due_for_encode || !screenshot_req_rx.is_empty())
-            {
+            let due_for_encode = now_tick >= next_tick || has_new_frame && wake_on_frame.load(Ordering::Relaxed);
+            let want_screenshot = !screenshot_req_rx.is_empty();
+            let mut gpu_flushed = false;
+
+            if !resized_this_tick && (due_for_encode || want_screenshot) {
                 if let Some((raw_tex, cw, ch)) = &last_tex {
-                    // When capturing an HDR display (FP16 scRGB), run GPU HLSL tone-mapping into BGRA8 first
-                    let src_tex: ID3D11Texture2D = if let Some(ref mut tm) = tone_mapper {
-                        let mut rdesc = D3D11_TEXTURE2D_DESC::default();
-                        unsafe { raw_tex.GetDesc(&mut rdesc) };
-                        match tm.tone_map(&device, &context, raw_tex, rdesc.Width, rdesc.Height) {
-                            Ok(mapped) => mapped.clone(),
-                            Err(e) => {
-                                warn!("HDR tone-map frame error: {e}");
-                                raw_tex.clone()
+                    // Only run HDR tone-map / VideoProcessorBlt when a new frame arrived, a screenshot
+                    // was requested, or we don't yet have a valid NV12 slot for static reuse.
+                    let need_vp_blt = last_tex_dirty || last_encoded_slot.is_none();
+
+                    let src_tex_opt: Option<ID3D11Texture2D> = if need_vp_blt || want_screenshot {
+                        if let Some(ref mut tm) = tone_mapper {
+                            let mut rdesc = D3D11_TEXTURE2D_DESC::default();
+                            unsafe { raw_tex.GetDesc(&mut rdesc) };
+                            match tm.tone_map(&device, &context, raw_tex, rdesc.Width, rdesc.Height) {
+                                Ok(mapped) => Some(mapped.clone()),
+                                Err(e) => {
+                                    warn!("HDR tone-map frame error: {e}");
+                                    Some(raw_tex.clone())
+                                }
                             }
+                        } else {
+                            Some(raw_tex.clone())
                         }
                     } else {
-                        raw_tex.clone()
+                        None
                     };
-                    let src_tex = &src_tex;
 
-                    // Handle any on-demand screenshot grab cleanly via a temporary CPU-read staging texture
-                    while let Ok(reply_tx) = screenshot_req_rx.try_recv() {
-                        let shot_res = unsafe {
-                            use windows::Win32::Graphics::Direct3D11::{
-                                D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE,
-                                D3D11_MAP_READ, D3D11_USAGE_STAGING,
-                            };
-                            let mut sdesc = D3D11_TEXTURE2D_DESC::default();
-                            src_tex.GetDesc(&mut sdesc);
-                            let sw = (*cw).min(sdesc.Width as i32).max(2) as u32;
-                            let sh = (*ch).min(sdesc.Height as i32).max(2) as u32;
-                            let staging_desc = D3D11_TEXTURE2D_DESC {
-                                Width: sw,
-                                Height: sh,
-                                MipLevels: 1,
-                                ArraySize: 1,
-                                Format: sdesc.Format,
-                                SampleDesc: DXGI_SAMPLE_DESC {
-                                    Count: 1,
-                                    Quality: 0,
-                                },
-                                Usage: D3D11_USAGE_STAGING,
-                                BindFlags: 0,
-                                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                                MiscFlags: 0,
-                            };
-                            let mut st_opt: Option<ID3D11Texture2D> = None;
-                            device
-                                .CreateTexture2D(&staging_desc, None, Some(&mut st_opt))
-                                .map_err(|e| anyhow!("CreateTexture2D staging failed: {e}"))
-                                .and_then(|()| {
-                                    let st = st_opt
-                                        .ok_or_else(|| anyhow!("staging texture was None"))?;
-                                    let src_box = D3D11_BOX {
-                                        left: 0,
-                                        top: 0,
-                                        front: 0,
-                                        right: sw,
-                                        bottom: sh,
-                                        back: 1,
+                    if want_screenshot {
+                        if let Some(ref src_tex) = src_tex_opt {
+                            while let Ok(reply_tx) = screenshot_req_rx.try_recv() {
+                                let shot_res = unsafe {
+                                    use windows::Win32::Graphics::Direct3D11::{
+                                        D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE,
+                                        D3D11_MAP_READ, D3D11_USAGE_STAGING,
                                     };
-                                    context.CopySubresourceRegion(
-                                        &st,
-                                        0,
-                                        0,
-                                        0,
-                                        0,
-                                        src_tex,
-                                        0,
-                                        Some(&src_box),
-                                    );
-                                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                                    context
-                                        .Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                                        .map_err(|e| anyhow!("Map staging failed: {e}"))?;
-                                    let row_bytes = (sw as usize) * 4;
-                                    let pitch = mapped.RowPitch as usize;
-                                    let mut bgra = Vec::with_capacity(row_bytes * sh as usize);
-                                    let base = mapped.pData as *const u8;
-                                    for row in 0..(sh as usize) {
-                                        let slice = std::slice::from_raw_parts(
-                                            base.add(row * pitch),
-                                            row_bytes,
-                                        );
-                                        bgra.extend_from_slice(slice);
-                                    }
-                                    context.Unmap(&st, 0);
-                                    Ok(CapturedFrameRgba {
-                                        width: sw,
-                                        height: sh,
-                                        bgra,
-                                    })
-                                })
-                        };
-                        let _ = reply_tx.send(shot_res);
-                    }
-
-                    if !due_for_encode {
-                        continue;
-                    }
-
-                    unsafe {
-                        let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                            FourCC: 0,
-                            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                                Texture2D: D3D11_TEX2D_VPIV {
-                                    MipSlice: 0,
-                                    ArraySlice: 0,
-                                },
-                            },
-                        };
-                        let mut in_view_opt: Option<ID3D11VideoProcessorInputView> = None;
-                        if video_device
-                            .CreateVideoProcessorInputView(
-                                src_tex,
-                                &vp_enum,
-                                &in_view_desc,
-                                Some(&mut in_view_opt),
-                            )
-                            .is_ok()
-                        {
-                            if let Some(in_view) = in_view_opt {
-                                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                                src_tex.GetDesc(&mut desc);
-                                let actual_w = ((*cw).min(desc.Width as i32).max(2)) & !1;
-                                let actual_h = ((*ch).min(desc.Height as i32).max(2)) & !1;
-
-                                let src_rect = RECT {
-                                    left: 0,
-                                    top: 0,
-                                    right: actual_w,
-                                    bottom: actual_h,
-                                };
-                                let dst_rect = RECT {
-                                    left: 0,
-                                    top: 0,
-                                    right: out_w as i32,
-                                    bottom: out_h as i32,
-                                };
-                                video_context.VideoProcessorSetStreamSourceRect(
-                                    &vp,
-                                    0,
-                                    true,
-                                    Some(&src_rect),
-                                );
-                                video_context.VideoProcessorSetStreamDestRect(
-                                    &vp,
-                                    0,
-                                    true,
-                                    Some(&dst_rect),
-                                );
-                                video_context.VideoProcessorSetOutputTargetRect(
-                                    &vp,
-                                    true,
-                                    Some(&dst_rect),
-                                );
-
-                                let [mut stream] = [D3D11_VIDEO_PROCESSOR_STREAM {
-                                    Enable: true.into(),
-                                    pInputSurface: std::mem::ManuallyDrop::new(Some(in_view)),
-                                    ..Default::default()
-                                }];
-
-                                let wall_100ns = (epoch.elapsed().as_nanos() / 100) as i64;
-                                let mut slot_ready = true;
-                                if encoder.in_flight_frames() >= (nv12_textures.len() - 1) as u64 {
-                                    let mut drained = Vec::new();
-                                    encoder.drain_outputs(wall_100ns, &mut drained);
-                                    for pkt in drained {
-                                        if !buffer.push_video_for_generation(video_gen, pkt) {
-                                            stop_clone.store(true, Ordering::Relaxed);
-                                            break;
-                                        }
-                                    }
-                                    if encoder.in_flight_frames()
-                                        >= (nv12_textures.len() - 1) as u64
-                                    {
-                                        if nv12_textures.len() < NV12_POOL_MAX {
-                                            match create_nv12_slot(
-                                                &device,
-                                                &video_device,
-                                                &vp_enum,
-                                                out_w,
-                                                out_h,
-                                            ) {
-                                                Ok((new_tex, new_view)) => {
-                                                    // Insert at nv12_idx so the ring stays in strict FIFO submission order.
-                                                    nv12_textures.insert(nv12_idx, new_tex);
-                                                    out_views.insert(nv12_idx, new_view);
-                                                }
-                                                Err(e) => {
-                                                    if ring_full_since.is_none() {
-                                                        warn!(
-                                                            "failed to grow NV12 surface pool (len={}): {e}",
-                                                            nv12_textures.len()
-                                                        );
-                                                    }
-                                                    slot_ready = false;
-                                                }
+                                    let mut sdesc = D3D11_TEXTURE2D_DESC::default();
+                                    src_tex.GetDesc(&mut sdesc);
+                                    let sw = (*cw).min(sdesc.Width as i32).max(2) as u32;
+                                    let sh = (*ch).min(sdesc.Height as i32).max(2) as u32;
+                                    let staging_desc = D3D11_TEXTURE2D_DESC {
+                                        Width: sw,
+                                        Height: sh,
+                                        MipLevels: 1,
+                                        ArraySize: 1,
+                                        Format: sdesc.Format,
+                                        SampleDesc: DXGI_SAMPLE_DESC {
+                                            Count: 1,
+                                            Quality: 0,
+                                        },
+                                        Usage: D3D11_USAGE_STAGING,
+                                        BindFlags: 0,
+                                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                                        MiscFlags: 0,
+                                    };
+                                    let mut st_opt: Option<ID3D11Texture2D> = None;
+                                    device
+                                        .CreateTexture2D(&staging_desc, None, Some(&mut st_opt))
+                                        .map_err(|e| anyhow!("CreateTexture2D staging failed: {e}"))
+                                        .and_then(|()| {
+                                            let st = st_opt
+                                                .ok_or_else(|| anyhow!("staging texture was None"))?;
+                                            let src_box = D3D11_BOX {
+                                                left: 0,
+                                                top: 0,
+                                                front: 0,
+                                                right: sw,
+                                                bottom: sh,
+                                                back: 1,
+                                            };
+                                            context.CopySubresourceRegion(
+                                                &st,
+                                                0,
+                                                0,
+                                                0,
+                                                0,
+                                                src_tex,
+                                                0,
+                                                Some(&src_box),
+                                            );
+                                            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                                            context
+                                                .Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                                                .map_err(|e| anyhow!("Map staging failed: {e}"))?;
+                                            let row_bytes = (sw as usize) * 4;
+                                            let pitch = mapped.RowPitch as usize;
+                                            let mut bgra = Vec::with_capacity(row_bytes * sh as usize);
+                                            let base = mapped.pData as *const u8;
+                                            for row in 0..(sh as usize) {
+                                                let slice = std::slice::from_raw_parts(
+                                                    base.add(row * pitch),
+                                                    row_bytes,
+                                                );
+                                                bgra.extend_from_slice(slice);
                                             }
-                                        } else {
-                                            slot_ready = false;
+                                            context.Unmap(&st, 0);
+                                            Ok(CapturedFrameRgba {
+                                                width: sw,
+                                                height: sh,
+                                                bgra,
+                                            })
+                                        })
+                                };
+                                let _ = reply_tx.send(shot_res);
+                            }
+                        }
+                    }
+
+                    if due_for_encode {
+                        unsafe {
+                            let wall_100ns = (epoch.elapsed().as_nanos() / 100) as i64;
+                            let mut slot_ready = true;
+                            if encoder.in_flight_frames() >= (nv12_textures.len() - 1) as u64 {
+                                let mut stop_now = false;
+                                encoder.drain_outputs_with(
+                                    wall_100ns,
+                                    &mut |pts_us, is_kf, bytes| {
+                                        if !stop_now
+                                            && !buffer.push_video_slice_for_generation(
+                                                video_gen, pts_us, is_kf, bytes,
+                                            )
+                                        {
+                                            stop_now = true;
                                         }
-                                    }
+                                    },
+                                );
+                                if stop_now {
+                                    stop_clone.store(true, Ordering::Relaxed);
                                 }
-
-                                if !slot_ready {
-                                    std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
-                                    telemetry_clone
-                                        .dropped_frames
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    let stalled_since =
-                                        *ring_full_since.get_or_insert_with(Instant::now);
-                                    if stalled_since.elapsed() >= Duration::from_secs(2)
-                                        || device.GetDeviceRemovedReason().is_err()
-                                    {
-                                        warn!(
-                                            "NV12 surface ring remained full for >=2s (in_flight={}, pool={}) — requesting restart",
-                                            encoder.in_flight_frames(),
-                                            nv12_textures.len()
-                                        );
-                                        *telemetry_clone.warning.lock() = Some(
-                                            "GPU capture interrupted — restarting automatically..."
-                                                .to_string(),
-                                        );
-                                        telemetry_clone
-                                            .needs_restart
-                                            .store(true, Ordering::Relaxed);
-                                    }
-                                } else {
-                                    ring_full_since = None;
-                                    let slot = nv12_idx;
-                                    let blt_res = video_context.VideoProcessorBlt(
-                                        &vp,
-                                        &out_views[slot],
-                                        0,
-                                        std::slice::from_ref(&stream),
-                                    );
-                                    std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
-
-                                    if blt_res.is_ok() {
-                                        context.Flush();
-                                        let candidate_pts =
-                                            latest_arrived_pts_100ns.take().unwrap_or(wall_100ns);
-                                        let pts_100ns = match last_frame_pts_100ns {
-                                            Some(prev) => candidate_pts.max(prev + 1_000),
-                                            None => candidate_pts,
-                                        };
-                                        last_frame_pts_100ns = Some(pts_100ns);
-
-                                        let enc_start = Instant::now();
-                                        let mut packets = Vec::new();
-                                        let enc_res = encoder.encode_nv12_texture(
-                                            &nv12_textures[slot],
-                                            pts_100ns,
-                                            duration_100ns,
-                                            &mut packets,
-                                        );
-                                        // Always push any packets pulled before an error so reference frames aren't lost.
-                                        for pkt in packets {
-                                            if !buffer.push_video_for_generation(video_gen, pkt) {
-                                                stop_clone.store(true, Ordering::Relaxed);
-                                                break;
-                                            }
-                                        }
-                                        match enc_res {
-                                            Ok(()) => {
-                                                // Only advance the ring slot once the frame is actually submitted.
-                                                nv12_idx = (nv12_idx + 1) % nv12_textures.len();
-                                                consecutive_errors = 0;
-                                                let enc_us = enc_start.elapsed().as_micros() as u64;
-                                                let prev_avg = telemetry_clone
-                                                    .encoder_avg_us
-                                                    .load(Ordering::Relaxed);
-                                                let next_avg = if prev_avg == 0 {
-                                                    enc_us
-                                                } else {
-                                                    (prev_avg * 7 + enc_us) / 8
-                                                };
-                                                telemetry_clone
-                                                    .encoder_avg_us
-                                                    .store(next_avg, Ordering::Relaxed);
+                                if encoder.in_flight_frames() >= (nv12_textures.len() - 1) as u64 {
+                                    if nv12_textures.len() < NV12_POOL_MAX {
+                                        match create_nv12_slot(
+                                            &device,
+                                            &video_device,
+                                            &vp_enum,
+                                            out_w,
+                                            out_h,
+                                        ) {
+                                            Ok((new_tex, new_view)) => {
+                                                nv12_textures.insert(nv12_idx, new_tex);
+                                                out_views.insert(nv12_idx, new_view);
+                                                if let Some(prev) = last_encoded_slot.as_mut() {
+                                                    if nv12_idx <= *prev {
+                                                        *prev += 1;
+                                                    }
+                                                }
                                             }
                                             Err(e) => {
+                                                if ring_full_since.is_none() {
+                                                    warn!(
+                                                        "failed to grow NV12 surface pool (len={}): {e}",
+                                                        nv12_textures.len()
+                                                    );
+                                                }
+                                                slot_ready = false;
+                                            }
+                                        }
+                                    } else {
+                                        slot_ready = false;
+                                    }
+                                }
+                            }
+
+                            if !slot_ready {
+                                telemetry_clone
+                                    .dropped_frames
+                                    .fetch_add(1, Ordering::Relaxed);
+                                let stalled_since =
+                                    *ring_full_since.get_or_insert_with(Instant::now);
+                                if stalled_since.elapsed() >= Duration::from_secs(2)
+                                    || device.GetDeviceRemovedReason().is_err()
+                                {
+                                    warn!(
+                                        "NV12 surface ring remained full for >=2s (in_flight={}, pool={}) — requesting restart",
+                                        encoder.in_flight_frames(),
+                                        nv12_textures.len()
+                                    );
+                                    *telemetry_clone.warning.lock() = Some(
+                                        "GPU capture interrupted — restarting automatically..."
+                                            .to_string(),
+                                    );
+                                    telemetry_clone
+                                        .needs_restart
+                                        .store(true, Ordering::Relaxed);
+                                }
+                            } else {
+                                ring_full_since = None;
+                                let encode_slot: Option<(usize, bool)> = if need_vp_blt {
+                                    if let Some(ref src_tex) = src_tex_opt {
+                                        let in_view_res = match &cached_in_view {
+                                            Some((existing_tex, existing_view))
+                                                if existing_tex.as_raw() == src_tex.as_raw() =>
+                                            {
+                                                Ok(existing_view.clone())
+                                            }
+                                            _ => {
+                                                let in_view_desc =
+                                                    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                                                        FourCC: 0,
+                                                        ViewDimension:
+                                                            D3D11_VPIV_DIMENSION_TEXTURE2D,
+                                                        Anonymous:
+                                                            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                                                                Texture2D: D3D11_TEX2D_VPIV {
+                                                                    MipSlice: 0,
+                                                                    ArraySlice: 0,
+                                                                },
+                                                            },
+                                                    };
+                                                let mut in_view_opt: Option<
+                                                    ID3D11VideoProcessorInputView,
+                                                > = None;
+                                                video_device
+                                                    .CreateVideoProcessorInputView(
+                                                        src_tex,
+                                                        &vp_enum,
+                                                        &in_view_desc,
+                                                        Some(&mut in_view_opt),
+                                                    )
+                                                    .ok()
+                                                    .and_then(|()| in_view_opt)
+                                                    .ok_or(())
+                                                    .map(|v| {
+                                                        cached_in_view =
+                                                            Some((src_tex.clone(), v.clone()));
+                                                        v
+                                                    })
+                                            }
+                                        };
+
+                                        if let Ok(in_view) = in_view_res {
+                                            let mut desc = D3D11_TEXTURE2D_DESC::default();
+                                            src_tex.GetDesc(&mut desc);
+                                            let actual_w =
+                                                ((*cw).min(desc.Width as i32).max(2)) & !1;
+                                            let actual_h =
+                                                ((*ch).min(desc.Height as i32).max(2)) & !1;
+
+                                            if last_vp_src_dims != Some((actual_w, actual_h)) {
+                                                let src_rect = RECT {
+                                                    left: 0,
+                                                    top: 0,
+                                                    right: actual_w,
+                                                    bottom: actual_h,
+                                                };
+                                                let dst_rect = RECT {
+                                                    left: 0,
+                                                    top: 0,
+                                                    right: out_w as i32,
+                                                    bottom: out_h as i32,
+                                                };
+                                                video_context.VideoProcessorSetStreamSourceRect(
+                                                    &vp,
+                                                    0,
+                                                    true,
+                                                    Some(&src_rect),
+                                                );
+                                                video_context.VideoProcessorSetStreamDestRect(
+                                                    &vp,
+                                                    0,
+                                                    true,
+                                                    Some(&dst_rect),
+                                                );
+                                                video_context.VideoProcessorSetOutputTargetRect(
+                                                    &vp,
+                                                    true,
+                                                    Some(&dst_rect),
+                                                );
+                                                last_vp_src_dims = Some((actual_w, actual_h));
+                                            }
+
+                                            let [mut stream] = [D3D11_VIDEO_PROCESSOR_STREAM {
+                                                Enable: true.into(),
+                                                pInputSurface: std::mem::ManuallyDrop::new(Some(
+                                                    in_view,
+                                                )),
+                                                ..Default::default()
+                                            }];
+                                            let slot = nv12_idx;
+                                            let blt_res = video_context.VideoProcessorBlt(
+                                                &vp,
+                                                &out_views[slot],
+                                                0,
+                                                std::slice::from_ref(&stream),
+                                            );
+                                            std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
+
+                                            if blt_res.is_ok() {
+                                                // Single flush submits CopyResource + tone-map + VideoProcessorBlt together.
+                                                context.Flush();
+                                                gpu_flushed = true;
+                                                last_tex_dirty = false;
+                                                Some((slot, true))
+                                            } else {
                                                 consecutive_errors += 1;
                                                 telemetry_clone
                                                     .dropped_frames
                                                     .fetch_add(1, Ordering::Relaxed);
-                                                if consecutive_errors == 1 {
-                                                    warn!("encode error: {e}");
-                                                }
                                                 if consecutive_errors >= 5
                                                     || device.GetDeviceRemovedReason().is_err()
                                                 {
-                                                    warn!("capture device/encoder stalled ({consecutive_errors} errors) — requesting restart");
-                                                    *telemetry_clone.warning.lock() = Some(
-                                                        "GPU capture interrupted — restarting automatically..."
-                                                            .to_string(),
-                                                    );
+                                                    warn!("D3D11 VideoProcessorBlt failed repeatedly — requesting restart");
                                                     telemetry_clone
                                                         .needs_restart
                                                         .store(true, Ordering::Relaxed);
                                                 }
+                                                None
                                             }
+                                        } else {
+                                            consecutive_errors += 1;
+                                            telemetry_clone
+                                                .dropped_frames
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            if consecutive_errors >= 5
+                                                || device.GetDeviceRemovedReason().is_err()
+                                            {
+                                                warn!("CreateVideoProcessorInputView failed repeatedly — requesting restart");
+                                                telemetry_clone
+                                                    .needs_restart
+                                                    .store(true, Ordering::Relaxed);
+                                            }
+                                            None
                                         }
                                     } else {
-                                        consecutive_errors += 1;
-                                        telemetry_clone
-                                            .dropped_frames
-                                            .fetch_add(1, Ordering::Relaxed);
-                                        if consecutive_errors >= 5
-                                            || device.GetDeviceRemovedReason().is_err()
-                                        {
-                                            warn!("D3D11 VideoProcessorBlt failed repeatedly — requesting restart");
+                                        None
+                                    }
+                                } else {
+                                    // Static frame: reuse the already-converted NV12 surface directly when
+                                    // the encoder queue is empty; if a previous frame is still in flight,
+                                    // copy NV12->NV12 into the next free slot so AMD/Intel MFTs never see
+                                    // the same DXGI surface submitted twice concurrently.
+                                    last_encoded_slot.map(|prev| {
+                                        if encoder.in_flight_frames() == 0 {
+                                            (prev, false)
+                                        } else {
+                                            let slot = nv12_idx;
+                                            context.CopyResource(
+                                                &nv12_textures[slot],
+                                                &nv12_textures[prev],
+                                            );
+                                            context.Flush();
+                                            gpu_flushed = true;
+                                            (slot, true)
+                                        }
+                                    })
+                                };
+
+                                // Release the WGC pooled frame right after the single GPU flush (before NVENC wait).
+                                if let Some(frame) = latest_frame.take() {
+                                    if has_new_frame && !gpu_flushed {
+                                        context.Flush();
+                                        gpu_flushed = true;
+                                    }
+                                    let _ = frame.Close();
+                                }
+
+                                if let Some((slot, advance_ring)) = encode_slot {
+                                    let candidate_pts =
+                                        latest_arrived_pts_100ns.take().unwrap_or(wall_100ns);
+                                    let pts_100ns = match last_frame_pts_100ns {
+                                        Some(prev) => candidate_pts.max(prev + 1_000),
+                                        None => candidate_pts,
+                                    };
+                                    last_frame_pts_100ns = Some(pts_100ns);
+
+                                    let enc_start = Instant::now();
+                                    let mut stop_now = false;
+                                    let enc_res = encoder.encode_nv12_texture_with(
+                                        &nv12_textures[slot],
+                                        pts_100ns,
+                                        duration_100ns,
+                                        &mut |pts_us, is_kf, bytes| {
+                                            if !stop_now
+                                                && !buffer.push_video_slice_for_generation(
+                                                    video_gen, pts_us, is_kf, bytes,
+                                                )
+                                            {
+                                                stop_now = true;
+                                            }
+                                        },
+                                    );
+                                    if stop_now {
+                                        stop_clone.store(true, Ordering::Relaxed);
+                                    }
+                                    match enc_res {
+                                        Ok(()) => {
+                                            if advance_ring {
+                                                last_encoded_slot = Some(slot);
+                                                nv12_idx = (nv12_idx + 1) % nv12_textures.len();
+                                            }
+                                            consecutive_errors = 0;
+                                            let enc_us = enc_start.elapsed().as_micros() as u64;
+                                            let prev_avg = telemetry_clone
+                                                .encoder_avg_us
+                                                .load(Ordering::Relaxed);
+                                            let next_avg = if prev_avg == 0 {
+                                                enc_us
+                                            } else {
+                                                (prev_avg * 7 + enc_us) / 8
+                                            };
                                             telemetry_clone
-                                                .needs_restart
-                                                .store(true, Ordering::Relaxed);
+                                                .encoder_avg_us
+                                                .store(next_avg, Ordering::Relaxed);
+                                        }
+                                        Err(e) => {
+                                            consecutive_errors += 1;
+                                            telemetry_clone
+                                                .dropped_frames
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            if consecutive_errors == 1 {
+                                                warn!("encode error: {e}");
+                                            }
+                                            if consecutive_errors >= 5
+                                                || device.GetDeviceRemovedReason().is_err()
+                                            {
+                                                warn!("capture device/encoder stalled ({consecutive_errors} errors) — requesting restart");
+                                                *telemetry_clone.warning.lock() = Some(
+                                                    "GPU capture interrupted — restarting automatically..."
+                                                        .to_string(),
+                                                );
+                                                telemetry_clone
+                                                    .needs_restart
+                                                    .store(true, Ordering::Relaxed);
+                                            }
                                         }
                                     }
                                 }
                             }
-                        } else {
-                            consecutive_errors += 1;
-                            telemetry_clone
-                                .dropped_frames
-                                .fetch_add(1, Ordering::Relaxed);
-                            if consecutive_errors >= 5 || device.GetDeviceRemovedReason().is_err() {
-                                warn!("CreateVideoProcessorInputView failed repeatedly — requesting restart");
-                                telemetry_clone.needs_restart.store(true, Ordering::Relaxed);
-                            }
                         }
                     }
                 }
+            }
+
+            // Ensure any unclosed WGC frame (e.g. screenshot-only wake or early continue) is flushed and closed.
+            if let Some(frame) = latest_frame.take() {
+                if has_new_frame && !gpu_flushed {
+                    unsafe { context.Flush() };
+                }
+                let _ = frame.Close();
             }
 
             if telemetry_clone.needs_restart.load(Ordering::Relaxed) {
                 break;
             }
 
+            // Strict CFR pacing at target FPS (editor-safe for Premiere/Resolve/ClippyCut);
+            // static screens still skip CopyResource, HDR tone-map, VideoProcessorBlt, and Flush.
+            wake_on_frame.store(!ever_received_frame, Ordering::Relaxed);
             let now = Instant::now();
             if due_for_encode {
-                if now.duration_since(next_tick) > frame_interval {
+                if now > next_tick && now.duration_since(next_tick) > frame_interval {
                     telemetry_clone
                         .dropped_frames
                         .fetch_add(1, Ordering::Relaxed);
@@ -1343,10 +1523,14 @@ pub fn start_wgc_capture(
                     next_tick = (next_tick + frame_interval).min(now + frame_interval);
                 }
             }
+
             if next_tick > now {
-                // Cap wait so stop() and pause state transitions stay responsive even if frames stop.
                 let wait = (next_tick - now).min(Duration::from_millis(100));
-                let _ = frame_wake_rx.recv_timeout(wait);
+                if let (Some(ref t), Some(ref ev)) = (&timer, &wake_event) {
+                    t.wait_or_event(ev, wait);
+                } else {
+                    std::thread::sleep(wait);
+                }
             }
         }
 
@@ -1366,7 +1550,9 @@ pub fn start_wgc_capture(
         Ok(v) => v,
         Err(e) => {
             stop.store(true, Ordering::Relaxed);
-            let _ = frame_wake_tx_handle.try_send(());
+            if let Some(ref ev) = wake_event_handle {
+                ev.signal();
+            }
             return Err(e);
         }
     };
@@ -1379,7 +1565,7 @@ pub fn start_wgc_capture(
         output_height,
         telemetry,
         stop,
-        frame_wake_tx: frame_wake_tx_handle,
+        wake_event: wake_event_handle,
         screenshot_req_tx,
         thread: Some(thread),
     })
